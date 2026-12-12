@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "app/Config.h"
+#include "widgets/WidgetGallery.h"
 
 namespace widget_layout {
 
@@ -50,6 +51,22 @@ inline WidgetSizeDip DimensionsForType(const std::wstring& type) {
     if (type == L"clipboard") return {kStandardWidgetWidthDip, 312.0f};
     if (type == L"aviation") return {348.0f, 366.0f};
     return {kStandardWidgetWidthDip, 148.0f};
+}
+
+inline constexpr float kStandardGapDip = 16.0f;
+inline constexpr float kSmallCellDip = (kStandardWidgetWidthDip - kStandardGapDip) * 0.5f;
+
+// 实例尺寸：small 1×1 / medium 2×1 / large 2×2（两张小卡 + 间距 = 中卡宽，大卡高度同理）；
+// 空或非法尺寸 = 桌面旧实例，沿用该类型的原生尺寸
+inline WidgetSizeDip DimensionsFor(const std::wstring& type, const std::wstring& sizeToken) {
+    widget_gallery::WidgetSize s = widget_gallery::Small;
+    if (sizeToken.empty() || !widget_gallery::ParseSizeToken(sizeToken, &s)) return DimensionsForType(type);
+    switch (s) {
+        case widget_gallery::Small: return {kSmallCellDip, kSmallCellDip};
+        case widget_gallery::Medium: return {kStandardWidgetWidthDip, kSmallCellDip};
+        case widget_gallery::Large: return {kStandardWidgetWidthDip, kSmallCellDip * 2.0f + kStandardGapDip};
+    }
+    return DimensionsForType(type);
 }
 
 // 桌面小组件拖动磁吸自动对齐算法：
@@ -157,7 +174,7 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
     for (size_t i = 0; i < widgets.size(); ++i) {
         const auto& w = widgets[i];
         if (!w.enabled) continue;
-        const auto dim = DimensionsForType(w.type);
+        const auto dim = DimensionsFor(w.type, w.size);
         if (!w.stackId.empty()) {
             auto it = stackToGroup.find(w.stackId);
             if (it == stackToGroup.end()) {

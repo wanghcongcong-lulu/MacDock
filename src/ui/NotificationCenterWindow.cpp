@@ -34,34 +34,6 @@ constexpr UINT_PTR kTimerBannerAutoHide = 202;
 constexpr UINT_PTR kTimerIdleGpuTrim = 203;
 constexpr UINT kMsgNotifIconReady = WM_APP + 77;
 
-int DaysInMonth(int y, int m) {
-    static const int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    int d = kDays[std::clamp(m - 1, 0, 11)];
-    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) d = 29;
-    return d;
-}
-
-int FirstWeekdayOfMonth(int y, int m) {
-    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    if (m < 3) y -= 1;
-    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + 1) % 7;
-}
-
-void DrawRingGauge(ID2D1DeviceContext* ctx, float cx, float cy, float radius, float stroke, float pct,
-                   ID2D1SolidColorBrush* trackBrush, ID2D1SolidColorBrush* fillBrush) {
-    ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), trackBrush, stroke);
-    const int segs = 36;
-    const float clamped = mathx::Clamp(pct / 100.0f, 0.0f, 1.0f);
-    const int activeSegs = static_cast<int>(std::lround(segs * clamped));
-    for (int i = 0; i < activeSegs; ++i) {
-        const float a0 = -mathx::kPi * 0.5f + (2.0f * mathx::kPi * static_cast<float>(i)) / segs;
-        const float a1 = -mathx::kPi * 0.5f + (2.0f * mathx::kPi * static_cast<float>(i + 1)) / segs;
-        ctx->DrawLine(D2D1::Point2F(cx + std::cos(a0) * radius, cy + std::sin(a0) * radius),
-                      D2D1::Point2F(cx + std::cos(a1) * radius, cy + std::sin(a1) * radius), fillBrush,
-                      stroke);
-    }
-}
-
 D2D1_COLOR_F FallbackAccentForApp(const std::wstring& appName) {
     static constexpr D2D1_COLOR_F kPalette[] = {
         {0.04f, 0.52f, 1.00f, 0.96f},  // Apple Blue
@@ -248,6 +220,15 @@ void NotificationCenterWindow::SetSilenceCallbacks(ToggleDndCallback onToggleDnd
     m_onMuteApp = std::move(onMuteApp);
 }
 
+void NotificationCenterWindow::SetPanelCallbacks(std::function<std::vector<WidgetConfig>()> getWidgets,
+                                                 std::function<void(const std::vector<WidgetConfig>&)> setWidgets,
+                                                 std::function<void()> openGallery) {
+    m_getPanelWidgets = std::move(getWidgets);
+    m_setPanelWidgets = std::move(setWidgets);
+    m_onOpenWidgetGallery = std::move(openGallery);
+    ReloadPanelWidgets();
+}
+
 void NotificationCenterWindow::SetSilenceState(bool dndEnabled, bool quietHoursActive) {
     const bool changed = (m_dndEnabled != dndEnabled || m_quietHoursActive != quietHoursActive);
     m_dndEnabled = dndEnabled;
@@ -325,6 +306,11 @@ void NotificationCenterWindow::InvalidateGpuResources() {
     m_bannerConfigured = false;
     m_panelFormatsDpi = 0.0f;
     m_bannerFormatsDpi = 0.0f;
+    // 面板组件实例绑定旧设备：销毁并清空去重键，下次 SyncCardSlots -> ConfigurePanelHost 必然重建。
+    if (m_widgetHost.release) m_widgetHost.release();
+    m_panelHostTypes.clear();
+    m_panelHostDims.clear();
+    m_panelHostDpi = 0.0f;
 }
 
 bool NotificationCenterWindow::IsAnimating() const {
@@ -511,12 +497,113 @@ void NotificationCenterWindow::ClearCardSlotVisuals() {
     m_cardSlots.clear();
 }
 
-void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
+void NotificationCenterWindow::ReloadPanelWidgets() {
+    m_panelWidgets = m_getPanelWidgets ? m_getPanelWidgets() : std::vector<WidgetConfig>{};
+    m_panelSizes.clear();
+    m_panelSizes.reserve(m_panelWidgets.size());
+    for (const auto& w : m_panelWidgets) {
+        widget_gallery::WidgetSize sz = widget_gallery::Small;
+        // 面板只排标准规格；缺失/非法尺寸按小号放置，不把桌面旧原生尺寸混入网格。
+        if (!widget_gallery::ParseSizeToken(w.size, &sz)) sz = widget_gallery::Small;
+        m_panelSizes.push_back(sz);
+    }
+    m_panelHostTypes.clear();
+    m_panelHostDims.clear();
+    m_panelHostDpi = 0.0f;
+}
+
+void NotificationCenterWindow::SyncPanelWidgets() {
+    ReloadPanelWidgets();
+    if (m_visible && !m_panelClosing) {
+        SyncCardSlots(false);
+        Redraw();
+        WakeAnimLoop();
+    }
+}
+
+void NotificationCenterWindow::ConfigurePanelHost() {
+    if (!m_widgetHost.configure) return;
+    std::vector<std::wstring> types;
+    types.reserve(m_panelWidgets.size());
+    for (const auto& w : m_panelWidgets) types.push_back(w.type);
+    std::vector<std::pair<float, float>> dims;
+    dims.reserve(m_panelLayout.widgets.size());
+    for (const auto& r : m_panelLayout.widgets) dims.emplace_back(r.r - r.l, r.b - r.t);
+    if (types == m_panelHostTypes && dims == m_panelHostDims && std::fabs(m_panelHostDpi - m_dpiScale) < 0.01f) {
+        return;
+    }
+    m_panelHostTypes = std::move(types);
+    m_panelHostDims = std::move(dims);
+    m_panelHostDpi = m_dpiScale;
+    m_widgetHost.configure(m_panelWidgets, m_panelHostDims, m_dpiScale, [this](size_t) {
+        if (m_visible && !m_panelClosing) {
+            Redraw();
+            WakeAnimLoop();
+        }
+    });
+}
+
+void NotificationCenterWindow::CommitPanelWidgets() {
+    if (m_setPanelWidgets) m_setPanelWidgets(m_panelWidgets);
+    SyncCardSlots(false);  // 先按新组件列表重算尺寸，ConfigurePanelHost 由 Sync 统一完成
+    Redraw();
+    WakeAnimLoop();
+}
+
+// 键盘选择/移动/改尺寸后把目标组件滚入视口（与滚轮同一条滚动弹簧）。
+void NotificationCenterWindow::RevealPanelWidget(int index) {
+    const float target = panel_layout::RevealScroll(m_panelLayout, index, m_scrollSpring.target);
+    m_maxScrollDip = m_panelLayout.maxScroll;
+    if (std::fabs(target - m_scrollSpring.target) > 0.5f) {
+        m_scrollSpring.target = target;
+        m_scrollingAnim = true;
+    }
+    Redraw();
+    WakeAnimLoop();
+}
+
+int NotificationCenterWindow::WidgetIndexAt(float x, float y) const {
+    const auto hit = panel_layout::HitTest(m_panelLayout, x, y, m_scrollSpring.value);
+    return (hit.kind == panel_layout::HitWidget || hit.kind == panel_layout::HitWidgetRemove) ? hit.index : -1;
+}
+
+void NotificationCenterWindow::FinishWidgetDrag() {
+    if (m_dragWidget >= 0 && m_dragMoved && m_dropWidget >= 0 && m_dropWidget != m_dragWidget &&
+        m_dragWidget < static_cast<int>(m_panelWidgets.size()) &&
+        m_dropWidget < static_cast<int>(m_panelWidgets.size())) {
+        WidgetConfig moved = std::move(m_panelWidgets[m_dragWidget]);
+        m_panelWidgets.erase(m_panelWidgets.begin() + m_dragWidget);
+        m_panelWidgets.insert(m_panelWidgets.begin() + m_dropWidget, std::move(moved));
+        m_panelSizes.clear();
+        for (const auto& w : m_panelWidgets) {
+            widget_gallery::WidgetSize sz = widget_gallery::Small;
+            if (!widget_gallery::ParseSizeToken(w.size, &sz)) sz = widget_gallery::Small;
+            m_panelSizes.push_back(sz);
+        }
+        CommitPanelWidgets();
+    }
+    m_dragWidget = -1;
+    m_dropWidget = -1;
+    m_dragMoved = false;
+}
+
+void NotificationCenterWindow::SyncCardSlots(bool snapPositions, int anchorItem) {
     if (!m_host || !m_cardsViewport) return;
     const auto& c = m_host->GetCompositor();
     const float cardWDip = kPanelW - 28.0f;
     // 左侧为 36px 应用图标预留空间，正文右留 14px，确保 DirectWrite 精确测高不截断不重叠
     const float bodyMaxWDip = cardWDip - 70.0f;
+
+    const panel_layout::Layout oldLayout = m_panelLayout;
+    const std::vector<panel_layout::Group> oldGroups = m_groups;
+    const std::vector<panel_layout::Row> oldRows = m_rows;
+
+    // 按应用分组：同应用多条收起为「最新一条 + 条数」，点组头展开。
+    std::vector<std::wstring> appNames;
+    appNames.reserve(m_items.size());
+    for (const auto& it : m_items) appNames.push_back(it.appName);
+    m_groups = panel_layout::GroupByApp(appNames);
+    m_rows = panel_layout::BuildRows(m_groups, m_expandedApps);
 
     // 保留正在滑出动画中的卡片，复用已有未清除卡片的 Surface 和弹簧状态（零重复测高与重绘！）
     std::unordered_map<uint64_t, CardVisualSlot> prevAlive;
@@ -531,13 +618,16 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
     }
     m_cardSlots.clear();
 
-    std::vector<notif_layout::CardMeasureInput> inputs;
-    inputs.reserve(m_items.size());
     std::vector<CardVisualSlot> nextAlive;
-    nextAlive.reserve(m_items.size());
+    std::vector<int> slotRow;
+    std::vector<float> itemCardH(m_items.size(), 0.0f);
+    nextAlive.reserve(m_rows.size());
+    slotRow.reserve(m_rows.size());
 
-    for (size_t i = 0; i < m_items.size(); ++i) {
-        const auto& it = m_items[i];
+    for (int r = 0; r < static_cast<int>(m_rows.size()); ++r) {
+        const auto& row = m_rows[r];
+        if (row.header || row.item < 0 || row.item >= static_cast<int>(m_items.size())) continue;
+        const auto& it = m_items[row.item];
         CardVisualSlot slot;
         auto found = prevAlive.find(it.id);
         if (found != prevAlive.end()) {
@@ -560,30 +650,59 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
                 slot.cleanBody.empty() ? 0.0f : MeasureBodyHeightDip(slot.cleanBody, bodyMaxWDip);
             slot.surfaceDirty = true;
         }
-        inputs.push_back({it.id, i, !slot.cleanBody.empty(), slot.rawMeasuredBodyHeightDip});
+        slot.itemIndex = row.item;
+        slot.stackCount = row.stackCount;
+        slot.layoutBodyHeightDip =
+            notif_layout::ComputeCardBodyHeightDip(!slot.cleanBody.empty(), slot.rawMeasuredBodyHeightDip);
+        slot.bodyTopOffsetDip = notif_layout::kHeaderAndTitleDip;
+        slot.cardHeightDip =
+            notif_layout::ComputeCardTotalHeightDip(!slot.cleanBody.empty(), slot.rawMeasuredBodyHeightDip);
+        itemCardH[row.item] = slot.cardHeightDip;
         nextAlive.push_back(std::move(slot));
+        slotRow.push_back(r);
     }
 
-    const auto layout =
-        notif_layout::ComputeListLayout(inputs, 14.0f, cardWDip, 136.0f, m_panelHDip - 14.0f, m_scrollSpring.target);
-    m_maxScrollDip = layout.maxScrollDip;
-    if (snapPositions) {
-        m_scrollSpring.Snap(layout.clampedScrollDip);
+    const std::vector<float> rowHeights = panel_layout::RowHeights(m_rows, itemCardH);
+    panel_layout::Layout layout =
+        panel_layout::Compute(kPanelW, m_panelHDip, rowHeights, m_panelSizes, m_editingWidgets);
+
+    int beforeAnchorRow = -1;
+    int afterAnchorRow = -1;
+    if (anchorItem >= 0) {
+        beforeAnchorRow = panel_layout::RowOfItem(oldGroups, oldRows, anchorItem);
+        afterAnchorRow = panel_layout::RowOfItem(m_groups, m_rows, anchorItem);
+    }
+    float scroll = m_scrollSpring.value;
+    if (anchorItem >= 0) {
+        scroll = panel_layout::AnchorScroll(oldLayout, beforeAnchorRow, layout, afterAnchorRow, scroll);
     } else {
-        m_scrollSpring.target = layout.clampedScrollDip;
+        scroll = panel_layout::ClampScroll(layout, scroll);
+    }
+    m_panelLayout = layout;
+    m_maxScrollDip = layout.maxScroll;
+    if (snapPositions) {
+        m_scrollSpring.Snap(scroll);
+    } else {
+        m_scrollSpring.target = scroll;
+        if (std::fabs(m_scrollSpring.value - m_scrollSpring.target) > 0.5f) m_scrollingAnim = true;
     }
 
     m_cardsViewport.Children().RemoveAll();
     const float s = m_dpiScale;
     const int targetSurfWPx = std::max(1, static_cast<int>(std::lround(cardWDip * s)));
+    const float padPx = m_glass.ShadowPadPx();
+    if (m_cardsClip) {
+        m_cardsClip.LeftInset(padPx + 12.0f * s);
+        m_cardsClip.TopInset(padPx + m_panelLayout.viewportTop * s);
+        m_cardsClip.RightInset(padPx + 12.0f * s);
+        m_cardsClip.BottomInset(padPx + (m_panelHDip - m_panelLayout.viewportBottom) * s);
+    }
 
-    for (size_t i = 0; i < nextAlive.size() && i < layout.cards.size(); ++i) {
+    for (size_t i = 0; i < nextAlive.size() && i < slotRow.size(); ++i) {
         auto& sl = nextAlive[i];
-        const auto& box = layout.cards[i];
-        sl.bodyTopOffsetDip = box.bodyTopOffsetDip;
-        sl.layoutBodyHeightDip = box.bodyHeightDip;
-        sl.cardHeightDip = box.hDip;
-        const float targetY = box.yDip + layout.clampedScrollDip;  // 绝对列表坐标（渲染时统一减 m_scrollSpring.value）
+        const int row = slotRow[i];
+        const bool rowValid = row >= 0 && row < static_cast<int>(m_panelLayout.rowY.size());
+        const float targetY = rowValid ? m_panelLayout.rowY[row] : 0.0f;
         if (snapPositions || !sl.yInitialized) {
             sl.yDip.Snap(targetY);
             sl.yInitialized = true;
@@ -620,7 +739,8 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
         }
     }
 
-    const bool showCards = (m_activeTab == 0 && !m_hasDetail && !m_cardSlots.empty());
+    ConfigurePanelHost();
+    const bool showCards = (!m_hasDetail && !m_cardSlots.empty());
     m_cardsViewport.IsVisible(showCards);
     if (showCards) {
         ApplyCardSlotTransforms();
@@ -707,7 +827,149 @@ void NotificationCenterWindow::RedrawSingleCardSlot(CardVisualSlot& slot) {
         ID2D1SolidColorBrush* xb = (slot.hovered && slot.hoverClose && !slot.dismissing) ? whiteB.get() : subB.get();
         ctx->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), xb, 1.4f * s);
         ctx->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), xb, 1.4f * s);
+
+        // 收起堆叠的条数角标（同应用多条通知只展示最新一条）
+        if (slot.stackCount > 1 && m_smallFmt) {
+            const std::wstring cnt = L"×" + std::to_wstring(slot.stackCount);
+            const D2D1_RECT_F badge = D2D1::RectF((wDip - 46.0f) * s, (hDip - 24.0f) * s,
+                                                  (wDip - 12.0f) * s, (hDip - 8.0f) * s);
+            LiquidGlass::DrawGlassPill(ctx, badge, 6.0f * s, false, false, m_theme.tooltipText.ToD2D(),
+                                       m_theme.dark, s);
+            ctx->DrawTextW(cnt.c_str(), static_cast<UINT32>(cnt.size()), m_smallFmt.get(), badge, subB.get());
+        }
     });
+}
+
+void NotificationCenterWindow::DrawPanelWidgets(ID2D1DeviceContext* ctx) {
+    if (!ctx || m_panelWidgets.empty() || !m_widgetHost.draw) return;
+    const float s = m_dpiScale;
+    const float vp = m_panelLayout.viewportTop;
+    const float vb = m_panelLayout.viewportBottom;
+    const float scroll = m_scrollSpring.value;
+    ctx->PushAxisAlignedClip(D2D1::RectF(14.0f * s, vp * s, (kPanelW - 14.0f) * s, vb * s),
+                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (size_t i = 0; i < m_panelLayout.widgets.size() && i < m_panelWidgets.size(); ++i) {
+        const auto& r = m_panelLayout.widgets[i];
+        const float h = r.b - r.t;
+        const float top = r.t - scroll;  // 相对视口顶部的内容坐标
+        if (top + h < -4.0f || top > (vb - vp) + 4.0f) continue;
+        const float wPx = (r.r - r.l) * s;
+        const float hPx = h * s;
+        ctx->SetTransform(D2D1::Matrix3x2F::Translation(r.l * s, (vp + top) * s));
+        m_widgetHost.draw(i, ctx, wPx, hPx);
+    }
+    ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+    ctx->PopAxisAlignedClip();
+}
+
+void NotificationCenterWindow::DrawPanelScaffold(ID2D1DeviceContext* ctx, ID2D1SolidColorBrush* textB,
+                                                 ID2D1SolidColorBrush* subB, ID2D1SolidColorBrush* accentB,
+                                                 ID2D1SolidColorBrush* redB) {
+    if (!ctx) return;
+    const float s = m_dpiScale;
+    const float vp = m_panelLayout.viewportTop;
+    const float vb = m_panelLayout.viewportBottom;
+    const float scroll = m_scrollSpring.value;
+
+    winrt::com_ptr<ID2D1SolidColorBrush> rowBg, whiteB;
+    ctx->CreateSolidColorBrush(m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.075f) : D2D1::ColorF(0, 0, 0, 0.055f),
+                               rowBg.put());
+    ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), whiteB.put());
+
+    ctx->PushAxisAlignedClip(D2D1::RectF(14.0f * s, vp * s, (kPanelW - 14.0f) * s, vb * s),
+                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    // 收起堆叠在最新卡片下方露出的层叠条 + 展开组的「应用名 · 收起」行
+    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
+        const auto& row = m_rows[i];
+        const float top = vp + m_panelLayout.rowY[i] - scroll;
+        const float h = m_panelLayout.rowH[i];
+        if (top + h < vp - 2.0f || top > vb + 2.0f) continue;
+        if (row.header) {
+            const D2D1_RECT_F hr = D2D1::RectF(14.0f * s, (top + 2.0f) * s, (kPanelW - 14.0f) * s,
+                                               (top + h - 4.0f) * s);
+            if (rowBg) ctx->FillRoundedRectangle(D2D1::RoundedRect(hr, 8.0f * s, 8.0f * s), rowBg.get());
+            const std::wstring app = (row.group >= 0 && row.group < static_cast<int>(m_groups.size()) &&
+                                      !m_groups[row.group].app.empty())
+                                         ? m_groups[row.group].app
+                                         : L"系统通知";
+            const int count = (row.group >= 0 && row.group < static_cast<int>(m_groups.size()))
+                                  ? static_cast<int>(m_groups[row.group].items.size())
+                                  : 0;
+            const std::wstring label = app + L" · " + std::to_wstring(count) + L" 条";
+            if (m_smallLeadFmt) {
+                ctx->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_smallLeadFmt.get(),
+                               D2D1::RectF(24.0f * s, (top + 4.0f) * s, (kPanelW - 70.0f) * s,
+                                           (top + h - 4.0f) * s),
+                               textB, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                const wchar_t* collapse = L"收起";
+                ctx->DrawTextW(collapse, 2, m_smallFmt.get(),
+                               D2D1::RectF((kPanelW - 64.0f) * s, (top + 4.0f) * s, (kPanelW - 22.0f) * s,
+                                           (top + h - 4.0f) * s),
+                               subB, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        } else if (row.stackCount > 1) {
+            const float cardH = h - panel_layout::kStackPeekDip;
+            const int layers = std::min(2, row.stackCount - 1);
+            for (int k = 1; k <= layers; ++k) {
+                const float inset = 7.0f * static_cast<float>(k);
+                const D2D1_RECT_F pr = D2D1::RectF((14.0f + inset) * s, (top + cardH + (k - 1) * 4.0f) * s,
+                                                   (kPanelW - 14.0f - inset) * s,
+                                                   (top + cardH + (k - 1) * 4.0f + 4.0f) * s);
+                if (rowBg) ctx->FillRoundedRectangle(D2D1::RoundedRect(pr, 2.0f * s, 2.0f * s), rowBg.get());
+            }
+        }
+    }
+
+    if (m_panelLayout.showEmptyHint) {
+        const auto& r = m_panelLayout.emptyHint;
+        const float top = vp + r.t - scroll;
+        if (top + (r.b - r.t) >= vp && top <= vb && m_smallLeadFmt) {
+            const wchar_t* hint = (m_dndEnabled || m_quietHoursActive) ? L"免打扰中 · 暂无未读通知"
+                                                                       : L"暂无未读通知，下方可放置小组件";
+            ctx->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), m_smallLeadFmt.get(),
+                           D2D1::RectF(r.l * s, (top + 8.0f) * s, r.r * s, (top + 30.0f) * s), subB,
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    // 编辑态：选中描边、移除徽标与拖动落点高亮
+    if (m_editingWidgets) {
+        for (int i = 0; i < static_cast<int>(m_panelLayout.widgets.size()) &&
+                        i < static_cast<int>(m_panelWidgets.size());
+             ++i) {
+            const auto& r = m_panelLayout.widgets[i];
+            const float top = vp + r.t - scroll;
+            const D2D1_RECT_F wr = D2D1::RectF(r.l * s, top * s, r.r * s, (top + r.b - r.t) * s);
+            const bool target = (m_dragWidget >= 0 && m_dropWidget == i && m_dropWidget != m_dragWidget);
+            const bool selected = (m_dragWidget == i && m_dragMoved);
+            const bool focused = (m_keyFocus && m_dragWidget < 0 && m_hoverWidget == i);
+            if (target || selected || focused) {
+                ctx->DrawRoundedRectangle(D2D1::RoundedRect(wr, 13.0f * s, 13.0f * s), accentB,
+                                          (target ? 2.4f : focused ? 2.0f : 1.4f) * s);
+            }
+            const float bx = r.l * s;
+            const float by = top * s;
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 9.0f * s, 9.0f * s), redB);
+            const float d = 3.0f * s;
+            ctx->DrawLine(D2D1::Point2F(bx - d, by - d), D2D1::Point2F(bx + d, by + d), whiteB.get(), 1.4f * s);
+            ctx->DrawLine(D2D1::Point2F(bx + d, by - d), D2D1::Point2F(bx - d, by + d), whiteB.get(), 1.4f * s);
+        }
+    }
+    ctx->PopAxisAlignedClip();
+
+    // 固定底栏：右侧「编辑小组件 / 完成」，编辑态左侧「添加小组件」
+    if (!m_hasDetail && m_centerFmt) {
+        auto drawBtn = [&](const panel_layout::RectDip& r, const std::wstring& label, bool primary) {
+            const D2D1_RECT_F br = D2D1::RectF(r.l * s, r.t * s, r.r * s, r.b * s);
+            LiquidGlass::DrawGlassPill(ctx, br, 9.0f * s, false, primary,
+                                       D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), m_theme.dark, s);
+            ctx->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_centerFmt.get(), br,
+                           primary ? whiteB.get() : textB);
+        };
+        drawBtn(m_panelLayout.editBtn, m_editingWidgets ? L"完成" : L"编辑小组件", m_editingWidgets);
+        if (m_panelLayout.editing) drawBtn(m_panelLayout.addBtn, L"添加小组件", false);
+    }
 }
 
 void NotificationCenterWindow::ApplyCardSlotTransforms() {
@@ -730,14 +992,15 @@ void NotificationCenterWindow::ApplyCardSlotTransforms() {
             alpha = 1.0f - easeOutCubic;
             sc = 1.0f - 0.04f * easeOutCubic;
         }
-        const float yDip = sl.yDip.value - scrollDip;
-        const bool inView = (yDip + sl.cardHeightDip >= 116.0f && yDip <= m_panelHDip + 20.0f);
+        const float screenTop = m_panelLayout.viewportTop + sl.yDip.value - scrollDip;
+        const bool inView = (screenTop + sl.cardHeightDip >= m_panelLayout.viewportTop - 8.0f &&
+                             screenTop <= m_panelLayout.viewportBottom + 8.0f);
         sl.visual.IsVisible(inView || sl.dismissing);
         if (inView || sl.dismissing) {
             sl.visual.CenterPoint({static_cast<float>(sl.surfWPx) * 0.5f,
                                    static_cast<float>(sl.surfHPx) * 0.5f, 0.0f});
             sl.visual.Scale({sc, sc, 1.0f});
-            sl.visual.Offset({padPx + (14.0f + shiftXDip) * s, padPx + yDip * s, 0.0f});
+            sl.visual.Offset({padPx + (14.0f + shiftXDip) * s, padPx + screenTop * s, 0.0f});
             sl.visual.Opacity(mathx::Clamp(alpha, 0.0f, 1.0f));
         }
     }
@@ -758,21 +1021,21 @@ void NotificationCenterWindow::Show(const std::wstring& quickNote, HMONITOR moni
     KillTimer(m_hwnd, kTimerIdleGpuTrim);
     HideBannerImmediate();
 
-    m_note = quickNote;
+    (void)quickNote;  // 快捷便签作为 note 组件由桌面宿主共享，面板不再单独持有编辑副本
     m_theme = theme;
     m_dpiScale = std::max(1.0f, dpiScale);
-    m_editingNote = false;
     m_hasDetail = false;
     m_panelClosing = false;
     m_panelCloseSec = 0.0f;
     m_panelPointerOver = false;
-
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    m_calYear = st.wYear;
-    m_calMonth = st.wMonth;
-    m_metrics = m_metricsSampler.SampleMetrics();
+    m_editingWidgets = false;
+    m_keyFocus = false;
+    m_hoverWidget = -1;
+    m_dragWidget = -1;
+    m_dropWidget = -1;
+    m_dragMoved = false;
     RefreshNotifications(true);
+    ReloadPanelWidgets();
 
     HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
@@ -791,12 +1054,6 @@ void NotificationCenterWindow::Show(const std::wstring& quickNote, HMONITOR moni
     EnsurePanelFormats();
 
     const float padPx = m_glass.ShadowPadPx();
-    if (m_cardsClip) {
-        m_cardsClip.LeftInset(padPx + 12.0f * m_dpiScale);
-        m_cardsClip.TopInset(padPx + 132.0f * m_dpiScale);
-        m_cardsClip.RightInset(padPx + 12.0f * m_dpiScale);
-        m_cardsClip.BottomInset(padPx + 14.0f * m_dpiScale);
-    }
 
     // 严密夹紧在显示器边界以内（VIS-09）：安全保证 hi >= lo，防止超低分辨率下 std::clamp 断言/溢画
     const int minLeft = static_cast<int>(mi.rcMonitor.left);
@@ -833,8 +1090,13 @@ void NotificationCenterWindow::FinishHideImmediate() {
     m_panelAnimating = false;
     m_panelPointerOver = false;
     m_scrollingAnim = false;
-    m_editingNote = false;
+    m_editingWidgets = false;
+    m_keyFocus = false;
     m_hasDetail = false;
+    if (m_widgetHost.release) m_widgetHost.release();
+    m_panelHostTypes.clear();
+    m_panelHostDims.clear();
+    m_panelHostDpi = 0.0f;
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerTick);
         ShowWindow(m_hwnd, SW_HIDE);
@@ -857,16 +1119,15 @@ void NotificationCenterWindow::Hide(bool animate) {
     m_panelClosing = true;
     m_panelAnimating = true;
     m_panelCloseSec = 0.0f;
-    m_editingNote = false;
+    m_dragWidget = -1;
+    m_dropWidget = -1;
     KillTimer(m_hwnd, kTimerTick);
     WakeAnimLoop();
 }
 
 void NotificationCenterWindow::SyncQuickNote(const std::wstring& quickNote) {
-    m_note = quickNote;
-    m_noteEdit.ResetToEnd(m_note.size());
-    m_noteImeComp.clear();
-    if (m_visible && m_activeTab == 1) Redraw();
+    (void)quickNote;  // 面板 note 组件直接读取桌面宿主的共享便签
+    if (m_visible) Redraw();
 }
 
 void NotificationCenterWindow::ShowBanner(const SystemNotificationItem& item, HMONITOR monitor, float dpiScale,
@@ -1053,18 +1314,21 @@ bool NotificationCenterWindow::Step(float dt) {
             }
         }
 
-        // 3. 通知中心独立卡片 240Hz 零重绘动画（滚轮惯性 + 单条/瀑布流左滑清除 + 剩余卡片丝滑上移补位）
-        if (m_activeTab == 0 && !m_hasDetail && !m_cardSlots.empty()) {
-            bool cardsMoving = false;
+        // 3. 统一面板滚动 + 通知卡片弹簧动画（组件随滚动重绘，通知卡片仅更新合成偏移）
+        if (!m_hasDetail) {
+            bool moving = false;
+            bool scrollMoved = false;
             if (m_scrollingAnim) {
                 const SpringParams scrSp = SpringParams::FromResponse(0.14f, 0.92f);
+                const float prevScroll = m_scrollSpring.value;
                 const bool sMov = m_scrollSpring.Step(clampedDt, scrSp, 0.25f);
                 if (!sMov) {
                     m_scrollSpring.Snap(m_scrollSpring.target);
                     m_scrollingAnim = false;
                 } else {
-                    cardsMoving = true;
+                    moving = true;
                 }
+                if (std::fabs(m_scrollSpring.value - prevScroll) > 0.5f) scrollMoved = true;
             }
 
             const SpringParams ySp = SpringParams::FromResponse(0.20f, 0.86f);
@@ -1080,23 +1344,23 @@ bool NotificationCenterWindow::Step(float dt) {
                         removedAny = true;
                         continue;
                     }
-                    cardsMoving = true;
+                    moving = true;
                 } else {
                     if (it->yDip.Step(clampedDt, ySp, 0.20f)) {
-                        cardsMoving = true;
+                        moving = true;
                     }
                 }
                 ++it;
             }
 
-            if (cardsMoving || removedAny) {
+            if (moving || removedAny || scrollMoved) {
                 ApplyCardSlotTransforms();
+                if (scrollMoved || removedAny) Redraw();  // 组件内容绘制在面板前景层，随滚动/空态重绘
                 if (removedAny && m_cardSlots.empty()) {
                     if (m_cardsViewport) m_cardsViewport.IsVisible(false);
-                    Redraw();  // 仅在最后一张彻底滑出变空时画 1 次空态提示
                 }
             }
-            active |= cardsMoving;
+            active |= moving || scrollMoved;
         }
     }
 
@@ -1174,13 +1438,13 @@ void NotificationCenterWindow::Redraw() {
     GetLocalTime(&now);
     static const wchar_t* kDays[] = {L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六"};
 
-    const bool showCardsLayer = (m_activeTab == 0 && !m_hasDetail && !m_cardSlots.empty());
+    const bool showCardsLayer = (!m_hasDetail && !m_cardSlots.empty());
     if (m_cardsViewport) {
         m_cardsViewport.IsVisible(showCardsLayer);
     }
 
     IconBitmap detailIcon;
-    if (m_activeTab == 0 && m_hasDetail) {
+    if (m_hasDetail) {
         ResolveNotificationIcon(m_detailItem, detailIcon);
     }
 
@@ -1251,26 +1515,7 @@ void NotificationCenterWindow::Redraw() {
                            silenceActive ? whiteB.get() : textB.get());
         }
 
-        // 2. 分段切换栏：「通知中心 (N)」 | 「小组件与便签」
-        const D2D1_RECT_F segBar = D2D1::RectF(14.0f * s, 92.0f * s, (kPanelW - 14.0f) * s, 124.0f * s);
-        LiquidGlass::DrawSegmentedTrack(ctx, segBar, 10.0f * s, m_theme.dark, s);
-        const float halfW = (kPanelW - 34.0f) * 0.5f;
-        const D2D1_RECT_F seg0 = D2D1::RectF(17.0f * s, 95.0f * s, (17.0f + halfW) * s, 121.0f * s);
-        const D2D1_RECT_F seg1 =
-            D2D1::RectF((17.0f + halfW) * s, 95.0f * s, (kPanelW - 17.0f) * s, 121.0f * s);
-        LiquidGlass::DrawGlassPill(ctx, m_activeTab == 0 ? seg0 : seg1, 8.0f * s, false, true,
-                                   D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), m_theme.dark, s);
-        if (m_centerFmt) {
-            const std::wstring tab0 = L"通知中心 (" + std::to_wstring(m_items.size()) + L")";
-            const wchar_t* tab1 = L"小组件与便签";
-            ctx->DrawTextW(tab0.c_str(), static_cast<UINT32>(tab0.size()), m_centerFmt.get(), seg0,
-                           m_activeTab == 0 ? whiteB.get() : textB.get());
-            ctx->DrawTextW(tab1, static_cast<UINT32>(wcslen(tab1)), m_centerFmt.get(), seg1,
-                           m_activeTab == 1 ? whiteB.get() : textB.get());
-        }
-
-        if (m_activeTab == 0) {
-            if (m_hasDetail) {
+        if (m_hasDetail) {
                 const D2D1_RECT_F backBtn = D2D1::RectF(14.0f * s, 134.0f * s, 108.0f * s, 162.0f * s);
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(backBtn, 8.0f * s, 8.0f * s), cardHover.get());
                 if (m_centerFmt) {
@@ -1335,140 +1580,9 @@ void NotificationCenterWindow::Redraw() {
                                                (m_panelHDip - 28.0f) * s),
                                    textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
-            } else if (m_cardSlots.empty()) {
-                m_maxScrollDip = 0.0f;
-                m_scrollSpring.Snap(0.0f);
-                const D2D1_RECT_F emptyRc =
-                    D2D1::RectF(14.0f * s, 136.0f * s, (kPanelW - 14.0f) * s, 320.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(emptyRc, 14.0f * s, 14.0f * s), cardBg.get());
-                if (m_centerFmt) {
-                    const wchar_t* e1 =
-                        (m_dndEnabled || m_quietHoursActive) ? L"已开启通知免打扰 / 静默时段" : L"暂无未读系统通知";
-                    ctx->DrawTextW(e1, static_cast<UINT32>(wcslen(e1)), m_centerFmt.get(),
-                                   D2D1::RectF(24.0f * s, 198.0f * s, (kPanelW - 24.0f) * s, 224.0f * s),
-                                   textB.get());
-                }
-                if (m_smallFmt) {
-                    const wchar_t* e2 =
-                        (m_dndEnabled || m_quietHoursActive)
-                            ? L"免打扰期间已暂停右上角横幅与图标弹跳提醒\n点击上方「免打扰」按钮可随时恢复，或在设置中调整静默时段与黑名单"
-                            : L"MacDock 会实时接管并展示 Windows 系统通知\n悬停通知卡片可点击「静默应用」，或在偏好设置中管理黑名单与静默时段";
-                    ctx->DrawTextW(e2, static_cast<UINT32>(wcslen(e2)), m_smallFmt.get(),
-                                   D2D1::RectF(28.0f * s, 230.0f * s, (kPanelW - 28.0f) * s, 290.0f * s),
-                                   subB.get());
-                }
-            }
-            // 有通知卡片时全部交由独立 GPU 卡片层 m_cardsViewport 渲染，本外壳层 0 卡片重绘！
         } else {
-            // ---- 视图 1：月历 + CPU/内存仪表 + 可编辑快捷便签 ----
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(14.0f * s, 134.0f * s, (kPanelW - 14.0f) * s, 340.0f * s),
-                                  12.0f * s, 12.0f * s),
-                cardBg.get());
-            wchar_t ymBuf[32]{};
-            swprintf_s(ymBuf, L"%d年 %d月", m_calYear, m_calMonth);
-            if (m_titleFmt) {
-                ctx->DrawTextW(ymBuf, static_cast<UINT32>(wcslen(ymBuf)), m_titleFmt.get(),
-                               D2D1::RectF(26.0f * s, 144.0f * s, 210.0f * s, 166.0f * s), textB.get());
-            }
-            if (m_centerFmt) {
-                ctx->DrawTextW(L"<", 1, m_centerFmt.get(),
-                               D2D1::RectF(272.0f * s, 142.0f * s, 298.0f * s, 166.0f * s), textB.get());
-                ctx->DrawTextW(L">", 1, m_centerFmt.get(),
-                               D2D1::RectF(302.0f * s, 142.0f * s, 328.0f * s, 166.0f * s), textB.get());
-            }
-            static const wchar_t* kWk[] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
-            const float colW = (kPanelW - 44.0f) / 7.0f;
-            for (int c = 0; c < 7; ++c) {
-                if (m_smallFmt) {
-                    ctx->DrawTextW(kWk[c], 1, m_smallFmt.get(),
-                                   D2D1::RectF((22.0f + c * colW) * s, 170.0f * s,
-                                               (22.0f + (c + 1) * colW) * s, 188.0f * s),
-                                   subB.get());
-                }
-            }
-            const int firstWd = FirstWeekdayOfMonth(m_calYear, m_calMonth);
-            const int days = DaysInMonth(m_calYear, m_calMonth);
-            for (int d = 1; d <= days; ++d) {
-                const int cell = firstWd + (d - 1);
-                const int r = cell / 7;
-                const int c = cell % 7;
-                const float x0 = (22.0f + c * colW) * s;
-                const float y0 = (190.0f + r * 24.0f) * s;
-                const bool isToday = (m_calYear == now.wYear && m_calMonth == now.wMonth && d == now.wDay);
-                if (isToday) {
-                    ctx->FillEllipse(
-                        D2D1::Ellipse(D2D1::Point2F(x0 + colW * 0.5f * s, y0 + 11.0f * s), 10.5f * s,
-                                      10.5f * s),
-                        redB.get());
-                }
-                if (m_centerFmt) {
-                    const std::wstring ds = std::to_wstring(d);
-                    ctx->DrawTextW(ds.c_str(), static_cast<UINT32>(ds.size()), m_centerFmt.get(),
-                                   D2D1::RectF(x0, y0, x0 + colW * s, y0 + 22.0f * s),
-                                   isToday ? whiteB.get() : textB.get());
-                }
-            }
-
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(14.0f * s, 350.0f * s, (kPanelW - 14.0f) * s, 462.0f * s),
-                                  12.0f * s, 12.0f * s),
-                cardBg.get());
-            DrawRingGauge(ctx, 96.0f * s, 402.0f * s, 30.0f * s, 5.5f * s, m_metrics.cpuPercent, trackB.get(),
-                          accentB.get());
-            DrawRingGauge(ctx, 256.0f * s, 402.0f * s, 30.0f * s, 5.5f * s, m_metrics.ramPercent, trackB.get(),
-                          greenB.get());
-            wchar_t cpuBuf[32]{}, ramBuf[32]{}, ramSub[48]{};
-            swprintf_s(cpuBuf, L"%.0f%%", m_metrics.cpuPercent);
-            swprintf_s(ramBuf, L"%.0f%%", m_metrics.ramPercent);
-            swprintf_s(ramSub, L"内存 %.1f/%.0fGB", m_metrics.ramUsedGb, m_metrics.ramTotalGb);
-            if (m_centerFmt) {
-                ctx->DrawTextW(cpuBuf, static_cast<UINT32>(wcslen(cpuBuf)), m_centerFmt.get(),
-                               D2D1::RectF(60.0f * s, 390.0f * s, 132.0f * s, 414.0f * s), textB.get());
-                ctx->DrawTextW(ramBuf, static_cast<UINT32>(wcslen(ramBuf)), m_centerFmt.get(),
-                               D2D1::RectF(220.0f * s, 390.0f * s, 292.0f * s, 414.0f * s), textB.get());
-            }
-            if (m_smallFmt) {
-                const wchar_t* cpuLbl = L"CPU 处理器";
-                ctx->DrawTextW(cpuLbl, static_cast<UINT32>(wcslen(cpuLbl)), m_smallFmt.get(),
-                               D2D1::RectF(24.0f * s, 438.0f * s, 168.0f * s, 456.0f * s), subB.get());
-                ctx->DrawTextW(ramSub, static_cast<UINT32>(wcslen(ramSub)), m_smallFmt.get(),
-                               D2D1::RectF(180.0f * s, 438.0f * s, 332.0f * s, 456.0f * s), subB.get());
-            }
-
-            if (m_panelHDip > 504.0f) {
-                const D2D1_RECT_F noteCard =
-                    D2D1::RectF(14.0f * s, 472.0f * s, (kPanelW - 14.0f) * s, (m_panelHDip - 14.0f) * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(noteCard, 12.0f * s, 12.0f * s), cardBg.get());
-                if (m_editingNote) {
-                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(noteCard, 12.0f * s, 12.0f * s), accentB.get(),
-                                              1.5f * s);
-                }
-                if (m_titleFmt) {
-                    const wchar_t* nt =
-                        m_editingNote ? L"快捷便签（正在编辑，按 Esc 完成）" : L"快捷便签（点击编辑）";
-                    ctx->DrawTextW(nt, static_cast<UINT32>(wcslen(nt)), m_titleFmt.get(),
-                                   D2D1::RectF(26.0f * s, 480.0f * s, (kPanelW - 26.0f) * s, 502.0f * s),
-                                   textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                }
-                if (m_bodyFmt) {
-                    m_noteEdit.Clamp(m_note.size());
-                    std::wstring textToDraw;
-                    if (m_editingNote) {
-                        textToDraw.reserve(m_note.size() + m_noteImeComp.size() + 2);
-                        textToDraw.append(m_note.substr(0, m_noteEdit.caret));
-                        if (!m_noteImeComp.empty()) textToDraw.append(m_noteImeComp);
-                        textToDraw.push_back(L'|');
-                        textToDraw.append(m_note.substr(m_noteEdit.caret));
-                    } else {
-                        textToDraw = m_note;
-                    }
-                    ctx->DrawTextW(textToDraw.c_str(), static_cast<UINT32>(textToDraw.size()), m_bodyFmt.get(),
-                                   D2D1::RectF(26.0f * s, 506.0f * s, (kPanelW - 26.0f) * s,
-                                               (m_panelHDip - 22.0f) * s),
-                                   textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                }
-            }
+            DrawPanelWidgets(ctx);
+            DrawPanelScaffold(ctx, textB.get(), subB.get(), accentB.get(), redB.get());
         }
     });
 }
@@ -1599,7 +1713,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
         if (m_visible && !m_panelClosing) {
             if (m_hasDetail) {
                 Redraw();
-            } else if (m_activeTab == 0) {
+            } else {
                 for (auto& sl : m_cardSlots) {
                     if (!sl.dismissing) RedrawSingleCardSlot(sl);
                 }
@@ -1607,6 +1721,12 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
         }
         return 0;
     }
+
+    auto panelPoint = [&](float& lx, float& ly) {
+        const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
+        lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
+        ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+    };
 
     switch (msg) {
         case WM_ACTIVATE:
@@ -1624,30 +1744,62 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (wParam == kTimerTick && m_visible && !m_panelClosing) {
                 // 240Hz 卡片清除/补位动画进行中不打断帧率，等动画静止再刷新秒钟和列表
                 if (IsAnimating()) return 0;
-                m_metrics = m_metricsSampler.SampleMetrics();
-                if (m_activeTab == 0 && !m_hasDetail) {
-                    const size_t prevCnt = m_items.size();
-                    const uint64_t prevHeadId = m_items.empty() ? 0 : m_items.front().id;
+                if (!m_hasDetail) {
                     RefreshNotifications(false);
-                    const uint64_t nextHeadId = m_items.empty() ? 0 : m_items.front().id;
-                    if (m_items.size() != prevCnt || nextHeadId != prevHeadId) {
+                    std::wstring sig;
+                    sig.reserve(m_items.size() * 32);
+                    for (const auto& it : m_items) {
+                        sig += std::to_wstring(it.id);
+                        sig.push_back(L'|');
+                        sig += it.appName;
+                        sig.push_back(L'|');
+                        sig += it.title;
+                        sig.push_back(L'|');
+                        sig += it.timeText;
+                        sig.push_back(L'|');
+                        sig += it.body;
+                        sig.push_back(L'\n');
+                    }
+                    if (sig != m_itemsSig) {
+                        m_itemsSig = std::move(sig);
                         SyncCardSlots(false);
-                        WakeAnimLoop();
                     }
                 }
+                if (m_widgetHost.tick) m_widgetHost.tick();
                 Redraw();
             }
             return 0;
 
-        case WM_MOUSEWHEEL:
-            if (m_activeTab == 0 && !m_hasDetail && !m_cardSlots.empty()) {
+        case WM_MOUSEWHEEL: {
+            if (!m_hasDetail) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                m_scrollSpring.target = mathx::Clamp(m_scrollSpring.target - (delta > 0 ? 54.0f : -54.0f), 0.0f,
-                                                     std::max(0.0f, m_maxScrollDip));
+                // 滚动范围由整个面板内容决定（通知行 + 组件网格），不是单个通知组（集成边界①）。
+                m_scrollSpring.target =
+                    mathx::Clamp(m_scrollSpring.target - (delta > 0 ? 54.0f : -54.0f), 0.0f,
+                                 std::max(0.0f, m_panelLayout.maxScroll));
+                m_maxScrollDip = m_panelLayout.maxScroll;
                 m_scrollingAnim = true;
                 WakeAnimLoop();
             }
             return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            float lx = 0.0f, ly = 0.0f;
+            panelPoint(lx, ly);
+            if (!m_hasDetail && m_editingWidgets) {
+                const auto hit = panel_layout::HitTest(m_panelLayout, lx, ly, m_scrollSpring.value);
+                if (hit.kind == panel_layout::HitWidget) {
+                    m_dragWidget = hit.index;
+                    m_dropWidget = hit.index;
+                    m_dragMoved = false;
+                    m_dragStartX = lx;
+                    m_dragStartY = ly;
+                    SetCapture(hwnd);
+                }
+            }
+            return 0;
+        }
 
         case WM_MOUSEMOVE: {
             if (!m_panelPointerOver) {
@@ -1655,18 +1807,37 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
             }
-            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            if (m_activeTab == 0 && !m_hasDetail) {
+            float lx = 0.0f, ly = 0.0f;
+            panelPoint(lx, ly);
+            m_panelMouseX = lx;
+            m_panelMouseY = ly;
+
+            if (m_dragWidget >= 0 && m_editingWidgets) {
+                if (!m_dragMoved && (std::fabs(lx - m_dragStartX) > 5.0f || std::fabs(ly - m_dragStartY) > 5.0f)) {
+                    m_dragMoved = true;
+                }
+                if (m_dragMoved) {
+                    const float contentY = ly - m_panelLayout.viewportTop + m_scrollSpring.value;
+                    const int drop = panel_layout::DropIndex(m_panelLayout, lx, contentY);
+                    if (drop != m_dropWidget) {
+                        m_dropWidget = drop;
+                        Redraw();
+                    }
+                }
+                return 0;
+            }
+
+            if (!m_hasDetail) {
+                const auto hit = panel_layout::HitTest(m_panelLayout, lx, ly, m_scrollSpring.value);
+                const bool overRow = hit.kind == panel_layout::HitRow && hit.index >= 0 &&
+                                     hit.index < static_cast<int>(m_rows.size()) && !m_rows[hit.index].header;
+                const int hoveredItem = overRow ? m_rows[hit.index].item : -1;
                 const float cardW = kPanelW - 28.0f;
                 const float scrollDip = m_scrollSpring.value;
                 for (auto& sl : m_cardSlots) {
                     if (sl.dismissing) continue;
-                    const float topY = sl.yDip.value - scrollDip;
-                    const bool insideClip = (ly >= 132.0f && ly <= m_panelHDip - 14.0f);
-                    const bool hov = insideClip && (lx >= 14.0f && lx <= 14.0f + cardW && ly >= topY &&
-                                                    ly <= topY + sl.cardHeightDip);
+                    const float topY = m_panelLayout.viewportTop + sl.yDip.value - scrollDip;
+                    const bool hov = (sl.itemIndex == hoveredItem);
                     const bool hcl = hov && (lx >= 14.0f + cardW - 28.0f && lx <= 14.0f + cardW - 8.0f &&
                                              ly >= topY + 8.0f && ly <= topY + 28.0f);
                     const bool hmu = hov && !sl.item.appName.empty() &&
@@ -1680,13 +1851,22 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                         RedrawSingleCardSlot(sl);
                     }
                 }
+                const int wh = (hit.kind == panel_layout::HitWidget || hit.kind == panel_layout::HitWidgetRemove)
+                                   ? hit.index
+                                   : -1;
+                if (wh != m_hoverWidget) {
+                    m_hoverWidget = wh;
+                    m_keyFocus = false;
+                    if (m_editingWidgets) Redraw();
+                }
             }
             return 0;
         }
 
         case WM_MOUSELEAVE:
             m_panelPointerOver = false;
-            if (m_activeTab == 0 && !m_hasDetail) {
+            if (!m_keyFocus) m_hoverWidget = -1;
+            if (!m_hasDetail) {
                 for (auto& sl : m_cardSlots) {
                     if (!sl.dismissing && (sl.hovered || sl.hoverClose || sl.hoverMute)) {
                         sl.hovered = false;
@@ -1695,56 +1875,102 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                         RedrawSingleCardSlot(sl);
                     }
                 }
+                if (m_editingWidgets) Redraw();
             }
             return 0;
 
         case WM_RBUTTONUP: {
-            if (m_activeTab == 0 && !m_hasDetail) {
-                const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-                const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-                const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-                if (ly >= 132.0f && ly <= m_panelHDip - 14.0f) {
-                    const float cardW = kPanelW - 28.0f;
-                    const float scrollDip = m_scrollSpring.value;
-                    for (auto& sl : m_cardSlots) {
-                        if (sl.dismissing) continue;
-                        const float topY = sl.yDip.value - scrollDip;
-                        if (lx < 14.0f || lx > 14.0f + cardW || ly < topY || ly > topY + sl.cardHeightDip) continue;
-                        const SystemNotificationItem target = sl.item;
-                        HMENU menu = CreatePopupMenu();
-                        if (menu) {
-                            AppendMenuW(menu, MF_STRING, 201, L"定位并打开窗口");
-                            if (!target.appName.empty()) {
-                                const std::wstring muteLbl = L"静默「" + target.appName + L"」的所有通知";
-                                AppendMenuW(menu, MF_STRING, 202, muteLbl.c_str());
-                            }
-                            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                            AppendMenuW(menu, MF_STRING, 203, L"清除此条通知");
-                            POINT pt{};
-                            GetCursorPos(&pt);
-                            m_contextMenuOpen = true;
-                            const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                                            pt.x, pt.y, 0, hwnd, nullptr);
-                            m_contextMenuOpen = false;
-                            DestroyMenu(menu);
-                            if (cmd == 201) {
-                                Hide(false);
-                                if (m_onActivateItem) m_onActivateItem(target);
-                            } else if (cmd == 202 && !target.appName.empty()) {
-                                if (m_onMuteApp) m_onMuteApp(target.appName);
-                                RefreshNotifications(false);
-                                SyncCardSlots(false);
-                                Redraw();
-                                WakeAnimLoop();
-                            } else if (cmd == 203) {
-                                if (m_feed) m_feed->Dismiss(target.id);
-                                RefreshNotifications(false);
-                                SyncCardSlots(false);
-                                Redraw();
-                                WakeAnimLoop();
-                            }
-                        }
-                        return 0;
+            float lx = 0.0f, ly = 0.0f;
+            panelPoint(lx, ly);
+            if (m_hasDetail) return 0;
+            const auto hit = panel_layout::HitTest(m_panelLayout, lx, ly, m_scrollSpring.value);
+            if (m_editingWidgets && (hit.kind == panel_layout::HitWidget ||
+                                     hit.kind == panel_layout::HitWidgetRemove) &&
+                hit.index >= 0 && hit.index < static_cast<int>(m_panelWidgets.size())) {
+                const int idx = hit.index;
+                const WidgetConfig& wc = m_panelWidgets[idx];
+                const widget_gallery::WidgetDescriptor* desc = widget_gallery::FindBuiltin(wc.type);
+                std::vector<widget_gallery::WidgetSize> supported;
+                if (m_widgetHost.sizes) {
+                    supported = m_widgetHost.sizes(wc);
+                } else if (desc) {
+                    supported = desc->sizes;
+                }
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                UINT cmdId = 301;
+                {
+                    for (widget_gallery::WidgetSize sz : supported) {
+                        const std::wstring token(widget_gallery::SizeToken(sz));
+                        const wchar_t* label = (sz == widget_gallery::Small) ? L"小号 (1×1)"
+                                              : (sz == widget_gallery::Medium) ? L"中号 (2×1)"
+                                                                               : L"大号 (2×2)";
+                        UINT flags = MF_STRING;
+                        if (wc.size == token) flags |= MF_CHECKED;
+                        AppendMenuW(menu, flags, cmdId, label);
+                        ++cmdId;
+                    }
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 310, L"移除此小组件");
+                POINT pt{};
+                GetCursorPos(&pt);
+                m_contextMenuOpen = true;
+                const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0,
+                                                hwnd, nullptr);
+                m_contextMenuOpen = false;
+                DestroyMenu(menu);
+                if (cmd >= 301 && cmd < 310) {
+                    const size_t sizeIdx = cmd - 301;
+                    if (sizeIdx < supported.size()) {
+                        m_panelWidgets[idx].size = std::wstring(widget_gallery::SizeToken(supported[sizeIdx]));
+                        CommitPanelWidgets();
+                    }
+                } else if (cmd == 310) {
+                    m_panelWidgets.erase(m_panelWidgets.begin() + idx);
+                    m_panelSizes.erase(m_panelSizes.begin() + idx);
+                    m_hoverWidget = -1;
+                    CommitPanelWidgets();
+                }
+                return 0;
+            }
+
+            if (hit.kind == panel_layout::HitRow && hit.index >= 0 &&
+                hit.index < static_cast<int>(m_rows.size()) && !m_rows[hit.index].header) {
+                const int item = m_rows[hit.index].item;
+                if (item < 0 || item >= static_cast<int>(m_items.size())) return 0;
+                const SystemNotificationItem target = m_items[item];
+                HMENU menu = CreatePopupMenu();
+                if (menu) {
+                    AppendMenuW(menu, MF_STRING, 201, L"定位并打开窗口");
+                    if (!target.appName.empty()) {
+                        const std::wstring muteLbl = L"静默「" + target.appName + L"」的所有通知";
+                        AppendMenuW(menu, MF_STRING, 202, muteLbl.c_str());
+                    }
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, 203, L"清除此条通知");
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    m_contextMenuOpen = true;
+                    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y,
+                                                    0, hwnd, nullptr);
+                    m_contextMenuOpen = false;
+                    DestroyMenu(menu);
+                    if (cmd == 201) {
+                        Hide(false);
+                        if (m_onActivateItem) m_onActivateItem(target);
+                    } else if (cmd == 202 && !target.appName.empty()) {
+                        if (m_onMuteApp) m_onMuteApp(target.appName);
+                        RefreshNotifications(false);
+                        SyncCardSlots(false);
+                        Redraw();
+                        WakeAnimLoop();
+                    } else if (cmd == 203) {
+                        if (m_feed) m_feed->Dismiss(target.id);
+                        RefreshNotifications(false);
+                        SyncCardSlots(false);
+                        Redraw();
+                        WakeAnimLoop();
                     }
                 }
             }
@@ -1752,16 +1978,22 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
         }
 
         case WM_LBUTTONUP: {
-            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            if (m_dragWidget >= 0) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                FinishWidgetDrag();
+                return 0;
+            }
+
+            float lx = 0.0f, ly = 0.0f;
+            panelPoint(lx, ly);
 
             // 全部清除按钮（240Hz 纯 GPU 瀑布流交错左滑清除，0 次 D2D 重绘！）
             if (lx >= 252.0f && lx <= kPanelW - 22.0f && ly >= 20.0f && ly <= 44.0f) {
                 if (m_feed) m_feed->ClearAll();
                 m_items.clear();
+                m_itemsSig.clear();
                 m_hasDetail = false;
-                if (!m_cardSlots.empty() && m_activeTab == 0) {
+                if (!m_cardSlots.empty()) {
                     int visRank = 0;
                     for (auto& sl : m_cardSlots) {
                         if (!sl.dismissing) {
@@ -1771,11 +2003,14 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                             ++visRank;
                         }
                     }
-                    Redraw();  // 仅更新顶部「通知中心 (0)」计数与全部清除按钮色
+                    RefreshNotifications(false);
+                    SyncCardSlots(false);
+                    Redraw();  // 仅更新顶部未读计数与全部清除按钮色
                     WakeAnimLoop();
                 } else {
                     ClearCardSlotVisuals();
                     m_scrollSpring.Snap(0.0f);
+                    SyncCardSlots(true);
                     Redraw();
                 }
                 return 0;
@@ -1794,224 +2029,166 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 Redraw();
                 return 0;
             }
-            // 分段切换
-            if (ly >= 92.0f && ly <= 124.0f && lx >= 14.0f && lx <= kPanelW - 14.0f) {
-                m_activeTab = (lx < kPanelW * 0.5f) ? 0 : 1;
-                m_editingNote = false;
-                m_hasDetail = false;
-                if (m_activeTab == 0) SyncCardSlots(true);
-                Redraw();
+
+            if (m_hasDetail) {
+                if (lx >= 14.0f && lx <= 108.0f && ly >= 134.0f && ly <= 162.0f) {
+                    m_hasDetail = false;
+                    SyncCardSlots(true);
+                    Redraw();
+                    return 0;
+                }
+                if (lx >= 114.0f && lx <= kPanelW - 116.0f && ly >= 134.0f && ly <= 162.0f) {
+                    const SystemNotificationItem target = m_detailItem;
+                    Hide(false);
+                    if (m_onActivateItem) m_onActivateItem(target);
+                    return 0;
+                }
+                if (lx >= kPanelW - 110.0f && lx <= kPanelW - 14.0f && ly >= 134.0f && ly <= 162.0f) {
+                    if (m_feed) m_feed->Dismiss(m_detailItem.id);
+                    m_hasDetail = false;
+                    RefreshNotifications(false);
+                    SyncCardSlots(true);
+                    Redraw();
+                    return 0;
+                }
+                if (!m_detailItem.appName.empty() && lx >= kPanelW - 106.0f && lx <= kPanelW - 24.0f &&
+                    ly >= 182.0f && ly <= 206.0f) {
+                    const std::wstring appToMute = m_detailItem.appName;
+                    m_hasDetail = false;
+                    if (m_onMuteApp) m_onMuteApp(appToMute);
+                    RefreshNotifications(false);
+                    SyncCardSlots(true);
+                    Redraw();
+                    return 0;
+                }
                 return 0;
             }
 
-            if (m_activeTab == 0) {
-                if (m_hasDetail) {
-                    if (lx >= 14.0f && lx <= 108.0f && ly >= 134.0f && ly <= 162.0f) {
-                        m_hasDetail = false;
-                        SyncCardSlots(true);
+            const auto hit = panel_layout::HitTest(m_panelLayout, lx, ly, m_scrollSpring.value);
+            switch (hit.kind) {
+                case panel_layout::HitEdit:
+                    m_editingWidgets = !m_editingWidgets;
+                    m_hoverWidget = -1;
+                    m_dragWidget = -1;
+                    m_dropWidget = -1;
+                    SyncCardSlots(true);
+                    Redraw();
+                    return 0;
+                case panel_layout::HitAdd:
+                    if (m_onOpenWidgetGallery) m_onOpenWidgetGallery();
+                    return 0;
+                case panel_layout::HitWidgetRemove:
+                    if (hit.index >= 0 && hit.index < static_cast<int>(m_panelWidgets.size())) {
+                        m_panelWidgets.erase(m_panelWidgets.begin() + hit.index);
+                        m_panelSizes.erase(m_panelSizes.begin() + hit.index);
+                        m_hoverWidget = -1;
+                        CommitPanelWidgets();
+                    }
+                    return 0;
+                case panel_layout::HitWidget:
+                    if (!m_editingWidgets && m_widgetHost.click && hit.index >= 0) {
+                        m_widgetHost.click(static_cast<size_t>(hit.index), hit.localX, hit.localY);
+                    }
+                    return 0;
+                case panel_layout::HitRow: {
+                    if (hit.index < 0 || hit.index >= static_cast<int>(m_rows.size())) return 0;
+                    const auto row = m_rows[hit.index];
+                    if (row.header) {
+                        if (row.group >= 0 && row.group < static_cast<int>(m_groups.size())) {
+                            const std::wstring app = m_groups[row.group].app;
+                            auto it = std::find(m_expandedApps.begin(), m_expandedApps.end(), app);
+                            int anchor = m_groups[row.group].items.empty() ? -1 : m_groups[row.group].items.front();
+                            if (it != m_expandedApps.end()) {
+                                m_expandedApps.erase(it);
+                            } else {
+                                m_expandedApps.push_back(app);
+                            }
+                            SyncCardSlots(false, anchor);
+                            Redraw();
+                            WakeAnimLoop();
+                        }
+                        return 0;
+                    }
+                    const int item = row.item;
+                    if (item < 0 || item >= static_cast<int>(m_items.size())) return 0;
+                    if (row.stackCount > 1) {
+                        int anchor = item;
+                        if (row.group >= 0 && row.group < static_cast<int>(m_groups.size()) &&
+                            !m_groups[row.group].items.empty()) {
+                            anchor = m_groups[row.group].items.front();
+                        }
+                        m_expandedApps.push_back(m_items[item].appName);
+                        SyncCardSlots(false, anchor);
                         Redraw();
+                        WakeAnimLoop();
                         return 0;
                     }
-                    if (lx >= 114.0f && lx <= kPanelW - 116.0f && ly >= 134.0f && ly <= 162.0f) {
-                        const SystemNotificationItem target = m_detailItem;
-                        Hide(false);
-                        if (m_onActivateItem) m_onActivateItem(target);
-                        return 0;
-                    }
-                    if (lx >= kPanelW - 110.0f && lx <= kPanelW - 14.0f && ly >= 134.0f && ly <= 162.0f) {
-                        if (m_feed) m_feed->Dismiss(m_detailItem.id);
-                        m_hasDetail = false;
-                        RefreshNotifications(false);
-                        SyncCardSlots(true);
-                        Redraw();
-                        return 0;
-                    }
-                    if (!m_detailItem.appName.empty() && lx >= kPanelW - 106.0f && lx <= kPanelW - 24.0f &&
-                        ly >= 182.0f && ly <= 206.0f) {
-                        const std::wstring appToMute = m_detailItem.appName;
-                        m_hasDetail = false;
+
+                    const float cardW = kPanelW - 28.0f;
+                    const bool hitMute = !m_items[item].appName.empty() &&
+                                         (hit.localX >= cardW - 94.0f && hit.localX <= cardW - 32.0f &&
+                                          hit.localY >= 8.0f && hit.localY <= 26.0f);
+                    if (hitMute) {
+                        const std::wstring appToMute = m_items[item].appName;
                         if (m_onMuteApp) m_onMuteApp(appToMute);
                         RefreshNotifications(false);
-                        SyncCardSlots(true);
+                        SyncCardSlots(false);
+                        Redraw();
+                        WakeAnimLoop();
+                        return 0;
+                    }
+                    const bool hitClose = (hit.localX >= cardW - 28.0f && hit.localX <= cardW - 8.0f &&
+                                           hit.localY >= 8.0f && hit.localY <= 28.0f);
+                    if (hitClose) {
+                        // 单条 240Hz 纯 GPU 左滑清除 + 其余卡片丝滑弹簧上移补位（支持连续狂点并发清除！）
+                        const uint64_t dismissId = m_items[item].id;
+                        for (auto& sl : m_cardSlots) {
+                            if (!sl.dismissing && sl.itemIndex == item) {
+                                sl.dismissing = true;
+                                sl.dismissElapsedSec = 0.0f;
+                                sl.dismissDelaySec = 0.0f;
+                            }
+                        }
+                        m_items.erase(m_items.begin() + item);
+                        m_itemsSig.clear();
+                        if (m_feed) m_feed->Dismiss(dismissId);
+                        SyncCardSlots(false);
+                        Redraw();  // 仅更新顶部未读计数，卡片全部保留各自 GPU 表面平滑滑出与上移
+                        WakeAnimLoop();
+                        return 0;
+                    }
+                    const SystemNotificationItem chosen = m_items[item];
+                    // UX-20：长正文或带截断通知点击直接进入详情页阅读全文（含「返回列表 / 定位对应窗口 / 清除此通知」），
+                    // 激活原本不可达的详情页视图；短通知仍一键直达原应用！
+                    if (chosen.body.size() > 54 || chosen.body.find(L'\n') != std::wstring::npos) {
+                        m_detailItem = chosen;
+                        m_hasDetail = true;
                         Redraw();
                         return 0;
                     }
-                } else if (ly >= 132.0f && ly <= m_panelHDip - 14.0f) {
-                    const float cardW = kPanelW - 28.0f;
-                    const float scrollDip = m_scrollSpring.value;
-                    for (auto& sl : m_cardSlots) {
-                        if (sl.dismissing) continue;
-                        const float topY = sl.yDip.value - scrollDip;
-                        if (lx < 14.0f || lx > 14.0f + cardW || ly < topY || ly > topY + sl.cardHeightDip) continue;
-
-                        const bool hitMute = !sl.item.appName.empty() &&
-                                             (lx >= 14.0f + cardW - 94.0f && lx <= 14.0f + cardW - 32.0f &&
-                                              ly >= topY + 8.0f && ly <= topY + 26.0f);
-                        if (hitMute) {
-                            const std::wstring appToMute = sl.item.appName;
-                            if (m_onMuteApp) m_onMuteApp(appToMute);
-                            RefreshNotifications(false);
-                            SyncCardSlots(false);
-                            Redraw();
-                            WakeAnimLoop();
-                            return 0;
-                        }
-
-                        const bool hitClose = (lx >= 14.0f + cardW - 28.0f && lx <= 14.0f + cardW - 8.0f &&
-                                               ly >= topY + 8.0f && ly <= topY + 28.0f);
-                        if (hitClose) {
-                            // 单条 240Hz 纯 GPU 左滑清除 + 其余卡片丝滑弹簧上移补位（支持连续狂点并发清除！）
-                            const uint64_t dismissId = sl.id;
-                            sl.dismissing = true;
-                            sl.dismissElapsedSec = 0.0f;
-                            sl.dismissDelaySec = 0.0f;
-                            m_items.erase(std::remove_if(m_items.begin(), m_items.end(),
-                                                         [dismissId](const SystemNotificationItem& it) {
-                                                             return it.id == dismissId;
-                                                         }),
-                                          m_items.end());
-                            if (m_feed) m_feed->Dismiss(dismissId);
-                            SyncCardSlots(false);
-                            Redraw();  // 仅更新顶部未读计数，卡片全部保留各自 GPU 表面平滑滑出与上移
-                            WakeAnimLoop();
-                            return 0;
-                        }
-                        const SystemNotificationItem chosen = sl.item;
-                        // UX-20：长正文或带截断通知点击直接进入详情页阅读全文（含「返回列表 / 定位对应窗口 / 清除此通知」），
-                        // 激活原本不可达的详情页视图；短通知仍一键直达原应用！
-                        if (chosen.body.size() > 54 || chosen.body.find(L'\n') != std::wstring::npos) {
-                            m_detailItem = chosen;
-                            m_hasDetail = true;
-                            Redraw();
-                            return 0;
-                        }
-                        Hide(false);
-                        if (m_onActivateItem) m_onActivateItem(chosen);
-                        return 0;
-                    }
+                    Hide(false);
+                    if (m_onActivateItem) m_onActivateItem(chosen);
+                    return 0;
                 }
-                return 0;
+                default:
+                    break;
             }
-
-            // Tab 1：月历翻页 & 便签编辑（年份安全夹紧在 [1900, 2100]）
-            if (ly >= 138.0f && ly <= 170.0f && lx >= 270.0f && lx <= 300.0f) {
-                if (m_calYear > 1900 || m_calMonth > 1) {
-                    if (--m_calMonth < 1) {
-                        m_calMonth = 12;
-                        --m_calYear;
-                    }
-                    if (m_calYear < 1900) {
-                        m_calYear = 1900;
-                        m_calMonth = 1;
-                    }
-                    Redraw();
-                }
-                return 0;
-            }
-            if (ly >= 138.0f && ly <= 170.0f && lx >= 301.0f && lx <= 332.0f) {
-                if (m_calYear < 2100 || m_calMonth < 12) {
-                    if (++m_calMonth > 12) {
-                        m_calMonth = 1;
-                        ++m_calYear;
-                    }
-                    if (m_calYear > 2100) {
-                        m_calYear = 2100;
-                        m_calMonth = 12;
-                    }
-                    Redraw();
-                }
-                return 0;
-            }
-            m_editingNote = (m_panelHDip > 504.0f && lx >= 14.0f && lx <= kPanelW - 14.0f && ly >= 472.0f &&
-                             ly <= m_panelHDip - 14.0f);
-            if (m_editingNote) {
-                m_noteEdit.ResetToEnd(m_note.size());
-                m_noteImeComp.clear();
-            }
-            Redraw();
             return 0;
         }
 
-        case WM_IME_STARTCOMPOSITION:
-            if (m_editingNote) {
-                if (HIMC himc = ImmGetContext(hwnd)) {
-                    COMPOSITIONFORM cf{};
-                    cf.dwStyle = CFS_POINT;
-                    cf.ptCurrentPos = {static_cast<LONG>((kShadowPad + 28.0f) * m_dpiScale),
-                                       static_cast<LONG>((kShadowPad + 534.0f) * m_dpiScale)};
-                    ImmSetCompositionWindow(himc, &cf);
-                    ImmReleaseContext(hwnd, himc);
-                }
-            }
-            break;
-
-        case WM_IME_COMPOSITION:
-            if (m_activeTab == 1 && m_editingNote) {
-                if (HIMC himc = ImmGetContext(hwnd)) {
-                    if ((lParam & GCS_COMPSTR) != 0) {
-                        const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
-                        if (bytes > 0) {
-                            std::wstring comp(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                            ImmGetCompositionStringW(himc, GCS_COMPSTR, comp.data(), static_cast<DWORD>(bytes));
-                            m_noteImeComp = std::move(comp);
-                        } else {
-                            m_noteImeComp.clear();
-                        }
-                        Redraw();
-                    }
-                    if ((lParam & GCS_RESULTSTR) != 0) {
-                        const LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
-                        m_noteImeComp.clear();
-                        if (bytes > 0) {
-                            std::wstring res(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                            ImmGetCompositionStringW(himc, GCS_RESULTSTR, res.data(), static_cast<DWORD>(bytes));
-                            if (text_edit::InsertText(m_note, m_noteEdit, res, 4096)) {
-                                if (m_onNoteChanged) m_onNoteChanged(m_note);
-                                Redraw();
-                            }
-                        }
-                        ImmReleaseContext(hwnd, himc);
-                        return 0;
-                    }
-                    ImmReleaseContext(hwnd, himc);
-                }
-            }
-            break;
-
-        case WM_IME_ENDCOMPOSITION:
-            if (!m_noteImeComp.empty()) {
-                m_noteImeComp.clear();
-                Redraw();
-            }
-            break;
-
-        case WM_CHAR:
-            if (m_activeTab == 1 && m_editingNote) {
-                const wchar_t ch = static_cast<wchar_t>(wParam);
-                bool changed = false;
-                if (ch == L'\r') {
-                    m_noteImeComp.clear();
-                    changed = text_edit::InsertText(m_note, m_noteEdit, L"\n", 4096);
-                } else if (ch == L'\b') {
-                    m_noteImeComp.clear();
-                    changed = text_edit::Backspace(m_note, m_noteEdit);
-                } else if (ch >= 0x20 && ch != 127) {
-                    m_noteImeComp.clear();
-                    changed = text_edit::InsertText(m_note, m_noteEdit, std::wstring(1, ch), 4096);
-                }
-                if (changed) {
-                    if (m_onNoteChanged) m_onNoteChanged(m_note);
-                    Redraw();
-                }
-                return 0;
-            }
-            break;
-
-        case WM_KEYDOWN:
+        case WM_KEYDOWN: {
             if (wParam == VK_ESCAPE) {
-                if (m_editingNote) {
-                    m_editingNote = false;
-                    m_noteImeComp.clear();
+                if (m_dragWidget >= 0) {
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    m_dragWidget = -1;
+                    m_dropWidget = -1;
+                    m_dragMoved = false;
+                    Redraw();
+                } else if (m_editingWidgets) {
+                    m_editingWidgets = false;
+                    m_keyFocus = false;
+                    m_hoverWidget = -1;
+                    SyncCardSlots(true);
                     Redraw();
                 } else if (m_hasDetail) {
                     m_hasDetail = false;
@@ -2022,64 +2199,78 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 }
                 return 0;
             }
-            if (m_activeTab == 1 && m_editingNote) {
-                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if (ctrl && wParam == 'V') {
-                    if (OpenClipboard(hwnd)) {
-                        if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                            if (const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                                std::wstring clip;
-                                for (const wchar_t* p = ptr; *p; ++p) {
-                                    if (*p == L'\r') continue;
-                                    if (*p == L'\n' || *p == L'\t' || *p >= 0x20) clip.push_back(*p);
-                                }
-                                GlobalUnlock(hData);
-                                m_noteImeComp.clear();
-                                if (!clip.empty() && text_edit::InsertText(m_note, m_noteEdit, clip, 4096)) {
-                                    if (m_onNoteChanged) m_onNoteChanged(m_note);
-                                    Redraw();
-                                }
-                            }
+            // 编辑态键盘：方向键选择，Ctrl+方向键移动，Enter/空格切换到下一个支持的尺寸，Delete 移除。
+            if (m_editingWidgets && m_dragWidget < 0 && !m_panelWidgets.empty() && !m_hasDetail) {
+                const int count = static_cast<int>(m_panelWidgets.size());
+                const int sel = (m_hoverWidget >= 0 && m_hoverWidget < count) ? m_hoverWidget : -1;
+                int dir = -1;
+                switch (wParam) {
+                    case VK_LEFT: dir = panel_layout::DirLeft; break;
+                    case VK_RIGHT: dir = panel_layout::DirRight; break;
+                    case VK_UP: dir = panel_layout::DirUp; break;
+                    case VK_DOWN: dir = panel_layout::DirDown; break;
+                    default: break;
+                }
+                if (dir >= 0) {
+                    const auto d = static_cast<panel_layout::Dir>(dir);
+                    const bool move = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    if (move && sel >= 0) {
+                        const int to = panel_layout::Neighbor(m_panelLayout, sel, d);
+                        if (to >= 0 && static_cast<size_t>(sel) < m_panelSizes.size() &&
+                            static_cast<size_t>(to) < m_panelSizes.size() &&
+                            panel_layout::MoveElement(m_panelWidgets, sel, to)) {
+                            panel_layout::MoveElement(m_panelSizes, sel, to);
+                            m_hoverWidget = to;
+                            m_keyFocus = true;
+                            CommitPanelWidgets();
+                            RevealPanelWidget(to);
                         }
-                        CloseClipboard();
+                    } else {
+                        const int next = panel_layout::Neighbor(m_panelLayout, sel, d);
+                        if (next >= 0) {
+                            m_hoverWidget = next;
+                            m_keyFocus = true;
+                            RevealPanelWidget(next);
+                        }
                     }
                     return 0;
                 }
-                if (ctrl && wParam == 'A') {
-                    text_edit::SelectAll(m_note, m_noteEdit);
-                    Redraw();
-                    return 0;
-                }
-                if (wParam == VK_LEFT) {
-                    text_edit::MoveLeft(m_note, m_noteEdit, shift);
-                    Redraw();
-                    return 0;
-                }
-                if (wParam == VK_RIGHT) {
-                    text_edit::MoveRight(m_note, m_noteEdit, shift);
-                    Redraw();
-                    return 0;
-                }
-                if (wParam == VK_HOME) {
-                    text_edit::MoveHome(m_note, m_noteEdit, shift);
-                    Redraw();
-                    return 0;
-                }
-                if (wParam == VK_END) {
-                    text_edit::MoveEnd(m_note, m_noteEdit, shift);
-                    Redraw();
-                    return 0;
-                }
-                if (wParam == VK_DELETE) {
-                    if (text_edit::DeleteForward(m_note, m_noteEdit)) {
-                        if (m_onNoteChanged) m_onNoteChanged(m_note);
-                        Redraw();
+                if ((wParam == VK_RETURN || wParam == VK_SPACE) && sel >= 0) {
+                    const WidgetConfig& wc = m_panelWidgets[sel];
+                    std::vector<widget_gallery::WidgetSize> supported;
+                    if (m_widgetHost.sizes) {
+                        supported = m_widgetHost.sizes(wc);
+                    } else if (const auto* desc = widget_gallery::FindBuiltin(wc.type)) {
+                        supported = desc->sizes;
+                    }
+                    widget_gallery::WidgetSize cur = widget_gallery::Small;
+                    if (!widget_gallery::ParseSizeToken(wc.size, &cur)) cur = widget_gallery::Small;
+                    const widget_gallery::WidgetSize next = widget_gallery::NextSize(supported, cur);
+                    const std::wstring token(widget_gallery::SizeToken(next));
+                    if (token != wc.size) {
+                        m_keyFocus = true;
+                        m_panelWidgets[sel].size = token;
+                        if (static_cast<size_t>(sel) < m_panelSizes.size()) m_panelSizes[sel] = next;
+                        CommitPanelWidgets();
+                        RevealPanelWidget(sel);
                     }
                     return 0;
                 }
             }
+            if (m_editingWidgets && m_hoverWidget >= 0 && m_hoverWidget < static_cast<int>(m_panelWidgets.size()) &&
+                (wParam == VK_DELETE || wParam == VK_BACK)) {
+                const int removed = m_hoverWidget;
+                m_panelWidgets.erase(m_panelWidgets.begin() + removed);
+                if (static_cast<size_t>(removed) < m_panelSizes.size()) m_panelSizes.erase(m_panelSizes.begin() + removed);
+                // 键盘删除后焦点落到原位置的下一张（或新的最后一张），便于连续操作；鼠标删除不保留焦点。
+                const int remaining = static_cast<int>(m_panelWidgets.size());
+                m_hoverWidget = (m_keyFocus && remaining > 0) ? std::min(removed, remaining - 1) : -1;
+                if (m_hoverWidget < 0) m_keyFocus = false;
+                CommitPanelWidgets();
+                return 0;
+            }
             break;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }

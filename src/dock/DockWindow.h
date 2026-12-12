@@ -62,6 +62,8 @@
 #include "ui/NotificationLayout.h"
 #include "ui/QuickSearchWindow.h"
 #include "ui/SettingsWindow.h"
+#include "ui/WidgetGalleryWindow.h"
+#include "widgets/ProviderStore.h"
 #include "ui/SnapPopupWindow.h"
 #include "ui/SpotlightWindow.h"
 
@@ -240,6 +242,8 @@ private:
     bool TogglePinFromLaunchpad(const DockItemConfig& cfg);
     void ChooseAndAddDockItem();
     void OpenAssociatedMusicPlayer();
+    void AddWidgetFromGallery(const widget_gallery::WidgetDescriptor& descriptor,
+                              widget_gallery::WidgetSize size, bool toDesktop);
     void ChoosePreferredMusicApp();
     void ResetPreferredMusicApp();
     void ChooseCustomIcon(const std::wstring& pinnedTarget);
@@ -335,6 +339,8 @@ private:
     LaunchpadWindow m_launchpad;
     NotificationCenterWindow m_notificationCenter;
     DesktopWidgetsWindow m_desktopWidgets;
+    WidgetGalleryWindow m_widgetGallery;
+    widget_providers::ProviderStore m_providerStore;
     DesktopBoxesWindow m_desktopBoxes;
     SnapPopupWindow m_snapPopup;
     DockFloatingTipWindow m_floatingTip;

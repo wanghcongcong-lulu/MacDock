@@ -3,9 +3,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "app/Config.h"
+#include "widgets/WidgetLayoutDiff.h"
 #include "app/Theme.h"
 #include "core/FrameClock.h"
 #include "core/MathEvalLogic.h"
@@ -4553,6 +4555,195 @@ void TestV402SuperGrillSlice3PowerTierAndDgpuSleep() {
 
 }  // namespace
 
+// ---- 小组件图库：通知中心布局与桌面布局分离、显式空数组、旧配置迁移与往返 ----
+namespace widget_cfg_test {
+struct HeldConfigFiles {
+    std::wstring live = DockConfig::ConfigPath();
+    std::wstring bak = live + L".bak";
+    std::wstring shadow = DockConfig::ShadowBackupPath();
+    bool hadLive = false, hadBak = false, hadShadow = false;
+    static bool Exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+    void Hold() {
+        hadLive = Exists(live);
+        hadBak = Exists(bak);
+        hadShadow = Exists(shadow);
+        if (hadLive) CopyFileW(live.c_str(), (live + L".wg_hold").c_str(), FALSE);
+        if (hadBak) CopyFileW(bak.c_str(), (bak + L".wg_hold").c_str(), FALSE);
+        if (hadShadow) CopyFileW(shadow.c_str(), (shadow + L".wg_hold").c_str(), FALSE);
+    }
+    static void RestoreOne(const std::wstring& p, bool had) {
+        const std::wstring hold = p + L".wg_hold";
+        if (had) {
+            CopyFileW(hold.c_str(), p.c_str(), FALSE);
+            DeleteFileW(hold.c_str());
+        } else {
+            DeleteFileW(p.c_str());
+        }
+    }
+    void Restore() const {
+        RestoreOne(live, hadLive);
+        RestoreOne(bak, hadBak);
+        RestoreOne(shadow, hadShadow);
+    }
+};
+
+// 用原始 JSON 覆盖主配置后加载；先恢复用户文件再返回，断言在恢复之后进行
+DockConfig LoadFromRawJson(const char* utf8Json) {
+    HeldConfigFiles files;
+    files.Hold();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, files.live.c_str(), L"wb") == 0 && f) {
+        std::fwrite(utf8Json, 1, std::strlen(utf8Json), f);
+        std::fclose(f);
+    }
+    DockConfig loaded = DockConfig::LoadOrCreateDefault();
+    files.Restore();
+    return loaded;
+}
+
+DockConfig SaveAndReload(const DockConfig& cfg, bool* savedOk) {
+    HeldConfigFiles files;
+    files.Hold();
+    *savedOk = cfg.Save();
+    DockConfig loaded = DockConfig::LoadOrCreateDefault();
+    files.Restore();
+    return loaded;
+}
+
+const WidgetConfig* FindById(const std::vector<WidgetConfig>& list, const wchar_t* id) {
+    for (const auto& w : list) {
+        if (w.id == id) return &w;
+    }
+    return nullptr;
+}
+}  // namespace widget_cfg_test
+
+void TestWidgetGalleryConfigLayouts() {
+    using namespace widget_cfg_test;
+
+    // 首次布局：小号时钟 + 小号农历日历并排，下接中号音乐
+    const auto defPanel = DockConfig::DefaultPanelWidgets();
+    CHECK(defPanel.size() == 3);
+    CHECK(defPanel[0].type == L"clock" && defPanel[0].size == L"small");
+    CHECK(defPanel[1].type == L"calendar" && defPanel[1].size == L"small");
+    CHECK(defPanel[2].type == L"music" && defPanel[2].size == L"medium");
+    CHECK(defPanel[0].id != defPanel[1].id && defPanel[1].id != defPanel[2].id);
+
+    // 旧配置缺少 panelWidgets 字段：初始化通知中心默认布局；桌面坐标、堆叠不变，尺寸保持原生（空）
+    const DockConfig legacy = LoadFromRawJson(
+        R"({"configVersion":11,"widgets":[{"id":"clock_1","type":"clock","x":120,"y":240,"enabled":true,"stackId":"s1","stackOrder":1}]})");
+    const WidgetConfig* legacyClock = FindById(legacy.widgets, L"clock_1");
+    CHECK(legacyClock != nullptr);
+    CHECK(legacyClock->x == 120.0f && legacyClock->y == 240.0f);
+    CHECK(legacyClock->stackId == L"s1" && legacyClock->stackOrder == 1);
+    CHECK(legacyClock->size.empty() && legacyClock->provider.empty());
+    CHECK(legacy.panelWidgets.size() == 3);
+    CHECK(legacy.panelWidgets[2].type == L"music");
+    CHECK(legacy.panelWidgetsVersion == 1);
+
+    // 显式空数组：用户移空后保持为空，不回填默认
+    const DockConfig emptied =
+        LoadFromRawJson(R"({"configVersion":11,"panelWidgetsVersion":1,"panelWidgets":[]})");
+    CHECK(emptied.panelWidgets.empty());
+
+    // 非法条目：不支持的尺寸归一为该组件首个可用尺寸；未知内置类型、越界提供方 ID、空/重复 ID 被丢弃
+    const DockConfig sanitized = LoadFromRawJson(R"({"configVersion":11,"panelWidgetsVersion":1,"panelWidgets":[
+        {"id":"p1","type":"aviation","size":"small"},
+        {"id":"p2","type":"clock","size":"huge"},
+        {"id":"p3","type":"bogus","size":"small"},
+        {"id":"p4","provider":"../evil","type":"x","size":"small"},
+        {"id":"p5","provider":"org.example","type":"tasks","size":"large"},
+        {"id":"","type":"clock","size":"small"},
+        {"id":"p1","type":"note","size":"small"}]})");
+    CHECK(sanitized.panelWidgets.size() == 3);
+    CHECK(sanitized.panelWidgets[0].id == L"p1" && sanitized.panelWidgets[0].type == L"aviation" &&
+          sanitized.panelWidgets[0].size == L"large");
+    CHECK(sanitized.panelWidgets[1].id == L"p2" && sanitized.panelWidgets[1].size == L"small");
+    CHECK(sanitized.panelWidgets[2].id == L"p5" && sanitized.panelWidgets[2].provider == L"org.example" &&
+          sanitized.panelWidgets[2].type == L"tasks" && sanitized.panelWidgets[2].size == L"large");
+
+    // 往返：通知中心顺序/尺寸/提供方保留；桌面实例主动改尺寸后也保留
+    DockConfig saveCfg;
+    saveCfg.widgets = DockConfig::DefaultWidgets();
+    saveCfg.widgets[0].size = L"medium";
+    WidgetConfig pNote;
+    pNote.id = L"panel_note";
+    pNote.type = L"note";
+    pNote.size = L"large";
+    WidgetConfig pExt;
+    pExt.id = L"panel_ext";
+    pExt.provider = L"org.example";
+    pExt.type = L"tasks";
+    pExt.size = L"medium";
+    WidgetConfig pClock;
+    pClock.id = L"panel_clock";
+    pClock.type = L"clock";
+    pClock.size = L"small";
+    saveCfg.panelWidgets = {pNote, pExt, pClock};
+    bool savedOk = false;
+    const DockConfig rt = SaveAndReload(saveCfg, &savedOk);
+    CHECK(savedOk);
+    CHECK(rt.panelWidgets.size() == 3);
+    CHECK(rt.panelWidgets[0].id == L"panel_note" && rt.panelWidgets[0].size == L"large");
+    CHECK(rt.panelWidgets[1].provider == L"org.example" && rt.panelWidgets[1].type == L"tasks" &&
+          rt.panelWidgets[1].size == L"medium");
+    CHECK(rt.panelWidgets[2].id == L"panel_clock" && rt.panelWidgets[2].size == L"small");
+    const WidgetConfig* rtClock = FindById(rt.widgets, saveCfg.widgets[0].id.c_str());
+    CHECK(rtClock != nullptr && rtClock->size == L"medium");
+    const WidgetConfig* rtWeather = FindById(rt.widgets, L"weather_1");
+    CHECK(rtWeather != nullptr && rtWeather->size.empty());
+
+    // 变更检测：仅改尺寸或提供方也必须触发宿主刷新（窗口边界与命中区），否则重启前不生效
+    {
+        const std::vector<WidgetConfig> before = DockConfig::DefaultWidgets();
+        std::vector<WidgetConfig> after = before;
+        CHECK(!widget_gallery::WidgetLayoutChanged(before, after));
+        after[0].size = L"medium";
+        CHECK(widget_gallery::WidgetLayoutChanged(before, after));
+        after = before;
+        after[0].provider = L"org.example";
+        CHECK(widget_gallery::WidgetLayoutChanged(before, after));
+        after = before;
+        after[0].x += 0.5f;  // 亚像素抖动不算变更（沿用旧阈值 1 DIP）
+        CHECK(!widget_gallery::WidgetLayoutChanged(before, after));
+        after[0].x += 2.0f;
+        CHECK(widget_gallery::WidgetLayoutChanged(before, after));
+    }
+
+    std::printf("Widget gallery config layout tests passed.\n");
+}
+
+// 小组件标准规格：小 1×1、中 2×1、大 2×2；两张小卡 + 间距 = 一张中卡宽，大卡高度同理；空/非法尺寸沿用原生尺寸
+void TestWidgetSizeDimensions() {
+    using widget_layout::DimensionsFor;
+    const float gap = widget_layout::kStandardGapDip;
+    CHECK(Near(gap, 16.0f));
+    for (const wchar_t* t : {L"clock", L"calendar", L"aviation", L"music"}) {
+        const auto native = widget_layout::DimensionsForType(t);
+        const auto d = DimensionsFor(t, L"");
+        CHECK(Near(d.width, native.width) && Near(d.height, native.height));
+        const auto bad = DimensionsFor(t, L"huge");
+        CHECK(Near(bad.width, native.width) && Near(bad.height, native.height));
+    }
+    const auto s = DimensionsFor(L"clock", L"small");
+    CHECK(Near(s.width, 132.0f) && Near(s.height, 132.0f));
+    const auto m = DimensionsFor(L"music", L"medium");
+    CHECK(Near(m.width, 280.0f) && Near(m.height, 132.0f));
+    const auto l = DimensionsFor(L"calendar", L"large");
+    CHECK(Near(l.width, 280.0f) && Near(l.height, 280.0f));
+    CHECK(Near(s.width * 2.0f + gap, m.width));
+    CHECK(Near(m.height * 2.0f + gap, l.height));
+
+    // 一键整理按实例尺寸排布（原生时钟高 134，小号时钟高 132）
+    std::vector<WidgetConfig> ws(2);
+    ws[0].id = L"c"; ws[0].type = L"clock"; ws[0].size = L"small"; ws[0].enabled = true; ws[0].x = 10.0f; ws[0].y = 10.0f;
+    ws[1].id = L"k"; ws[1].type = L"calendar"; ws[1].size = L"large"; ws[1].enabled = true; ws[1].x = 10.0f; ws[1].y = 300.0f;
+    widget_layout::AutoArrangeWidgets(ws, 0.0f, 28.0f, 1920.0f, 1000.0f, true, 16.0f, 20.0f);
+    CHECK(Near(ws[1].y - ws[0].y, 132.0f + 16.0f));
+    CHECK(Near(ws[0].x + 132.0f, ws[1].x + 280.0f));
+    std::printf("Widget size dimension tests passed.\n");
+}
+
 int main() {
     SandboxGuard sandboxGuard;
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -4604,6 +4795,8 @@ int main() {
     TestV402SuperGrillSlice1DragPinAndCompatRules();
     TestV402SuperGrillSlice2WatchdogAndCrashLogTail();
     TestV402SuperGrillSlice3PowerTierAndDgpuSleep();
+    TestWidgetGalleryConfigLayouts();
+    TestWidgetSizeDimensions();
     if (SUCCEEDED(hr)) CoUninitialize();
     std::printf("All LayoutTests passed.\n");
     return 0;

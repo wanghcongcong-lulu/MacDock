@@ -62,6 +62,9 @@ struct SettingsCallbacks {
 
     // v3.6.1 读取近期发送过通知的应用名称列表（供「按应用静默」黑名单一键勾选）
     std::function<std::vector<std::wstring>()> onQueryKnownNotifApps;
+
+    // 打开小组件中心（图库）
+    std::function<void()> onOpenWidgetGallery;
 };
 
 // MacDock v3.5.1 旗舰 10 分栏系统偏好设置中心（开发者：爱运动的Cc）：

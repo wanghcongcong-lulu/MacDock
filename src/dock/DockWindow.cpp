@@ -20,6 +20,7 @@
 #include "ui/MacAppIcons.h"
 #include "ui/NotificationLayout.h"
 #include "ui/WidgetLayoutLogic.h"
+#include "widgets/WidgetLayoutDiff.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
 #define DWMWA_USE_HOSTBACKDROPBRUSH 17
@@ -213,16 +214,8 @@ bool AiProvidersChanged(const std::vector<AiQuotaProviderConfig>& a,
 }
 
 bool WidgetsChanged(const std::vector<WidgetConfig>& a, const std::vector<WidgetConfig>& b) {
-    if (a.size() != b.size()) return true;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].id != b[i].id || a[i].type != b[i].type || a[i].enabled != b[i].enabled ||
-            a[i].transparent != b[i].transparent || a[i].stackId != b[i].stackId ||
-            a[i].stackOrder != b[i].stackOrder || std::fabs(a[i].x - b[i].x) > 1.0f ||
-            std::fabs(a[i].y - b[i].y) > 1.0f) {
-            return true;
-        }
-    }
-    return false;
+    // 含尺寸与提供方：仅改尺寸也要立即重建桌面窗口边界与命中区
+    return widget_gallery::WidgetLayoutChanged(a, b);
 }
 
 bool EmailAccountsChanged(const std::vector<EmailAccountConfig>& a,
@@ -735,6 +728,11 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this]() {
             return m_notificationFeed.KnownAppNames();
         },
+        [this]() {
+            float dpi = m_dpiScale;
+            HMONITOR mon = ResolveActiveCursorMonitor(dpi);
+            m_widgetGallery.Show(true, mon, dpi, m_theme);
+        },
     });
 
     m_bugService.Start(
@@ -996,6 +994,41 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             }
         });
 
+    m_notificationCenter.SetPanelWidgetHost({
+        [this](const std::vector<WidgetConfig>& widgets, const std::vector<std::pair<float, float>>& sizes, float dpi,
+               std::function<void(size_t)> onDirty) {
+            m_desktopWidgets.ConfigurePanel(widgets, sizes, dpi, std::move(onDirty));
+        },
+        [this]() { m_desktopWidgets.ReleasePanel(); },
+        [this](size_t index, ID2D1DeviceContext* ctx, float wPx, float hPx) {
+            m_desktopWidgets.DrawPanelWidget(index, ctx, wPx, hPx);
+        },
+        [this]() { m_desktopWidgets.TickPanelWidgets(); },
+        [this](size_t index, float localX, float localY) {
+            m_desktopWidgets.PanelWidgetClick(index, localX, localY);
+        },
+        [this](const WidgetConfig& cfg) { return m_desktopWidgets.PanelWidgetSizes(cfg); },
+    });
+    m_notificationCenter.SetPanelCallbacks(
+        [this]() { return m_config.panelWidgets; },
+        [this](const std::vector<WidgetConfig>& widgets) {
+            m_config.panelWidgets = widgets;
+            SaveConfigSync(m_config);
+            m_settings.SyncConfig(m_config);
+        },
+        [this]() {
+            float dpi = m_dpiScale;
+            HMONITOR mon = ResolveActiveCursorMonitor(dpi);
+            m_widgetGallery.Show(false, mon, dpi, m_theme);
+        });
+
+    m_widgetGallery.Initialize(hInst, m_comp, m_gfx, {
+        [this](const widget_gallery::WidgetDescriptor& descriptor, widget_gallery::WidgetSize size, bool toDesktop) {
+            AddWidgetFromGallery(descriptor, size, toDesktop);
+        },
+        [this]() { return m_config.desktopWidgetsEnabled; },
+    });
+
     m_clipboardService.Initialize(hInst, [this]() {
         m_desktopWidgets.RefreshClipboardWidgets();
         m_quickSearch.NotifyClipboardChanged();
@@ -1007,6 +1040,8 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_fileIndex.Start(1800, [this]() { m_quickSearch.NotifyIndexStatusChanged(); });
     m_doubleCtrl.Initialize(hInst, [this]() { ToggleQuickSearch(); });
 
+    m_desktopWidgets.SetProviderStore(&m_providerStore);
+    m_widgetGallery.SetProviderStore(&m_providerStore);
     m_desktopWidgets.Initialize(hInst, m_comp, m_gfx, m_weatherService, m_mediaSession, m_contextMenu, {
         [this](const std::wstring& id, float xDip, float yDip) {
             std::wstring movedStackId;
@@ -1110,7 +1145,11 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             ApplySuiteModules();
             m_settings.SyncConfig(m_config);
         },
-        [this]() { m_settings.Show(m_config, m_theme, m_dpiScale, 4); },
+        [this]() {
+            float dpi = m_dpiScale;
+            HMONITOR mon = ResolveActiveCursorMonitor(dpi);
+            m_widgetGallery.Show(true, mon, dpi, m_theme);
+        },
         [this]() { m_settings.Show(m_config, m_theme, m_dpiScale, 2); },
         [this](const std::wstring& note) {
             m_config.quickNote = note;
@@ -1275,6 +1314,57 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     Wake();
 }
 
+void DockWindow::AddWidgetFromGallery(const widget_gallery::WidgetDescriptor& descriptor,
+                                      widget_gallery::WidgetSize size, bool toDesktop) {
+    const std::wstring type(descriptor.typeId);
+    const std::wstring sizeToken(widget_gallery::SizeToken(size));
+    const std::wstring provider = (descriptor.providerId == L"macdock") ? L"" : std::wstring(descriptor.providerId);
+
+    WidgetConfig wc;
+    wc.type = type;
+    wc.size = sizeToken;
+    wc.provider = provider;
+    wc.enabled = true;
+    wc.id = type + L"_gallery_" + std::to_wstring(GetTickCount64());
+    for (int suffix = 1; suffix < 1000; ++suffix) {
+        bool clash = false;
+        for (const auto& existing : (toDesktop ? m_config.widgets : m_config.panelWidgets)) {
+            if (existing.id == wc.id) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) break;
+        wc.id = type + L"_gallery_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(suffix);
+    }
+
+    if (toDesktop) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        float workR = 1920.0f, workT = 40.0f, workB = 980.0f;
+        if (m_monitor && GetMonitorInfoW(m_monitor, &mi)) {
+            workR = static_cast<float>(mi.rcWork.right - mi.rcMonitor.left) / m_dpiScale;
+            workT = static_cast<float>(mi.rcWork.top - mi.rcMonitor.top) / m_dpiScale;
+            workB = static_cast<float>(mi.rcWork.bottom - mi.rcMonitor.top) / m_dpiScale;
+        }
+        const auto dim = widget_layout::DimensionsFor(type, sizeToken);
+        const float cascade = static_cast<float>(m_config.widgets.size() % 4) * 22.0f;
+        wc.x = std::max(24.0f, workR - dim.width - 36.0f - cascade);
+        wc.y = workT + 52.0f + cascade;
+        wc.y = std::min(wc.y, std::max(workT + 40.0f, workB - dim.height - 60.0f));
+        m_config.widgets.push_back(std::move(wc));
+        SaveConfigSync(m_config);
+        ApplySuiteModules();
+        m_settings.SyncConfig(m_config);
+        return;
+    }
+
+    m_config.panelWidgets.push_back(std::move(wc));
+    SaveConfigSync(m_config);
+    m_notificationCenter.SyncPanelWidgets();
+    m_settings.SyncConfig(m_config);
+}
+
 void DockWindow::ReloadConfig(const DockConfig& config) {
     CancelDrag();
     m_contextMenu.Hide();
@@ -1285,6 +1375,7 @@ void DockWindow::ReloadConfig(const DockConfig& config) {
     m_spotlight.Hide();
     m_tooltip.HideImmediately();
     m_config = config;
+    m_notificationCenter.SyncPanelWidgets();
     FullscreenDetector::SetCustomGameExecutables(m_config.gameModeApps);
     UpdateMonitorMetrics(m_monitor);
     RebuildVisuals();

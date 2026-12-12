@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "app/Config.h"
 #include "app/Theme.h"
 #include "core/Spring.h"
 #include "render/GlassSurfaceWindow.h"
@@ -17,6 +18,7 @@
 #include "shell/NotificationFeed.h"
 #include "shell/SystemAudio.h"
 #include "ui/TextEditLogic.h"
+#include "widgets/PanelLayout.h"
 
 class CompositionHost;
 class GraphicsDevice;
@@ -34,6 +36,18 @@ public:
     using ToggleDndCallback = std::function<void()>;
     using MuteAppCallback = std::function<void(const std::wstring&)>;
 
+    // 面板内小组件实例由 DesktopWidgetsWindow 托管（无窗口、共享内容绘制），图库与配置由 DockWindow 装配。
+    struct PanelWidgetHost {
+        std::function<void(const std::vector<WidgetConfig>&, const std::vector<std::pair<float, float>>&, float,
+                           std::function<void(size_t)>)> configure;
+        std::function<void()> release;
+        std::function<void(size_t, ID2D1DeviceContext*, float, float)> draw;
+        std::function<void()> tick;
+        std::function<void(size_t, float, float)> click;
+        // 组件支持的尺寸（内置目录或第三方清单），供编辑态改尺寸菜单使用。
+        std::function<std::vector<widget_gallery::WidgetSize>(const WidgetConfig&)> sizes;
+    };
+
     NotificationCenterWindow() = default;
     NotificationCenterWindow(const NotificationCenterWindow&) = delete;
     NotificationCenterWindow& operator=(const NotificationCenterWindow&) = delete;
@@ -43,6 +57,12 @@ public:
                     NoteChangedCallback onNoteChanged, ItemActivateCallback onActivateItem,
                     WakeCallback onWake = {}, IconLookupCallback onLookupIcon = {});
     void SetSilenceCallbacks(ToggleDndCallback onToggleDnd, MuteAppCallback onMuteApp);
+    void SetPanelWidgetHost(PanelWidgetHost host) { m_widgetHost = std::move(host); }
+    void SetPanelCallbacks(std::function<std::vector<WidgetConfig>()> getWidgets,
+                           std::function<void(const std::vector<WidgetConfig>&)> setWidgets,
+                           std::function<void()> openGallery);
+    // 外部（图库/设置）改动了通知中心布局后调用：下次显示或立即同步。
+    void SyncPanelWidgets();
     void SetSilenceState(bool dndEnabled, bool quietHoursActive);
     void Toggle(const std::wstring& quickNote, HMONITOR monitor, float dpiScale, const Theme& theme);
     void Show(const std::wstring& quickNote, HMONITOR monitor, float dpiScale, const Theme& theme);
@@ -87,6 +107,8 @@ private:
         bool hovered = false;
         bool hoverClose = false;
         bool hoverMute = false;
+        int itemIndex = -1;   // 在 m_items 中的下标
+        int stackCount = 0;   // 收起堆叠的条数
         bool surfaceDirty = true;
         int surfWPx = 0;
         int surfHPx = 0;
@@ -111,7 +133,16 @@ private:
     void EnsureBannerFormats();
     void RefreshNotifications(bool triggerAsyncFetch = false);
     float MeasureBodyHeightDip(const std::wstring& body, float maxWidthDip) const;
-    void SyncCardSlots(bool snapPositions);
+    void SyncCardSlots(bool snapPositions, int anchorItem = -1);
+    void ReloadPanelWidgets();
+    void ConfigurePanelHost();
+    void DrawPanelWidgets(ID2D1DeviceContext* ctx);
+    void DrawPanelScaffold(ID2D1DeviceContext* ctx, ID2D1SolidColorBrush* textB, ID2D1SolidColorBrush* subB,
+                           ID2D1SolidColorBrush* accentB, ID2D1SolidColorBrush* redB);
+    int WidgetIndexAt(float x, float y) const;
+    void CommitPanelWidgets();
+    void FinishWidgetDrag();
+    void RevealPanelWidget(int index);
     void RedrawSingleCardSlot(CardVisualSlot& slot);
     void ApplyCardSlotTransforms();
     void ClearCardSlotVisuals();
@@ -151,9 +182,6 @@ private:
     bool m_quietHoursActive = false;
     bool m_contextMenuOpen = false;
 
-    SystemAudio m_metricsSampler;
-    SystemMetrics m_metrics{};
-
     winrt::com_ptr<IDWriteTextFormat> m_bigClockFmt;
     winrt::com_ptr<IDWriteTextFormat> m_titleFmt;
     winrt::com_ptr<IDWriteTextFormat> m_bodyFmt;
@@ -181,13 +209,30 @@ private:
 
     bool m_bannerVisible = false;
     bool m_bannerExitExpanded = false;
-    int m_activeTab = 0;  // 0=系统通知列表, 1=小组件与便签
-    bool m_editingNote = false;
-    int m_calYear = 2026;
-    int m_calMonth = 1;
-    std::wstring m_note;
-    text_edit::TextEditState m_noteEdit{};
-    std::wstring m_noteImeComp;
+    panel_layout::Layout m_panelLayout;
+    std::vector<panel_layout::Group> m_groups;
+    std::vector<panel_layout::Row> m_rows;
+    std::vector<std::wstring> m_expandedApps;
+    std::vector<WidgetConfig> m_panelWidgets;
+    std::vector<widget_gallery::WidgetSize> m_panelSizes;
+    bool m_editingWidgets = false;
+    int m_hoverWidget = -1;
+    bool m_keyFocus = false;  // 编辑态键盘选中：仅键盘操作后显示焦点描边，鼠标移动即交还悬停
+    int m_dragWidget = -1;
+    int m_dropWidget = -1;
+    float m_dragStartX = 0.0f;
+    float m_dragStartY = 0.0f;
+    bool m_dragMoved = false;
+    float m_panelMouseX = 0.0f;
+    float m_panelMouseY = 0.0f;
+    PanelWidgetHost m_widgetHost;
+    std::function<std::vector<WidgetConfig>()> m_getPanelWidgets;
+    std::function<void(const std::vector<WidgetConfig>&)> m_setPanelWidgets;
+    std::function<void()> m_onOpenWidgetGallery;
+    std::vector<std::wstring> m_panelHostTypes;
+    std::vector<std::pair<float, float>> m_panelHostDims;
+    float m_panelHostDpi = 0.0f;
+    std::wstring m_itemsSig;
 
     std::vector<SystemNotificationItem> m_items;
     std::vector<CardVisualSlot> m_cardSlots;

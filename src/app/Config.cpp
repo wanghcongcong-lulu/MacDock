@@ -8,6 +8,7 @@
 #include "core/StringUtil.h"
 #include "dock/DockHideAndMonitorLogic.h"
 #include "shell/HotkeyManager.h"
+#include "widgets/WidgetGallery.h"
 
 using winrt::Windows::Data::Json::JsonArray;
 using winrt::Windows::Data::Json::JsonObject;
@@ -72,6 +73,64 @@ bool ReadBoolOr(const JsonObject& obj, std::wstring_view key, bool def) {
     return def;
 }
 
+// 桌面实例：尺寸为空 = 旧原生尺寸；非法或该内置类型不支持的尺寸回退为原生，不迁移坐标/堆叠
+std::wstring NormalizeDesktopWidgetSize(const std::wstring& type, const std::wstring& provider,
+                                        const std::wstring& size) {
+    widget_gallery::WidgetSize s = widget_gallery::Small;
+    if (size.empty() || !widget_gallery::ParseSizeToken(size, &s)) return L"";
+    if (provider.empty()) {
+        const auto* d = widget_gallery::FindBuiltin(type);
+        if (!d || !widget_gallery::Supports(*d, s)) return L"";
+    } else if (!widget_gallery::SafeToken(provider)) {
+        return L"";
+    }
+    return size;
+}
+
+// 通知中心布局：字段缺失（或类型错误）才由调用方回落默认；显式空数组保持为空。
+// 逐条校验：空/重复 ID、未知内置类型、非法提供方 ID 丢弃；不支持的尺寸归一为首个可用尺寸。
+std::vector<WidgetConfig> ReadPanelWidgets(const JsonObject& root, bool* outPresent) {
+    using winrt::Windows::Data::Json::JsonValueType;
+    std::vector<WidgetConfig> out;
+    *outPresent = false;
+    if (!root.HasKey(L"panelWidgets")) return out;
+    const auto val = root.Lookup(L"panelWidgets");
+    if (val.ValueType() != JsonValueType::Array) return out;
+    *outPresent = true;
+    for (const auto& elem : val.GetArray()) {
+        if (elem.ValueType() != JsonValueType::Object) continue;
+        const JsonObject o = elem.GetObject();
+        WidgetConfig wc;
+        wc.id = ReadStringOr(o, L"id", L"");
+        wc.type = ReadStringOr(o, L"type", L"");
+        wc.provider = ReadStringOr(o, L"provider", L"");
+        const std::wstring sizeTok = ReadStringOr(o, L"size", L"");
+        if (wc.id.empty() || wc.type.empty()) continue;
+        bool duplicate = false;
+        for (const auto& existing : out) {
+            if (existing.id == wc.id) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        widget_gallery::WidgetSize s = widget_gallery::Small;
+        const bool sizeOk = widget_gallery::ParseSizeToken(sizeTok, &s);
+        if (wc.provider.empty()) {
+            const auto* d = widget_gallery::FindBuiltin(wc.type);
+            if (!d || d->sizes.empty()) continue;
+            if (!sizeOk || !widget_gallery::Supports(*d, s)) s = d->sizes.front();
+        } else {
+            if (!widget_gallery::SafeToken(wc.provider) || !widget_gallery::SafeToken(wc.type)) continue;
+            if (!sizeOk) s = widget_gallery::Small;
+        }
+        wc.size = std::wstring(widget_gallery::SizeToken(s));
+        wc.enabled = true;
+        out.push_back(std::move(wc));
+    }
+    return out;
+}
+
 std::wstring ResolveDynamicIslandExeForConfig() {
     return Str::ResolveBundledPath(L"tools\\DynamicIsland\\MacDockIsland.exe");
 }
@@ -93,6 +152,7 @@ DockConfig CreateDefaultConfig() {
         L"• 144–240Hz 液态玻璃 Dock · 贴顶黑曜石灵动岛 · 航空仪表盘与 12 款空间小组件\n"
         L"• 全局秒搜算式直出 · 44 款 4K 动态壁纸 · Finder 网速排行与双生态无线镜像";
     cfg.widgets = DockConfig::DefaultWidgets();
+    cfg.panelWidgets = DockConfig::DefaultPanelWidgets();
     cfg.aiProviders = DockConfig::DefaultAiProviders();
 
     AppendIfValid(cfg.pinned, L"访达 (资源管理器)", L"%WINDIR%\\explorer.exe");
@@ -226,6 +286,21 @@ std::vector<WidgetConfig> DockConfig::DefaultWidgets() {
         {L"pomodoro_1", L"pomodoro", 628.0f, 412.0f, false, false, L"", 0},
         {L"aviation_1", L"aviation", 628.0f, 52.0f, false, false, L"", 0},
     };
+}
+
+std::vector<WidgetConfig> DockConfig::DefaultPanelWidgets() {
+    // 通知中心首次布局：小号时钟 + 小号农历日历并排，下接中号音乐
+    std::vector<WidgetConfig> out(3);
+    out[0].id = L"panel_clock_1";
+    out[0].type = L"clock";
+    out[0].size = L"small";
+    out[1].id = L"panel_calendar_1";
+    out[1].type = L"calendar";
+    out[1].size = L"small";
+    out[2].id = L"panel_music_1";
+    out[2].type = L"music";
+    out[2].size = L"medium";
+    return out;
 }
 
 std::vector<AiQuotaProviderConfig> DockConfig::DefaultAiProviders() {
@@ -786,6 +861,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 wc.transparent = ReadBoolOr(w, L"transparent", false);
                 wc.stackId = ReadStringOr(w, L"stackId", L"");
                 wc.stackOrder = static_cast<int>(ReadFloatOr(w, L"stackOrder", 0.0f, 0.0f, 99.0f));
+                wc.provider = ReadStringOr(w, L"provider", L"");
+                wc.size = NormalizeDesktopWidgetSize(wc.type, wc.provider, ReadStringOr(w, L"size", L""));
+                if (!wc.provider.empty() && !widget_gallery::SafeToken(wc.provider)) continue;
                 if (!wc.id.empty()) cfg.widgets.push_back(std::move(wc));
             }
         }
@@ -796,7 +874,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         for (const auto& defW : DefaultWidgets()) {
             bool hasType = false;
             for (const auto& cur : cfg.widgets) {
-                if (cur.type == defW.type) {
+                if (cur.provider.empty() && cur.type == defW.type) {
                     hasType = true;
                     break;
                 }
@@ -807,6 +885,14 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 cfg.widgets.push_back(std::move(extra));
             }
         }
+    }
+
+    // 通知中心布局独立于桌面：仅字段缺失时初始化默认，显式空数组保持为空
+    {
+        bool panelPresent = false;
+        cfg.panelWidgets = ReadPanelWidgets(root, &panelPresent);
+        if (!panelPresent) cfg.panelWidgets = DefaultPanelWidgets();
+        cfg.panelWidgetsVersion = 1;
     }
 
     // ---- 启动台（iOS 26 透明液态玻璃框 / 双栏 / 分类 / 自定义移除图标）、苹果字体引擎、快捷键与官网版本推送 ----
@@ -1231,9 +1317,30 @@ bool DockConfig::Save() const {
             o.Insert(L"stackId", JsonValue::CreateStringValue(w.stackId));
             o.Insert(L"stackOrder", JsonValue::CreateNumberValue(w.stackOrder));
         }
+        if (!w.size.empty()) {
+            o.Insert(L"size", JsonValue::CreateStringValue(w.size));
+        }
+        if (!w.provider.empty()) {
+            o.Insert(L"provider", JsonValue::CreateStringValue(w.provider));
+        }
         wArr.Append(o);
     }
     root.Insert(L"widgets", wArr);
+
+    // 通知中心布局：始终写出（空数组即用户移空，重启不回填）
+    JsonArray pArr;
+    for (const auto& w : panelWidgets) {
+        JsonObject o;
+        o.Insert(L"id", JsonValue::CreateStringValue(w.id));
+        o.Insert(L"type", JsonValue::CreateStringValue(w.type));
+        o.Insert(L"size", JsonValue::CreateStringValue(w.size.empty() ? std::wstring(L"small") : w.size));
+        if (!w.provider.empty()) {
+            o.Insert(L"provider", JsonValue::CreateStringValue(w.provider));
+        }
+        pArr.Append(o);
+    }
+    root.Insert(L"panelWidgetsVersion", JsonValue::CreateNumberValue(panelWidgetsVersion));
+    root.Insert(L"panelWidgets", pArr);
 
     root.Insert(L"launchpadWindowed", JsonValue::CreateBooleanValue(launchpadWindowed));
     root.Insert(L"launchpadDualPane", JsonValue::CreateBooleanValue(launchpadDualPane));

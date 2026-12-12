@@ -105,3 +105,21 @@ target_link_libraries(LayoutTests PRIVATE
     ole32 oleaut32 shell32 uuid advapi32 user32 windowscodecs winhttp wininet iphlpapi powrprof dxva2 imm32
     taskschd ws2_32 secur32 crypt32 windowsapp)
 add_test(NAME LayoutTests COMMAND LayoutTests)
+
+# 小组件图库纯逻辑测试（网格排列、内置目录、第三方提供方 ID 校验），不依赖窗口与 GPU
+add_executable(WidgetGalleryTests tests/WidgetGalleryTests.cpp)
+target_include_directories(WidgetGalleryTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(WidgetGalleryTests PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(WidgetGalleryTests PRIVATE /W4 /permissive- /utf-8 /EHsc)
+add_test(NAME WidgetGalleryTests COMMAND WidgetGalleryTests)
+
+# 第三方基础卡片提供方：清单/数据解析、限制、路径安全、坏包隔离（使用临时目录，不触碰真实用户目录）
+add_executable(ProviderStoreTests tests/ProviderStoreTests.cpp src/widgets/ProviderStore.cpp)
+target_include_directories(ProviderStoreTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_precompile_headers(ProviderStoreTests PRIVATE ${CMAKE_SOURCE_DIR}/src/pch.h)
+target_compile_definitions(ProviderStoreTests PRIVATE
+    UNICODE _UNICODE NOMINMAX
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B)
+target_compile_options(ProviderStoreTests PRIVATE /W4 /permissive- /utf-8 /bigobj /EHsc)
+target_link_libraries(ProviderStoreTests PRIVATE shlwapi windowsapp)
+add_test(NAME ProviderStoreTests COMMAND ProviderStoreTests)

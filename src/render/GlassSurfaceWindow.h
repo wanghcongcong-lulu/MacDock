@@ -47,6 +47,9 @@ public:
     void SetCardTransform(float offsetXPx, float offsetYPx, float scale = 1.0f, float opacity = 1.0f);
     int WindowWidthPx() const { return m_winWidthPx; }
     int WindowHeightPx() const { return m_winHeightPx; }
+    // 无窗口模式（通知中心面板内的组件实例）：不建合成树，仅记录 DPI 与卡片像素尺寸，
+    // 供 CreateTextFormat 与共享内容绘制使用；不得再调用 DrawForeground / ConfigureCard。
+    void ConfigureHeadless(GraphicsDevice& gfx, float cardWidthDip, float cardHeightDip, float dpiScale);
     float ShadowPadPx() const { return m_shadowPadPx; }
     float CardWidthPx() const { return m_cardWidthPx; }
     float CardHeightPx() const { return m_cardHeightPx; }

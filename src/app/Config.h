@@ -22,6 +22,8 @@ struct WidgetConfig {
     bool transparent = false; // 独立开启单组件透明显示（无底色纯透悬浮）
     std::wstring stackId;     // 非空且相同时合并为一个可滚轮翻页的桌面组件堆叠卡片
     int stackOrder = 0;       // 堆叠组内顺序
+    std::wstring size;        // "" = 桌面旧实例的原生尺寸 | "small" | "medium" | "large"（图库标准规格）
+    std::wstring provider;    // "" = MacDock 内置；否则为第三方基础卡片提供方 ID（%LOCALAPPDATA%\MacDock\WidgetProviders\<provider>）
 };
 
 struct DesktopBoxConfig {
@@ -212,7 +214,9 @@ struct DockConfig {
     bool desktopBoxesEnabled = false;
     std::vector<DesktopBoxConfig> desktopBoxes;
     std::wstring weatherCity;
-    std::vector<WidgetConfig> widgets;
+    std::vector<WidgetConfig> widgets;       // 桌面宿主布局（坐标 + 堆叠）
+    std::vector<WidgetConfig> panelWidgets;  // 通知中心宿主布局（按顺序排入双列网格，仅用 id/type/size/provider）
+    int panelWidgetsVersion = 1;             // 通知中心布局格式版本；字段缺失才初始化默认，显式空数组保持为空
     std::wstring quickNote;
     std::wstring docWidgetFolderPath;       // 文档映射小组件绑定的文件夹路径（留空默认映射用户「文档」目录）
 
@@ -261,6 +265,7 @@ struct DockConfig {
     static std::wstring ProtectSecret(const std::wstring& plain, bool preserveExistingDpapi = false);
     static std::wstring UnprotectSecret(const std::wstring& stored, bool* outDecryptFailed = nullptr);
     static std::vector<WidgetConfig> DefaultWidgets();
+    static std::vector<WidgetConfig> DefaultPanelWidgets();
     static std::vector<AiQuotaProviderConfig> DefaultAiProviders();
     bool Save() const;
 };

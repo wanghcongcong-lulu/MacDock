@@ -221,6 +221,7 @@ constexpr int kCtrlHarmonyWirelessDisplay = 451;
 constexpr int kCtrlResetMbSystemIcons = 436;
 constexpr int kCtrlAddLaunchpadApp = 437;
 constexpr int kCtrlChooseDocFolder = 438;
+constexpr int kCtrlOpenWidgetGallery = 480;
 constexpr int kCtrlDissolveAllBoxes = 439;
 constexpr int kCtrlSubmitBug = 440;
 constexpr int kCtrlToggleAdminLogin = 441;
@@ -1662,6 +1663,8 @@ void SettingsWindow::BuildLayout() {
         addSingleAction(kCtrlDissolveAllBoxes, L"删除全部桌面文件收纳筐（所有文件 100% 无损放回桌面）", false);
 
         addSection(L"桌面小组件库");
+        addSingleAction(kCtrlOpenWidgetGallery,
+                        L"打开小组件中心（图库）：搜索应用或组件、预览可用尺寸、添加到通知中心或桌面…", true);
         float c0 = beginCard();
         addToggle(kCtrlWidgetsEnabled, L"启用桌面小组件系统",
                   L"将一个组件拖到另一个上即可堆叠合一，鼠标滚轮上下翻页");
@@ -5449,6 +5452,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (m_callbacks.onChooseDocWidgetFolder) m_callbacks.onChooseDocWidgetFolder(hwnd);
                         BuildLayout();
                         RedrawContent();
+                        break;
+                    case kCtrlOpenWidgetGallery:
+                        if (m_callbacks.onOpenWidgetGallery) m_callbacks.onOpenWidgetGallery();
                         break;
                     case kCtrlDissolveAllBoxes:
                         if (MessageBoxW(hwnd,

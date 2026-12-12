@@ -15,6 +15,7 @@
 #include "shell/SystemAudio.h"
 #include "shell/WeatherService.h"
 #include "ui/TextEditLogic.h"
+#include "widgets/ProviderStore.h"
 
 class CompositionHost;
 class ContextMenuWindow;
@@ -76,6 +77,22 @@ public:
     void ReleaseSurfaces();
     size_t ActiveWidgetCount() const;
 
+    // ---- 通知中心面板宿主：无窗口实例，内容绘制与桌面共用 DrawWidgetContent ----
+    // sizesDip 为面板网格给出的每张卡片 DIP 尺寸（与 widgets 一一对应）；onDirty 在某张需要重绘时回调其下标。
+    void ConfigurePanel(const std::vector<WidgetConfig>& widgets, const std::vector<std::pair<float, float>>& sizesDip,
+                        float dpiScale, std::function<void(size_t index)> onDirty);
+    void ReleasePanel();
+    size_t PanelWidgetCount() const { return m_panelInstances.size(); }
+    // ctx 原点为卡片左上角，wPx/hPx 为卡片像素尺寸。
+    void DrawPanelWidget(size_t index, ID2D1DeviceContext* ctx, float wPx, float hPx);
+    // 面板可见时的周期刷新（时钟/番茄钟/音乐等），需要重绘的实例经 onDirty 回调。
+    void TickPanelWidgets();
+    // 面板内组件被点击：局部 DIP 坐标，只处理不依赖窗口的交互（播放控制/翻月/番茄钟/AI 翻页）。
+    void PanelWidgetClick(size_t index, float localX, float localY);
+    // 第三方基础卡片：宿主共享提供方存储（清单发现/数据读取与快照缓存）。
+    void SetProviderStore(widget_providers::ProviderStore* store) { m_providerStore = store; }
+    std::vector<widget_gallery::WidgetSize> PanelWidgetSizes(const WidgetConfig& cfg) const;
+
 private:
     struct PomodoroState {
         bool running = false;
@@ -123,6 +140,17 @@ private:
         int calYear = 2026;
         int calMonth = 1;
         int aiPage = 0;
+        // 第三方基础卡片实例状态
+        std::wstring providerAppName;
+        std::wstring providerWidgetName;
+        std::wstring providerTemplate;
+        widget_providers::CardData providerData;
+        bool providerHasData = false;
+        bool providerMissing = false;
+        bool providerStale = false;
+        ULONGLONG providerNextPollMs = 0;
+        std::wstring providerImageKey;
+        winrt::com_ptr<ID2D1Bitmap1> providerImageBmp;
         int aviationPage = 0;  // 0: 内存, 1: 处理器, 2: 独显, 3: 集显
 
         // 便签组件直接编辑状态
@@ -187,10 +215,17 @@ private:
     void LoadPomodoroState(WidgetInstance& w);
     void CheckBackgroundPomodoroAlarms();
     void SampleAndPushAviation();
+    void LoadProviderInstance(WidgetInstance& w);
+    bool RefreshProviderCard(WidgetInstance& w, bool force);
+    void DrawProviderCard(ID2D1DeviceContext* ctx, WidgetInstance& w, float s, float wPx, float hPx,
+                          ID2D1SolidColorBrush* textB, ID2D1SolidColorBrush* subB,
+                          ID2D1SolidColorBrush* accentB);
     void PruneClipboardThumbCache(WidgetInstance& w);
     void DestroyAllInstances();
     void CreateInstance(const std::vector<WidgetConfig>& groupMembers);
+    void CreateInstanceFormats(WidgetInstance& w);
     void RedrawWidget(WidgetInstance& w);
+    void DrawWidgetContent(ID2D1DeviceContext* ctx, WidgetInstance& w, float s, float wPx, float hPx);
     bool IsInstanceTransparent(const WidgetInstance& w) const;
     void ComputeCardBlurAndAlpha(const WidgetInstance& w, float& outBlurDip, float& outCardAlpha) const;
 
@@ -202,6 +237,7 @@ private:
     ClipboardService* m_clipboard = nullptr;
     ContextMenuWindow* m_contextMenu = nullptr;
     Callbacks m_callbacks;
+    std::function<void(WidgetInstance&)> m_onPanelWidgetDirty;  // 无窗口（面板）实例需要重绘时通知面板宿主
 
     SystemAudio m_sampler;
     SystemMetrics m_metrics{};
@@ -232,4 +268,7 @@ private:
     std::unordered_map<std::wstring, PomodoroState> m_pomoStates;
 
     std::vector<std::unique_ptr<WidgetInstance>> m_instances;
+    std::vector<std::unique_ptr<WidgetInstance>> m_panelInstances;  // 通知中心面板内（无 HWND）
+    widget_providers::ProviderStore* m_providerStore = nullptr;
+    float m_panelDpiScale = 1.0f;
 };

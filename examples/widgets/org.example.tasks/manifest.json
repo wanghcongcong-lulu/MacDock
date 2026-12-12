@@ -1,0 +1,21 @@
+{
+  "protocol": 1,
+  "providerId": "org.example.tasks",
+  "appName": "示例待办",
+  "widgets": [
+    {
+      "id": "today",
+      "name": "今日待办",
+      "template": "list",
+      "sizes": ["small", "medium", "large"],
+      "data": "data.json"
+    },
+    {
+      "id": "focus",
+      "name": "专注摘要",
+      "template": "summary",
+      "sizes": ["small", "medium"],
+      "data": "focus.json"
+    }
+  ]
+}

@@ -143,6 +143,19 @@ void GlassSurfaceWindow::SetCardTransform(float offsetXPx, float offsetYPx, floa
     m_cardVisual.Opacity(mathx::Clamp(opacity, 0.0f, 1.0f));
 }
 
+void GlassSurfaceWindow::ConfigureHeadless(GraphicsDevice& gfx, float cardWidthDip, float cardHeightDip,
+                                           float dpiScale) {
+    m_gfx = &gfx;
+    m_fullWindow = false;
+    m_menuBarMode = false;
+    m_dpiScale = std::max(1.0f, dpiScale);
+    m_shadowPadPx = 0.0f;
+    m_cardWidthPx = std::max(1.0f, std::round(cardWidthDip * m_dpiScale));
+    m_cardHeightPx = std::max(1.0f, std::round(cardHeightDip * m_dpiScale));
+    m_fgWidthPx = static_cast<int>(m_cardWidthPx);
+    m_fgHeightPx = static_cast<int>(m_cardHeightPx);
+}
+
 void GlassSurfaceWindow::ConfigureCard(float cardWidthDip, float cardHeightDip, float shadowPadDip,
                                        float cornerRadiusDip, float dpiScale, const Theme& theme,
                                        float blurSigmaDip, float tintAlphaOverride, bool useThemeTintRgb) {

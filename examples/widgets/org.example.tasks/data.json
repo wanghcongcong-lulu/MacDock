@@ -1,0 +1,10 @@
+{
+  "title": "今日待办",
+  "subtitle": "3 项未完成",
+  "caption": "更新于 09:41",
+  "items": [
+    { "label": "写周报", "value": "10:00" },
+    { "label": "回复邮件", "value": "" },
+    { "label": "代码评审", "value": "15:30" }
+  ]
+}
