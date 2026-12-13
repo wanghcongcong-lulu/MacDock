@@ -123,3 +123,19 @@ target_compile_definitions(ProviderStoreTests PRIVATE
 target_compile_options(ProviderStoreTests PRIVATE /W4 /permissive- /utf-8 /bigobj /EHsc)
 target_link_libraries(ProviderStoreTests PRIVATE shlwapi windowsapp)
 add_test(NAME ProviderStoreTests COMMAND ProviderStoreTests)
+
+# Portable backup tests use only isolated data and simulated OneDrive folders.
+add_library(BackupTestSupport STATIC src/app/Config.cpp src/app/BackupSnapshot.cpp
+    src/app/OneDriveConfigBackup.cpp src/core/Log.cpp)
+target_include_directories(BackupTestSupport PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(BackupTestSupport PUBLIC UNICODE _UNICODE NOMINMAX
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B)
+target_compile_options(BackupTestSupport PUBLIC /W4 /permissive- /utf-8 /bigobj /EHsc)
+target_precompile_headers(BackupTestSupport PRIVATE ${CMAKE_SOURCE_DIR}/src/pch.h)
+target_link_libraries(BackupTestSupport PUBLIC windowsapp crypt32 shlwapi shell32 ole32 uuid advapi32)
+foreach(test_name BackupSnapshotTests OneDriveBackupTests)
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_precompile_headers(${test_name} REUSE_FROM BackupTestSupport)
+    target_link_libraries(${test_name} PRIVATE BackupTestSupport)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()

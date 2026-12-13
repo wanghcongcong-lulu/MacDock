@@ -28,46 +28,70 @@ std::wstring ProtectSecretForSave(const std::wstring& plain, const std::wstring&
     return DockConfig::ProtectSecret(plain, false);
 }
 
-std::wstring ReadStringOr(const JsonObject& obj, std::wstring_view key, const std::wstring& def) {
+using winrt::Windows::Data::Json::IJsonValue;
+using winrt::Windows::Data::Json::JsonValueType;
+
+struct ConfigReader {
+    bool portable;
+
+    bool IsType(const IJsonValue& value, JsonValueType type) const {
+        if (value.ValueType() == type) return true;
+        if (portable) throw std::invalid_argument("Invalid configuration field type");
+        return false;
+    }
+
+    std::wstring ReadStringOr(const JsonObject& obj, std::wstring_view key, const std::wstring& def) const;
+    float ReadFloatOr(const JsonObject& obj, std::wstring_view key, float def, float lo, float hi) const;
+    double ReadDoubleOr(const JsonObject& obj, std::wstring_view key, double def, double lo, double hi) const;
+    int ReadIntOr(const JsonObject& obj, std::wstring_view key, int def) const;
+    bool ReadBoolOr(const JsonObject& obj, std::wstring_view key, bool def) const;
+    std::vector<WidgetConfig> ReadPanelWidgets(const JsonObject& root, bool* outPresent) const;
+    DockConfig Parse(const JsonObject& root, bool& needsSave) const;
+};
+
+std::wstring ConfigReader::ReadStringOr(const JsonObject& obj, std::wstring_view key, const std::wstring& def) const {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
-    if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::String) {
+    if (IsType(val, JsonValueType::String)) {
         return std::wstring(val.GetString());
     }
     return def;
 }
 
-float ReadFloatOr(const JsonObject& obj, std::wstring_view key, float def, float lo, float hi) {
+float ConfigReader::ReadFloatOr(const JsonObject& obj, std::wstring_view key, float def, float lo, float hi) const {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
-    if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
+    if (IsType(val, JsonValueType::Number)) {
         return mathx::Clamp(static_cast<float>(val.GetNumber()), lo, hi);
     }
     return def;
 }
 
-double ReadDoubleOr(const JsonObject& obj, std::wstring_view key, double def, double lo, double hi) {
+double ConfigReader::ReadDoubleOr(const JsonObject& obj, std::wstring_view key, double def, double lo, double hi) const {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
-    if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
+    if (IsType(val, JsonValueType::Number)) {
         return std::clamp(val.GetNumber(), lo, hi);
     }
     return def;
 }
 
-int ReadIntOr(const JsonObject& obj, std::wstring_view key, int def) {
+int ConfigReader::ReadIntOr(const JsonObject& obj, std::wstring_view key, int def) const {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
-    if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
-        return static_cast<int>(std::lround(val.GetNumber()));
+    if (IsType(val, JsonValueType::Number)) {
+        const double number = val.GetNumber();
+        if (portable && (number < INT_MIN || number > INT_MAX || std::floor(number) != number))
+            throw std::invalid_argument("Invalid integer setting");
+        return static_cast<int>(std::lround(number));
     }
     return def;
 }
 
-bool ReadBoolOr(const JsonObject& obj, std::wstring_view key, bool def) {
+bool ConfigReader::ReadBoolOr(const JsonObject& obj, std::wstring_view key, bool def) const {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
-    if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Boolean) {
+    if (IsType(val, JsonValueType::Boolean)) {
         return val.GetBoolean();
     }
     return def;
@@ -89,16 +113,16 @@ std::wstring NormalizeDesktopWidgetSize(const std::wstring& type, const std::wst
 
 // 通知中心布局：字段缺失（或类型错误）才由调用方回落默认；显式空数组保持为空。
 // 逐条校验：空/重复 ID、未知内置类型、非法提供方 ID 丢弃；不支持的尺寸归一为首个可用尺寸。
-std::vector<WidgetConfig> ReadPanelWidgets(const JsonObject& root, bool* outPresent) {
+std::vector<WidgetConfig> ConfigReader::ReadPanelWidgets(const JsonObject& root, bool* outPresent) const {
     using winrt::Windows::Data::Json::JsonValueType;
     std::vector<WidgetConfig> out;
     *outPresent = false;
     if (!root.HasKey(L"panelWidgets")) return out;
     const auto val = root.Lookup(L"panelWidgets");
-    if (val.ValueType() != JsonValueType::Array) return out;
+    if (!IsType(val, JsonValueType::Array)) return out;
     *outPresent = true;
     for (const auto& elem : val.GetArray()) {
-        if (elem.ValueType() != JsonValueType::Object) continue;
+        if (!IsType(elem, JsonValueType::Object)) continue;
         const JsonObject o = elem.GetObject();
         WidgetConfig wc;
         wc.id = ReadStringOr(o, L"id", L"");
@@ -145,12 +169,16 @@ void AppendIfValid(std::vector<DockItemConfig>& list, const std::wstring& name, 
     }
 }
 
-DockConfig CreateDefaultConfig() {
-    DockConfig cfg;
-    cfg.quickNote =
+std::wstring DefaultQuickNote() {
+    return
         std::wstring(L"欢迎使用 MacDock v") + kMacDockVersionStr + L"（开发者：爱运动的Cc）\n"
         L"• 144–240Hz 液态玻璃 Dock · 贴顶黑曜石灵动岛 · 航空仪表盘与 12 款空间小组件\n"
         L"• 全局秒搜算式直出 · 44 款 4K 动态壁纸 · Finder 网速排行与双生态无线镜像";
+}
+
+DockConfig CreateDefaultConfig() {
+    DockConfig cfg;
+    cfg.quickNote = DefaultQuickNote();
     cfg.widgets = DockConfig::DefaultWidgets();
     cfg.panelWidgets = DockConfig::DefaultPanelWidgets();
     cfg.aiProviders = DockConfig::DefaultAiProviders();
@@ -394,6 +422,17 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         }
     }
 
+    bool needsSave = false;
+    DockConfig cfg = ParseJson(root, false, needsSave);
+    if (loadedFromBackup || needsSave) cfg.Save();
+    return cfg;
+}
+
+DockConfig DockConfig::ParseJson(const JsonObject& root, bool portable, bool& needsSave) {
+    return ConfigReader{portable}.Parse(root, needsSave);
+}
+
+DockConfig ConfigReader::Parse(const JsonObject& root, bool& needsSave) const {
     DockConfig cfg;
     const int fileVer = static_cast<int>(ReadFloatOr(root, L"configVersion", 9.0f, 1.0f, 100.0f));
     cfg.configVersion = 11;
@@ -486,10 +525,10 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.downloadsStackName = ReadStringOr(root, L"downloadsStackName", L"");
     if (root.HasKey(L"rightModules")) {
         const auto val = root.Lookup(L"rightModules");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             std::vector<std::wstring> parsed;
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 const std::wstring id(elem.GetString());
                 if ((id == L"music" || id == L"iphone" || id == L"downloads" || id == L"tray" ||
                      id == L"power" || id == L"clock" || id == L"trash") &&
@@ -507,7 +546,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     }
     if (root.HasKey(L"moduleCustomIcons")) {
         const auto val = root.Lookup(L"moduleCustomIcons");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Object) {
+        if (IsType(val, JsonValueType::Object)) {
             const JsonObject obj = val.GetObject();
             for (const wchar_t* id : {L"music", L"iphone", L"downloads", L"tray", L"power", L"clock", L"trash"}) {
                 const std::wstring pathStr = ReadStringOr(obj, id, L"");
@@ -555,9 +594,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
 
     if (root.HasKey(L"aiProviders")) {
         const auto val = root.Lookup(L"aiProviders");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject o = elem.GetObject();
                 AiQuotaProviderConfig p;
                 p.id = ReadStringOr(o, L"id", L"custom");
@@ -569,7 +608,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 {
                     const std::wstring rawKey = ReadStringOr(o, L"apiKey", L"");
                     bool decryptFailed = false;
-                    p.apiKey = UnprotectSecret(rawKey, &decryptFailed);
+                    p.apiKey = DockConfig::UnprotectSecret(rawKey, &decryptFailed);
                     if (decryptFailed) p.apiKeyRawDpapi = rawKey;
                 }
                 p.totalQuota = ReadDoubleOr(o, L"totalQuota", 100.0, 0.0, 10000000.0);
@@ -581,9 +620,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         }
     }
     if (cfg.aiProviders.empty()) {
-        cfg.aiProviders = DefaultAiProviders();
+        cfg.aiProviders = DockConfig::DefaultAiProviders();
     } else {
-        for (const auto& defP : DefaultAiProviders()) {
+        for (const auto& defP : DockConfig::DefaultAiProviders()) {
             bool found = false;
             for (const auto& cur : cfg.aiProviders) {
                 if (cur.id == defP.id) {
@@ -602,15 +641,15 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     {
         const std::wstring rawLegacyAuth = ReadStringOr(root, L"emailAuthCode", L"");
         bool decryptFailed = false;
-        cfg.emailAuthCode = UnprotectSecret(rawLegacyAuth, &decryptFailed);
+        cfg.emailAuthCode = DockConfig::UnprotectSecret(rawLegacyAuth, &decryptFailed);
         if (decryptFailed) cfg.emailAuthCodeRawDpapi = rawLegacyAuth;
     }
 
     if (root.HasKey(L"emailAccounts")) {
         const auto val = root.Lookup(L"emailAccounts");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject o = elem.GetObject();
                 EmailAccountConfig acc;
                 acc.id = ReadStringOr(o, L"id", L"");
@@ -620,7 +659,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 {
                     const std::wstring rawAuth = ReadStringOr(o, L"authCode", L"");
                     bool decryptFailed = false;
-                    acc.authCode = UnprotectSecret(rawAuth, &decryptFailed);
+                    acc.authCode = DockConfig::UnprotectSecret(rawAuth, &decryptFailed);
                     if (decryptFailed) acc.authCodeRawDpapi = rawAuth;
                 }
                 acc.enabled = ReadBoolOr(o, L"enabled", true);
@@ -682,9 +721,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.menuBarTrayCollapsed = ReadBoolOr(root, L"menuBarTrayCollapsed", cfg.menuBarTrayCollapsed);
     if (root.HasKey(L"pinnedTrayApps")) {
         const auto val = root.Lookup(L"pinnedTrayApps");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 const std::wstring s(elem.GetString());
                 if (!s.empty() && std::find(cfg.pinnedTrayApps.begin(), cfg.pinnedTrayApps.end(), s) ==
                                       cfg.pinnedTrayApps.end()) {
@@ -696,9 +735,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.pinnedTrayApps.reserve(16);
     if (root.HasKey(L"menuBarHiddenItems")) {
         const auto val = root.Lookup(L"menuBarHiddenItems");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 const std::wstring s(elem.GetString());
                 if (!s.empty() && std::find(cfg.menuBarHiddenItems.begin(), cfg.menuBarHiddenItems.end(), s) ==
                                       cfg.menuBarHiddenItems.end()) {
@@ -718,9 +757,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         std::clamp(ReadIntOr(root, L"notificationQuietEndMin", 8 * 60), 0, 1439);
     if (root.HasKey(L"notificationMutedApps")) {
         const auto val = root.Lookup(L"notificationMutedApps");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 std::wstring s = Str::Trim(std::wstring(elem.GetString()));
                 if (s.empty()) continue;
                 const std::wstring low = Str::ToLower(s);
@@ -738,9 +777,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.gameModeAutoDetect = ReadBoolOr(root, L"gameModeAutoDetect", true);
     if (root.HasKey(L"gameModeApps")) {
         const auto val = root.Lookup(L"gameModeApps");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 std::wstring s = Str::Trim(std::wstring(elem.GetString()));
                 if (s.empty()) continue;
                 const std::wstring low = Str::ToLower(s);
@@ -769,9 +808,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.wallpaperRotateSelectionCustom = ReadBoolOr(root, L"wallpaperRotateSelectionCustom", false);
     if (root.HasKey(L"wallpaperRotateSelectedIds")) {
         const auto val = root.Lookup(L"wallpaperRotateSelectedIds");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 const std::wstring s(elem.GetString());
                 if (!s.empty() &&
                     std::find(cfg.wallpaperRotateSelectedIds.begin(), cfg.wallpaperRotateSelectedIds.end(), s) ==
@@ -822,14 +861,14 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.widgetOpacity = ReadFloatOr(root, L"widgetOpacity", 0.36f, 0.00f, 0.85f);
     cfg.desktopBoxesEnabled = ReadBoolOr(root, L"desktopBoxesEnabled", false);
     cfg.weatherCity = ReadStringOr(root, L"weatherCity", L"");
-    cfg.quickNote = ReadStringOr(root, L"quickNote", CreateDefaultConfig().quickNote);
+    cfg.quickNote = ReadStringOr(root, L"quickNote", DefaultQuickNote());
     cfg.docWidgetFolderPath = ReadStringOr(root, L"docWidgetFolderPath", L"");
 
     if (root.HasKey(L"desktopBoxes")) {
         const auto val = root.Lookup(L"desktopBoxes");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject b = elem.GetObject();
                 DesktopBoxConfig bc;
                 bc.id = ReadStringOr(b, L"id", L"");
@@ -848,9 +887,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
 
     if (root.HasKey(L"widgets")) {
         const auto val = root.Lookup(L"widgets");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject w = elem.GetObject();
                 WidgetConfig wc;
                 wc.id = ReadStringOr(w, L"id", L"");
@@ -869,9 +908,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         }
     }
     if (cfg.widgets.empty()) {
-        cfg.widgets = DefaultWidgets();
+        cfg.widgets = DockConfig::DefaultWidgets();
     } else {
-        for (const auto& defW : DefaultWidgets()) {
+        for (const auto& defW : DockConfig::DefaultWidgets()) {
             bool hasType = false;
             for (const auto& cur : cfg.widgets) {
                 if (cur.provider.empty() && cur.type == defW.type) {
@@ -891,7 +930,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     {
         bool panelPresent = false;
         cfg.panelWidgets = ReadPanelWidgets(root, &panelPresent);
-        if (!panelPresent) cfg.panelWidgets = DefaultPanelWidgets();
+        if (!panelPresent) cfg.panelWidgets = DockConfig::DefaultPanelWidgets();
         cfg.panelWidgetsVersion = 1;
     }
 
@@ -911,12 +950,15 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.launchpadHeightDip = ReadFloatOr(root, L"launchpadHeightDip", 684.0f, 480.0f, 1080.0f);
     if (root.HasKey(L"launchpadCustomApps")) {
         const auto val = root.Lookup(L"launchpadCustomApps");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject item = elem.GetObject();
                 const std::wstring target = ReadStringOr(item, L"target", L"");
-                if (target.empty()) continue;
+                if (target.empty()) {
+                    if (portable) throw std::invalid_argument("Missing application target");
+                    continue;
+                }
                 DockItemConfig entry;
                 entry.name = ReadStringOr(item, L"name", target);
                 entry.target = target;
@@ -928,9 +970,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     }
     if (root.HasKey(L"launchpadHiddenApps")) {
         const auto val = root.Lookup(L"launchpadHiddenApps");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                if (!IsType(elem, JsonValueType::String)) continue;
                 const std::wstring s(elem.GetString());
                 if (!s.empty()) cfg.launchpadHiddenApps.push_back(s);
             }
@@ -938,9 +980,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     }
     if (root.HasKey(L"launchpadAppCategories")) {
         const auto val = root.Lookup(L"launchpadAppCategories");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Object) {
+        if (IsType(val, JsonValueType::Object)) {
             for (const auto& kv : val.GetObject()) {
-                if (kv.Value().ValueType() == winrt::Windows::Data::Json::JsonValueType::String) {
+                if (IsType(kv.Value(), JsonValueType::String)) {
                     cfg.launchpadAppCategories[std::wstring(kv.Key())] =
                         std::wstring(kv.Value().GetString());
                 }
@@ -949,11 +991,13 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     }
     if (root.HasKey(L"launchpadUseCounts")) {
         const auto val = root.Lookup(L"launchpadUseCounts");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Object) {
+        if (IsType(val, JsonValueType::Object)) {
             for (const auto& kv : val.GetObject()) {
-                if (kv.Value().ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
-                    cfg.launchpadUseCounts[std::wstring(kv.Key())] =
-                        std::max(0, static_cast<int>(kv.Value().GetNumber()));
+                if (IsType(kv.Value(), JsonValueType::Number)) {
+                    const double count = kv.Value().GetNumber();
+                    if (portable && (count < 0 || count > INT_MAX || std::floor(count) != count))
+                        throw std::invalid_argument("Invalid launch count");
+                    cfg.launchpadUseCounts[std::wstring(kv.Key())] = std::max(0, static_cast<int>(count));
                 }
             }
         }
@@ -1011,19 +1055,22 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     const bool versionUpdatedOrFirstApply = (cfg.lastAppliedAppVersion != kMacDockVersionStr);
     if (versionUpdatedOrFirstApply) {
         const bool hadPriorVersionStamp = !cfg.lastAppliedAppVersion.empty();
-        ApplyMandatoryUpdateDefaults(cfg, !hadPriorVersionStamp);
+        DockConfig::ApplyMandatoryUpdateDefaults(cfg, !hadPriorVersionStamp);
         cfg.lastAppliedAppVersion = kMacDockVersionStr;
     }
 
     const bool hasPinnedKey = root.HasKey(L"pinned");
     if (hasPinnedKey) {
         const auto val = root.Lookup(L"pinned");
-        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+        if (IsType(val, JsonValueType::Array)) {
             for (const auto& elem : val.GetArray()) {
-                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
+                if (!IsType(elem, JsonValueType::Object)) continue;
                 const JsonObject item = elem.GetObject();
                 const std::wstring target = ReadStringOr(item, L"target", L"");
-                if (target.empty()) continue;
+                if (target.empty()) {
+                    if (portable) throw std::invalid_argument("Missing application target");
+                    continue;
+                }
                 DockItemConfig entry;
                 entry.name = ReadStringOr(item, L"name", target);
                 entry.target = target;
@@ -1036,26 +1083,31 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.pinned = CreateDefaultConfig().pinned;
     }
 
+    const bool healedBundledPath = !portable && cfg.HealBundledPaths();
+
+    needsSave = healedBundledPath || fileVer < 11 || versionUpdatedOrFirstApply;
+    return cfg;
+}
+
+bool DockConfig::HealBundledPaths() {
     // 100% 尊重并保留用户升级前的全部 Dock 固定项与顺序（绝不篡改用户已删或自定义的图标）；
     // 仅当用户更换了重装目录导致内置组件（如灵动岛 MacDockIsland.exe）旧路径失效时，无损重映射到新安装目录！
-    bool healedBundledPath = false;
     const std::wstring islandExePath = ResolveDynamicIslandExeForConfig();
-    if (!islandExePath.empty()) {
-        for (auto& p : cfg.pinned) {
-            const std::wstring lowT = Str::ToLower(p.target);
-            if ((lowT.find(L"macdockisland.exe") != std::wstring::npos || p.target == L"builtin:dynamic_island") &&
-                GetFileAttributesW(p.target.c_str()) == INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesW(islandExePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                p.target = islandExePath;
-                healedBundledPath = true;
-            }
+    if (islandExePath.empty() || GetFileAttributesW(islandExePath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    bool healed = false;
+    for (auto& p : pinned) {
+        const std::wstring lowT = Str::ToLower(p.target);
+        if ((lowT.find(L"macdockisland.exe") != std::wstring::npos || p.target == L"builtin:dynamic_island") &&
+            GetFileAttributesW(p.target.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            p.target = islandExePath;
+            healed = true;
         }
     }
+    return healed;
+}
 
-    if (loadedFromBackup || healedBundledPath || fileVer < 11 || versionUpdatedOrFirstApply) {
-        cfg.Save();
-    }
-    return cfg;
+namespace {
+bool WriteConfigAndBackups(const std::wstring& path, const std::string& utf8);
 }
 
 bool DockConfig::Save() const {
@@ -1063,6 +1115,13 @@ bool DockConfig::Save() const {
     const std::wstring dir = Str::ParentDirectory(path);
     if (!dir.empty()) SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
 
+    const std::string utf8 = ToJsonUtf8();
+    if (utf8.size() < 16) return false;
+
+    return WithFileLock([&] { return WriteConfigAndBackups(path, utf8); });
+}
+
+std::string DockConfig::ToJsonUtf8() const {
     JsonObject root;
     root.Insert(L"configVersion", JsonValue::CreateNumberValue(11));
     root.Insert(L"iconSize", JsonValue::CreateNumberValue(iconSize));
@@ -1422,15 +1481,16 @@ bool DockConfig::Save() const {
     }
     root.Insert(L"pinned", arr);
 
-    const std::string utf8 = Str::ToUtf8(root.Stringify());
-    if (utf8.size() < 16) return false;
+    return Str::ToUtf8(root.Stringify());
+}
 
+bool DockConfig::WithFileLock(const std::function<bool()>& operation) {
     // 进程内串行锁 + 跨进程命名互斥锁，彻底杜绝 MacDock 主进程与 MacDockIsland 子进程并发写盘互相覆盖/截断
     static std::mutex s_saveMutex;
     std::lock_guard<std::mutex> inProcLock(s_saveMutex);
     HANDLE hFileMutex = CreateMutexW(nullptr, FALSE, L"Local\\MacDockConfigFileMutex");
     if (!hFileMutex) {
-        LOG(L"DockConfig::Save: CreateMutexW failed (err=%lu), aborting save.", GetLastError());
+        LOG(L"DockConfig::WithFileLock: CreateMutexW failed (err=%lu).", GetLastError());
         return false;
     }
     const DWORD waitRes = WaitForSingleObject(hFileMutex, 1800);
@@ -1446,11 +1506,16 @@ bool DockConfig::Save() const {
         }
     } releaseGuard{hFileMutex, locked};
     if (!locked) {
-        LOG(L"DockConfig::Save: WaitForSingleObject timed out/failed (res=%lu, err=%lu), aborting save.",
+        LOG(L"DockConfig::WithFileLock: WaitForSingleObject timed out/failed (res=%lu, err=%lu).",
             waitRes, GetLastError());
         return false;
     }
 
+    return operation();
+}
+
+namespace {
+bool WriteConfigAndBackups(const std::wstring& path, const std::string& utf8) {
     // 原子落盘 + 双重容灾快照：先写入 PID+TID 唯一 .tmp 刷盘，再原子替换，彻底杜绝并发冲突与升级强退配置丢失！
     const std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
                                  std::to_wstring(GetCurrentThreadId()) + L".tmp";
@@ -1490,3 +1555,4 @@ bool DockConfig::Save() const {
     }
     return true;
 }
+}  // namespace

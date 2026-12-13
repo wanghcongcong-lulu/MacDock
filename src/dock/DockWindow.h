@@ -62,6 +62,7 @@
 #include "ui/NotificationLayout.h"
 #include "ui/QuickSearchWindow.h"
 #include "ui/SettingsWindow.h"
+#include "ui/OneDriveBackupActions.h"
 #include "ui/WidgetGalleryWindow.h"
 #include "widgets/ProviderStore.h"
 #include "ui/SnapPopupWindow.h"
@@ -325,6 +326,7 @@ private:
     bool m_lastIslandAlive = false;
     ContextMenuWindow m_contextMenu;
     SettingsWindow m_settings;
+    OneDriveBackupActions m_oneDriveBackup;
     StageManager m_stageManager;
     StageSwitcherOverlay m_stageSwitcher;
     MenuBarWindow m_menuBar;

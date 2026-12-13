@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "app/BackupSnapshot.h"
 #include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/PerfState.h"
@@ -599,6 +600,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_calendarPopup.Initialize(hInst, m_comp, m_gfx);
     m_floatingTip.Initialize(hInst, m_gfx);
 
+    m_oneDriveBackup.Start(m_renderHwnd);
     m_settings.Initialize(hInst, m_comp, m_gfx, &m_wallpaperMgr, &m_updateChecker, &m_bugService, {
         [this](const DockConfig& updated, bool persist) { ApplyLiveConfig(updated, persist); },
         []() { Launcher::Launch(DockConfig::ConfigPath()); },
@@ -732,6 +734,23 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             float dpi = m_dpiScale;
             HMONITOR mon = ResolveActiveCursorMonitor(dpi);
             m_widgetGallery.Show(true, mon, dpi, m_theme);
+        },
+        [this]() { return m_oneDriveBackup.State().enabled; },
+        [this](bool changeFolder) { m_oneDriveBackup.Configure(m_settings.Hwnd(), changeFolder); },
+        [this]() { m_oneDriveBackup.Browse(m_settings.Hwnd()); },
+        [this]() {
+            const auto state = m_oneDriveBackup.State();
+            wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
+            DWORD n = static_cast<DWORD>(std::size(name));
+            const std::wstring computer = GetComputerNameW(name, &n) ? name : L"Windows";
+            std::vector<std::wstring> lines;
+            lines.push_back(state.root.empty() ? std::wstring(L"文件夹：未选择")
+                                               : L"文件夹：" + state.root + L"\\MacDock\\Backups");
+            lines.push_back(L"本机：" + computer);
+            if (!state.status.empty()) lines.push_back(state.status);
+            else if (state.enabled) lines.push_back(L"尚未写入备份");
+            lines.push_back(L"云端上传状态请在 OneDrive 客户端查看。");
+            return lines;
         },
     });
 
@@ -8668,6 +8687,25 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     }
     if (msg == HotkeyManager::WinDigitSwitchMessage()) {
         HandleWinDigitShortcut(static_cast<int>(wParam), lParam != 0);
+        return 0;
+    }
+    if (msg == OneDriveBackupActions::ReadyMessage) {
+        m_oneDriveBackup.OnReady(m_settings.Hwnd(), [this](const std::string& bytes) {
+            // Finish older queued saves before installing the confirmed snapshot.
+            {
+                std::unique_lock lk(m_saveMutex);
+                m_saveDoneCv.wait(lk, [this] { return !m_pendingSaveConfig && !m_saveInFlight; });
+            }
+            DockConfig restored;
+            std::wstring error;
+            if (!BackupSnapshot::RestoreBytes(bytes, restored, error)) {
+                MessageBoxW(m_settings.Hwnd(), error.c_str(), L"未恢复配置", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            ReloadConfig(restored);
+            m_islandProcess.NotifyConfigChanged();
+            MessageBoxW(m_settings.Hwnd(), L"备份已恢复，配置已重新加载。", L"OneDrive 配置备份", MB_OK);
+        });
         return 0;
     }
     if (msg == kMsgSyncIslandConfigFromDisk) {

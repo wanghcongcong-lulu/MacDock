@@ -33,6 +33,7 @@ constexpr int kTabCount = 10;
 constexpr float kSettingsHeaderH = 54.0f;
 constexpr UINT_PTR kTimerSettingsCaret = 811;
 constexpr UINT_PTR kTimerTextCommitDebounce = 812;
+constexpr UINT_PTR kTimerOneDriveStatus = 813;
 constexpr UINT kTextCommitDebounceMs = 450;
 constexpr UINT kMsgSettingsAsyncResult = WM_APP + 83;
 
@@ -187,6 +188,9 @@ constexpr int kCtrlOpenWifiSettings = 403;
 constexpr int kCtrlOpenLaunchpad = 404;
 constexpr int kCtrlOpenMissionControl = 405;
 constexpr int kCtrlOpenConfig = 406;
+constexpr int kCtrlOneDriveToggle = 12401;
+constexpr int kCtrlOneDriveRestore = 12402;
+constexpr int kCtrlOneDriveFolder = 12403;
 constexpr int kCtrlRestoreDefaults = 407;
 constexpr int kCtrlRestoreTaskbar = 408;
 constexpr int kCtrlRestoreNativeAltTab = 409;
@@ -897,7 +901,7 @@ std::vector<SettingsWindow::SettingsSearchHit> SettingsWindow::QuerySettingsSear
         {6, L"全局索引自定义快捷键与算式计算", L"自定义唤起快捷键（不再限定双击 Ctrl）、全盘秒搜、剪贴板与计算器",
          L"全局 索引 搜索 快捷键 双击 ctrl 计算 算式 listary 剪贴板 quicksearch calc", L"全局索引"},
         {6, L"开机自启、系统热键与零钩子保护", L"总开关、Win+1~9、鼠标侧键分屏、热角、逐项录制与一键清空",
-         L"快捷键 热键 录制 禁用 开机 自启 分屏 热角 恢复默认 任务栏 hotkey autostart", L"全局快捷键开关"},
+         L"快捷键 热键 录制 禁用 开机 自启 分屏 热角 恢复默认 任务栏 OneDrive 自动备份 配置 恢复 hotkey autostart", L"全局快捷键开关"},
         {7, L"检查在线更新与开发者日志", L"连接官网检查新版本、夸克/官网下载与完整历史更新日志",
          L"更新 版本 升级 日志 夸克 官网 update changelog", L"版本与在线更新"},
         {8, L"赞赏支持独立开发者", L"微信支付 / 支付宝赞赏码与官方宣传网站",
@@ -1930,6 +1934,23 @@ void SettingsWindow::BuildLayout() {
 
         addActionPair(kCtrlRestoreDefaults, L"恢复全部默认设置", false,
                       kCtrlRestoreTaskbar, L"立即恢复显示原生任务栏", false);
+
+        addSection(L"OneDrive 配置备份");
+        float cOneDrive = beginCard();
+        addToggle(kCtrlOneDriveToggle, L"自动备份到 OneDrive",
+                  L"备份固定应用、布局与便笺；不含 API Key、邮箱授权码和外部文件");
+        m_oneDriveStatusLines.clear();
+        if (m_callbacks.oneDriveBackupStatusLines) m_oneDriveStatusLines = m_callbacks.oneDriveBackupStatusLines();
+        for (const auto& line : m_oneDriveStatusLines) {
+            pushCardDividerIfNeeded();
+            m_infoLines.push_back({line, y + 5.0f, true, true});
+            y += 23.0f;
+        }
+        endCard(cOneDrive);
+        addActionPair(kCtrlOneDriveRestore, L"从 OneDrive 恢复…", false,
+                      kCtrlOneDriveFolder, L"更换 OneDrive 文件夹…", false);
+        // Background writes change the status; refresh while this tab is open.
+        if (m_hwnd) SetTimer(m_hwnd, kTimerOneDriveStatus, 2000, nullptr);
     } else if (m_activeTab == 7) {
         // ---- Tab 7: 官方宣传网站更新源与开发者日志 ----
         addSection(L"版本与在线更新");
@@ -2746,6 +2767,8 @@ bool SettingsWindow::GetToggleValue(int id) const {
     const bool hasAi = !m_config.aiProviders.empty() &&
                        static_cast<size_t>(m_selectedAiIdx) < m_config.aiProviders.size();
     switch (id) {
+        case kCtrlOneDriveToggle:
+            return m_callbacks.oneDriveBackupEnabled && m_callbacks.oneDriveBackupEnabled();
         case kCtrlSmartHide: return m_config.smartHide;
         case kCtrlHideFullscreen: return m_config.hideOnFullscreen;
         case kCtrlShowUnpinned: return m_config.showRunningUnpinned;
@@ -4281,6 +4304,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 RedrawContent();
                 return 0;
             }
+            if (wParam == kTimerOneDriveStatus) {
+                // Only poll while the backup card is on screen.
+                if (!m_visible || m_activeTab != 6) {
+                    KillTimer(hwnd, kTimerOneDriveStatus);
+                    return 0;
+                }
+                std::vector<std::wstring> lines;
+                if (m_callbacks.oneDriveBackupStatusLines) lines = m_callbacks.oneDriveBackupStatusLines();
+                if (lines != m_oneDriveStatusLines) {
+                    BuildLayout();
+                    RedrawContent();
+                }
+                return 0;
+            }
             break;
 
         case WM_IME_STARTCOMPOSITION: {
@@ -4859,6 +4896,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 BuildLayout();
                 RedrawContent();
+            } else if (c.kind == ControlKind::Toggle && c.id == kCtrlOneDriveToggle) {
+                // Stored in the local backup preferences, never in config.json.
+                if (m_callbacks.configureOneDriveBackup) m_callbacks.configureOneDriveBackup(false);
+                BuildLayout();
+                RedrawContent();
             } else if (c.kind == ControlKind::Toggle) {
                 ToggleItem(c.id);
             } else if (c.kind == ControlKind::Segment) {
@@ -5161,6 +5203,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         break;
                     case kCtrlOpenMissionControl:
                         if (m_callbacks.onOpenMissionControl) m_callbacks.onOpenMissionControl();
+                        break;
+                    case kCtrlOneDriveFolder:
+                        if (m_callbacks.configureOneDriveBackup) m_callbacks.configureOneDriveBackup(true);
+                        BuildLayout();
+                        RedrawContent();
+                        break;
+                    case kCtrlOneDriveRestore:
+                        if (m_callbacks.restoreOneDriveBackup) m_callbacks.restoreOneDriveBackup();
                         break;
                     case kCtrlOpenConfig:
                         if (m_callbacks.onOpenConfigFile) m_callbacks.onOpenConfigFile();

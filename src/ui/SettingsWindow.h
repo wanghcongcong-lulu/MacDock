@@ -65,6 +65,11 @@ struct SettingsCallbacks {
 
     // 打开小组件中心（图库）
     std::function<void()> onOpenWidgetGallery;
+    std::function<bool()> oneDriveBackupEnabled;
+    std::function<void(bool changeFolder)> configureOneDriveBackup;
+    std::function<void()> restoreOneDriveBackup;
+    // Folder, device and latest local write or error, shown inline under the toggle.
+    std::function<std::vector<std::wstring>()> oneDriveBackupStatusLines;
 };
 
 // MacDock v3.5.1 旗舰 10 分栏系统偏好设置中心（开发者：爱运动的Cc）：
@@ -255,6 +260,8 @@ private:
     int m_focusedInputId = 0;
     int m_recordingHotkeySlot = -1;
     std::wstring m_hotkeyRecordHint;
+    // Last OneDrive status shown; the refresh timer relayouts only when it changes.
+    std::vector<std::wstring> m_oneDriveStatusLines;
     text_edit::TextEditState m_editState;
     text_edit::DrawEditResult m_lastCaretRes{};
     bool m_caretBlinkOn = true;

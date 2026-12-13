@@ -1,10 +1,13 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 inline constexpr wchar_t kMacDockVersionStr[] = L"4.0.2";
+
+namespace winrt::Windows::Data::Json { struct JsonObject; }
 
 struct DockItemConfig {
     std::wstring name;
@@ -261,6 +264,10 @@ struct DockConfig {
     static std::wstring ShadowBackupPath();
     static void ApplyMandatoryUpdateDefaults(DockConfig& cfg, bool migrateLegacyPrimaryMonitor = false);
     static DockConfig LoadOrCreateDefault();
+    // Portable input uses strict JSON types and skips installation-specific path repair.
+    static DockConfig ParseJson(const winrt::Windows::Data::Json::JsonObject& root, bool portable,
+                                bool& needsSave);
+    static bool WithFileLock(const std::function<bool()>& operation);
     static DockConfig ResetToDefault();
     static std::wstring ProtectSecret(const std::wstring& plain, bool preserveExistingDpapi = false);
     static std::wstring UnprotectSecret(const std::wstring& stored, bool* outDecryptFailed = nullptr);
@@ -268,6 +275,10 @@ struct DockConfig {
     static std::vector<WidgetConfig> DefaultPanelWidgets();
     static std::vector<AiQuotaProviderConfig> DefaultAiProviders();
     bool Save() const;
+    // The exact JSON Save() writes (secrets DPAPI-protected), without touching the disk.
+    std::string ToJsonUtf8() const;
+    // Repoints built-in Dynamic Island items whose path no longer exists at this installation's copy.
+    bool HealBundledPaths();
 };
 
 inline constexpr const wchar_t* kMacDockVersionW = kMacDockVersionStr;
