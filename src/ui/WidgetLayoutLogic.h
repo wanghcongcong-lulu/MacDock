@@ -11,7 +11,9 @@
 
 namespace widget_layout {
 
+inline constexpr float kSmallWidgetWidthDip = 156.0f;
 inline constexpr float kStandardWidgetWidthDip = 280.0f;
+inline constexpr float kLargeWidgetWidthDip = 348.0f;
 
 struct WidgetSizeDip {
     float width = kStandardWidgetWidthDip;
@@ -35,8 +37,38 @@ struct SnapResult {
     float guideY = -1.0f;
 };
 
-// 全系桌面小组件统一标准宽度 (280 DIP)，高度随内容自适应，保证右侧/多列叠放时左右边缘严丝合缝对齐
-inline WidgetSizeDip DimensionsForType(const std::wstring& type) {
+inline std::wstring NormalizeWidgetSize(const std::wstring& size) {
+    if (size == L"small" || size == L"Small" || size == L"SMALL") return L"small";
+    if (size == L"large" || size == L"Large" || size == L"LARGE") return L"large";
+    return L"medium";
+}
+
+// Item 3：支持小号（Small 紧凑方卡）、中号（Medium 标准 280 DIP 宽卡）、大号（Large 348/436 DIP 丰富信息面板）三档响应式尺寸
+inline WidgetSizeDip DimensionsForType(const std::wstring& type, const std::wstring& size = L"medium") {
+    const std::wstring sz = NormalizeWidgetSize(size);
+    if (sz == L"small") {
+        if (type == L"calendar") return {168.0f, 174.0f};
+        if (type == L"docs") return {188.0f, 188.0f};
+        if (type == L"clipboard") return {196.0f, 216.0f};
+        if (type == L"aviation") return {252.0f, 236.0f};
+        return {kSmallWidgetWidthDip, 156.0f};
+    }
+    if (sz == L"large") {
+        if (type == L"clock") return {kLargeWidgetWidthDip, 224.0f};
+        if (type == L"weather") return {kLargeWidgetWidthDip, 268.0f};
+        if (type == L"calendar") return {kLargeWidgetWidthDip, 288.0f};
+        if (type == L"sysmon") return {kLargeWidgetWidthDip, 236.0f};
+        if (type == L"note") return {kLargeWidgetWidthDip, 296.0f};
+        if (type == L"battery") return {kLargeWidgetWidthDip, 196.0f};
+        if (type == L"music") return {kLargeWidgetWidthDip, 226.0f};
+        if (type == L"pomodoro") return {kLargeWidgetWidthDip, 224.0f};
+        if (type == L"ai") return {kLargeWidgetWidthDip, 294.0f};
+        if (type == L"docs") return {kLargeWidgetWidthDip, 344.0f};
+        if (type == L"clipboard") return {kLargeWidgetWidthDip, 412.0f};
+        if (type == L"aviation") return {436.0f, 428.0f};
+        return {kLargeWidgetWidthDip, 240.0f};
+    }
+    // 默认 Medium 标准尺寸（保持 100% 向后兼容）
     if (type == L"clock") return {kStandardWidgetWidthDip, 134.0f};
     if (type == L"weather") return {kStandardWidgetWidthDip, 158.0f};
     if (type == L"calendar") return {kStandardWidgetWidthDip, 214.0f};
@@ -140,7 +172,8 @@ inline SnapResult SnapWidgetDragPosition(float rawX, float rawY, float w, float 
 }
 
 // 一键自动整理对齐全部已启用的桌面小组件（macOS 风格靠右整齐多列瀑布流，完整保留堆叠组、零重叠、避开顶栏与 Dock）：
-inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
+// 无法容纳时返回 false。容量校验通过之前不改变任何组件的位置和分组。
+inline bool AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
                                float workLeft, float workTop, float workRight, float workBottom,
                                bool anchorRight = true, float gapDip = 16.0f, float marginDip = 20.0f) {
     struct Group {
@@ -157,7 +190,7 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
     for (size_t i = 0; i < widgets.size(); ++i) {
         const auto& w = widgets[i];
         if (!w.enabled) continue;
-        const auto dim = DimensionsForType(w.type);
+        const auto dim = DimensionsForType(w.type, w.size);
         if (!w.stackId.empty()) {
             auto it = stackToGroup.find(w.stackId);
             if (it == stackToGroup.end()) {
@@ -174,7 +207,7 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
         }
     }
 
-    if (groups.empty()) return;
+    if (groups.empty()) return true;
 
     // 优先保持时钟/天气在第一列顶部，其余按原视觉位置自上而下排布
     auto typeRank = [&](const Group& g) -> int {
@@ -187,16 +220,33 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
         if (t == L"aviation") return 5;
         return 10;
     };
+    // 按排布时对齐的边缘分列。列宽下限保证整理后的相邻列不会落入同一格，
+    // 避免再次整理时把下一列顶部的组件穿插到前一列中间。
+    auto column = [&](const Group& g) {
+        const float offset = anchorRight ? workRight - (g.sortX + g.w) : g.sortX - workLeft;
+        return std::floor(offset / kSmallWidgetWidthDip);
+    };
     std::stable_sort(groups.begin(), groups.end(), [&](const Group& a, const Group& b) {
         const int ra = typeRank(a);
         const int rb = typeRank(b);
         if (ra != rb) return ra < rb;
-        if (std::fabs(a.sortY - b.sortY) > 24.0f) return a.sortY < b.sortY;
-        return a.sortX < b.sortX;
+        const float colA = column(a);
+        const float colB = column(b);
+        if (colA != colB) return colA < colB;
+        // 先确定每个组件所属的行，避免两两判断近似相等产生不传递的比较关系。
+        const float rowA = std::floor(a.sortY / 24.0f);
+        const float rowB = std::floor(b.sortY / 24.0f);
+        if (rowA != rowB) return rowA < rowB;
+        if (a.sortX != b.sortX) return a.sortX < b.sortX;
+        return widgets[a.indices.front()].id < widgets[b.indices.front()].id;
     });
 
-    const float topStart = workTop + marginDip;
-    const float maxBottom = std::max(topStart + 240.0f, workBottom - marginDip);
+    const float safeMargin = std::max(16.0f, marginDip);
+    const float topStart = std::ceil(workTop + safeMargin);
+    const float maxBottom = std::floor(workBottom - safeMargin);
+    const float leftLimit = std::ceil(workLeft + safeMargin);
+    const float rightLimit = std::floor(workRight - safeMargin);
+    gapDip = std::ceil(std::max(0.0f, gapDip));
 
     // 按列分配，计算每列最大宽度后统一定位 X，保证列内全部组件边缘严格对齐！
     struct Column {
@@ -209,6 +259,7 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
 
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const auto& g = groups[gi];
+        if (topStart + g.h > maxBottom) return false;
         if (!cols.back().groupIdx.empty() && curY + g.h > maxBottom) {
             cols.push_back({});
             curY = topStart;
@@ -218,12 +269,16 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
         curY += g.h + gapDip;
     }
 
-    float colAnchorX = anchorRight ? (workRight - marginDip) : (workLeft + marginDip);
+    float requiredWidth = 0.0f;
     for (const auto& col : cols) {
-        float colLeftX = anchorRight ? (colAnchorX - col.maxW) : colAnchorX;
-        const float safeMargin = std::max(16.0f, marginDip);
-        colLeftX = std::clamp(colLeftX, workLeft + safeMargin,
-                              std::max(workLeft + safeMargin, workRight - col.maxW - safeMargin));
+        if (requiredWidth > 0.0f) requiredWidth += gapDip;
+        requiredWidth += col.maxW;
+    }
+    if (requiredWidth > rightLimit - leftLimit) return false;
+
+    float colAnchorX = anchorRight ? rightLimit : leftLimit;
+    for (const auto& col : cols) {
+        const float colLeftX = anchorRight ? (colAnchorX - col.maxW) : colAnchorX;
         float y = topStart;
         for (size_t gi : col.groupIdx) {
             const auto& g = groups[gi];
@@ -240,6 +295,7 @@ inline void AutoArrangeWidgets(std::vector<WidgetConfig>& widgets,
             colAnchorX = colLeftX + col.maxW + gapDip;
         }
     }
+    return true;
 }
 
 }  // namespace widget_layout

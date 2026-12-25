@@ -222,9 +222,11 @@ inline bool ShouldSkipDesktopAutoOrganize(const std::wstring& fileName,
 
 constexpr float kRolledUpBarHDip = 42.0f;
 
-// Pecofence 风格磁吸对齐算法：支持屏幕四边安全边距磁吸 + 多收纳盒之间边缘对齐与 12 DIP 等距拼接磁吸
-inline bool SnapBoxMovePosition(float& ioX, float& ioY, float boxW, float boxH, float monW, float monH,
-                                const std::vector<BoxRectDip>& otherBoxes, float snapThresholdDip = 14.0f) {
+// Pecofence 风格多屏工作区磁吸对齐算法（BUG-3 增强）：
+// 支持屏幕工作区四边 0px 紧贴边缘吸附 + 16 DIP 美学安全边距磁吸 + 多收纳盒之间边缘对齐与 12 DIP 等距拼接磁吸（完整支持副屏负坐标）
+inline bool SnapBoxMovePositionInWorkArea(float& ioX, float& ioY, float boxW, float boxH, float wkL, float wkT,
+                                          float wkR, float wkB, const std::vector<BoxRectDip>& otherBoxes,
+                                          float snapThresholdDip = 16.0f) {
     bool snappedX = false;
     bool snappedY = false;
     float bestDx = snapThresholdDip + 0.01f;
@@ -249,13 +251,20 @@ inline bool SnapBoxMovePosition(float& ioX, float& ioY, float boxW, float boxH, 
         }
     };
 
-    // 1. 屏幕边缘安全区磁吸（左边距 16、右边距 16、顶部菜单栏下方 38、底部 Dock 上方 84）
-    const float safeMonW = std::max(640.0f, monW);
-    const float safeMonH = std::max(480.0f, monH);
-    trySnapX(16.0f);
-    trySnapX(safeMonW - boxW - 16.0f);
-    trySnapY(38.0f);
-    trySnapY(safeMonH - boxH - 84.0f);
+    const float effR = std::max(wkL + boxW, wkR);
+    const float effB = std::max(wkT + boxH, wkB);
+
+    // 1. 屏幕四边 0px 紧贴磁吸与安全区美学磁吸线
+    trySnapX(wkL);
+    trySnapX(effR - boxW);
+    trySnapX(wkL + 16.0f);
+    trySnapX(effR - boxW - 16.0f);
+
+    trySnapY(wkT);
+    trySnapY(effB - boxH);
+    trySnapY(wkT + ((std::fabs(wkT) < 4.0f) ? 38.0f : 12.0f));
+    trySnapY(effB - boxH - 16.0f);
+    trySnapY(effB - boxH - 84.0f);
 
     // 2. 其他收纳盒边缘对齐与 12 DIP 间距拼接磁吸
     constexpr float kBoxGapDip = 12.0f;
@@ -273,10 +282,18 @@ inline bool SnapBoxMovePosition(float& ioX, float& ioY, float boxW, float boxH, 
 
     if (snappedX) ioX = targetX;
     if (snappedY) ioY = targetY;
-    // UX-19：拖拽磁吸后始终钳制在屏幕可见范围内，绝不允许拖出屏幕外丢失
-    ioX = std::clamp(ioX, 6.0f, std::max(6.0f, safeMonW - boxW - 6.0f));
-    ioY = std::clamp(ioY, 28.0f, std::max(28.0f, safeMonH - boxH - 12.0f));
+    // 拖拽磁吸后钳制在所属屏幕工作区可见范围内（允许 0px 紧贴边缘，同时绝不拖出屏外丢失）
+    ioX = std::clamp(ioX, wkL, std::max(wkL, effR - boxW));
+    ioY = std::clamp(ioY, wkT, std::max(wkT, effB - boxH));
     return snappedX || snappedY;
+}
+
+inline bool SnapBoxMovePosition(float& ioX, float& ioY, float boxW, float boxH, float monW, float monH,
+                                const std::vector<BoxRectDip>& otherBoxes, float snapThresholdDip = 14.0f) {
+    const float safeMonW = std::max(640.0f, monW);
+    const float safeMonH = std::max(480.0f, monH);
+    return SnapBoxMovePositionInWorkArea(ioX, ioY, boxW, boxH, 0.0f, 0.0f, safeMonW, safeMonH, otherBoxes,
+                                         snapThresholdDip);
 }
 
 // 桌面收纳框前景黑白字自适应判定（带滞回防临界闪烁）：
@@ -293,6 +310,83 @@ inline bool ResolveBoxAdaptiveDark(bool glassEnabled, float tintAlpha, bool pres
     }
     const float threshold = prevEffectiveDark ? 0.58f : 0.48f;
     return compositedLinearLuminance < threshold;
+}
+
+// Item 17：桌面收纳筐自动排序规则（常用软件优先 + 符合中文/本地习惯的自然名称排序）：
+// 0: 智能排序（常用优先：有启动频次记录的高频项按使用次数降序置顶 → 软件快捷方式/程序 → 文件夹 → 普通文档按最新修改时间降序）
+// 1: 按名称（系统本地化自然序，数字按数值排序，不再把所有中文软件名沉底到英文文档之后）
+// 2: 按修改时间（最新优先）
+// 3: 按文件类型归类（软件优先 → 文件夹 → 按扩展名分组）
+enum class BoxSortMode : int {
+    SmartFrequent = 0,
+    ByName = 1,
+    ByModifiedTime = 2,
+    ByFileType = 3,
+};
+
+inline bool IsExecutableOrShortcutExt(const std::wstring& extLower) {
+    return extLower == L".lnk" || extLower == L".exe" || extLower == L".url" ||
+           extLower == L".appref-ms" || extLower == L".bat" || extLower == L".cmd";
+}
+
+inline int CompareNaturalLocaleName(const std::wstring& a, const std::wstring& b) {
+    const int cmp = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                                    a.c_str(), static_cast<int>(a.size()), b.c_str(),
+                                    static_cast<int>(b.size()), nullptr, nullptr, 0);
+    if (cmp == CSTR_LESS_THAN) return -1;
+    if (cmp == CSTR_GREATER_THAN) return 1;
+    return _wcsicmp(a.c_str(), b.c_str());
+}
+
+struct BoxSortEntry {
+    std::wstring name;
+    std::wstring extLower;
+    bool isDirectory = false;
+    int useCount = 0;
+    uint64_t writeTimeKey = 0;
+};
+
+inline int SmartTierOf(const BoxSortEntry& e) {
+    if (e.useCount > 0) return 0;                                        // 高频常用项始终置顶
+    if (!e.isDirectory && IsExecutableOrShortcutExt(e.extLower)) return 1;  // 软件快捷方式/应用排在文档与普通目录前
+    if (e.isDirectory) return 2;                                         // 文件夹其次
+    return 3;                                                            // 普通文件/文档
+}
+
+inline bool CompareBoxSortEntries(const BoxSortEntry& a, const BoxSortEntry& b, int sortMode) {
+    const int mode = std::clamp(sortMode, 0, 3);
+    if (mode == static_cast<int>(BoxSortMode::SmartFrequent)) {
+        const int ta = SmartTierOf(a);
+        const int tb = SmartTierOf(b);
+        if (ta != tb) return ta < tb;
+        if (ta == 0) {
+            if (a.useCount != b.useCount) return a.useCount > b.useCount;
+            const bool aApp = !a.isDirectory && IsExecutableOrShortcutExt(a.extLower);
+            const bool bApp = !b.isDirectory && IsExecutableOrShortcutExt(b.extLower);
+            if (aApp != bApp) return aApp > bApp;
+            if (a.writeTimeKey != b.writeTimeKey) return a.writeTimeKey > b.writeTimeKey;
+        } else if (ta == 3) {
+            if (a.writeTimeKey != b.writeTimeKey) return a.writeTimeKey > b.writeTimeKey;
+        }
+        return CompareNaturalLocaleName(a.name, b.name) < 0;
+    }
+    if (mode == static_cast<int>(BoxSortMode::ByModifiedTime)) {
+        if (a.isDirectory != b.isDirectory) return a.isDirectory > b.isDirectory;
+        if (a.writeTimeKey != b.writeTimeKey) return a.writeTimeKey > b.writeTimeKey;
+        return CompareNaturalLocaleName(a.name, b.name) < 0;
+    }
+    if (mode == static_cast<int>(BoxSortMode::ByFileType)) {
+        const bool aApp = !a.isDirectory && IsExecutableOrShortcutExt(a.extLower);
+        const bool bApp = !b.isDirectory && IsExecutableOrShortcutExt(b.extLower);
+        if (aApp != bApp) return aApp > bApp;
+        if (a.isDirectory != b.isDirectory) return a.isDirectory > b.isDirectory;
+        const int extCmp = _wcsicmp(a.extLower.c_str(), b.extLower.c_str());
+        if (extCmp != 0) return extCmp < 0;
+        return CompareNaturalLocaleName(a.name, b.name) < 0;
+    }
+    // mode == 1: 按名称（本地化自然序）
+    if (a.isDirectory != b.isDirectory) return a.isDirectory > b.isDirectory;
+    return CompareNaturalLocaleName(a.name, b.name) < 0;
 }
 
 }  // namespace desktop_box_logic

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,12 +11,21 @@ struct DropCallbacks {
     std::function<DWORD(POINT screenPt, const std::vector<std::wstring>& paths)> onDragOver;
     std::function<void()> onDragLeave;
     std::function<void(POINT screenPt, const std::vector<std::wstring>& paths)> onDrop;
+    // Optional checked handlers: true means synchronous completion, not queued work.
+    std::function<bool(POINT screenPt, const std::vector<std::wstring>& paths)> onMove;
+    std::function<bool(POINT screenPt, const std::vector<std::wstring>& paths)> onCopy;
 };
 
 // 封装 OLE IDropTarget，用于接收从桌面或资源管理器拖入 Dock 的文件/快捷方式/应用。
 class DockDropTarget final : public IDropTarget {
 public:
     explicit DockDropTarget(DropCallbacks callbacks);
+    ~DockDropTarget() { Detach(); }
+    void Detach() noexcept;
+    // Invalidate both an established drag and an in-progress GetData on a
+    // desktop transition. The owner clears its own preview; no new UI callback.
+    void CancelDragSession() noexcept;
+    static uint64_t HandledSequence() noexcept;
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -34,5 +45,8 @@ private:
 
     LONG m_refCount = 1;
     DropCallbacks m_callbacks;
-    std::vector<std::wstring> m_cachedPaths;
+    struct DragSession;
+    std::shared_ptr<DragSession> m_drag;
+    uint64_t m_epoch = 0;
+    bool m_detached = false;
 };

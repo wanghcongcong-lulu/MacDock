@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <exdisp.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlguid.h>
 #include <shlobj.h>
@@ -17,9 +18,9 @@
 #include <servprov.h>
 #include <objbase.h>
 #include <oleauto.h>
-#include <restartmanager.h>
 #include <shldisp.h>
 #include <taskschd.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cwctype>
@@ -30,12 +31,20 @@
 #include <vector>
 
 #include "FlagshipInstallerUI.h"
+#include "UpgradeGuard.h"
+#include "LocalCachePolicy.h"
+#include "InstallRootPolicy.h"
+#ifndef MACDOCK_UNINSTALLER_ONLY
+#include "MinizZipExtract.h"
+#include "InstallTransaction.h"
+#include "../src/core/PackageVersion.h"
+#endif
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "taskschd.lib")
-#pragma comment(lib, "rstrtmgr.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -45,18 +54,27 @@
 namespace {
 
 constexpr int kResAppIcon = 101;
+#ifndef MACDOCK_UNINSTALLER_ONLY
 constexpr int kResPayload = 201;
-constexpr int kResIconPng = 202;
 constexpr int kResGlassBg = 203;
-constexpr wchar_t kVersion[] = L"4.0.2";
+#endif
+constexpr int kResIconPng = 202;
+constexpr wchar_t kVersion[] = L"4.3.1";
 constexpr wchar_t kPublisher[] = L"爱运动的Cc";
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MacDock";
+// Preserve the first installation's entry if a different directory is selected.
+constexpr wchar_t kAlternateUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MacDock.Secondary";
 constexpr wchar_t kAppSettingsKey[] = L"Software\\MacDock";
 constexpr wchar_t kLegacyInnoKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MacDock_is1";
+// Historical MacDock.iss also used this AppId. Legacy registrations are
+// evidence of coexistence only, never instructions to run another executable.
+constexpr wchar_t kLegacyInnoGuid[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8F2C6B5E-9A41-4E93-B9F2-12E6D7C3A401}_is1";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kTaskName[] = L"MacDockAutoStart";
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 using PFN_MessageBoxTimeoutW = int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
+#endif
 
 struct BstrGuard {
     BSTR p = nullptr;
@@ -66,6 +84,7 @@ struct BstrGuard {
     }
 };
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 void ShowAutoClosePrompt(const std::wstring& text, const std::wstring& title, DWORD timeoutMs = 4200) {
     HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
     if (hUser32) {
@@ -78,6 +97,7 @@ void ShowAutoClosePrompt(const std::wstring& text, const std::wstring& title, DW
     }
     MessageBoxW(nullptr, text.c_str(), title.c_str(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
 }
+#endif
 
 std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR raw = nullptr;
@@ -159,6 +179,7 @@ bool IsForbiddenSystemInstallDir(const std::wstring& dir) {
     return false;
 }
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 // 校验安装目录必须为合法本地磁盘路径（X:\...），拒绝 UNC、相对路径、盘符相对路径与非法路径字符
 bool IsValidLocalInstallPathFormat(const std::wstring& rawDir) {
     const std::wstring trimmed = TrimPathQuotes(rawDir);
@@ -182,6 +203,7 @@ bool IsValidLocalInstallPathFormat(const std::wstring& rawDir) {
     const std::wstring norm = NormalizeDirPathForCompare(trimmed);
     return norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\';
 }
+#endif
 
 // 目录白名单防护（BUG-P0-16）：拦截盘符根目录及系统/用户核心目录，严防卸载或升级误删用户文件
 bool IsUnsafeCleanRootDir(const std::wstring& dir) {
@@ -232,35 +254,30 @@ bool IsUnsafeCleanRootDir(const std::wstring& dir) {
 }
 
 bool HasMacDockInstallMarker(const std::wstring& dir) {
-    if (dir.empty()) return false;
-    const std::wstring norm = NormalizeDirPathForCompare(dir);
-    if (norm.empty()) return false;
-    const std::wstring sep = (norm.back() == L'\\') ? L"" : L"\\";
-    return GetFileAttributesW((norm + sep + L"MacDock.exe").c_str()) != INVALID_FILE_ATTRIBUTES ||
-           GetFileAttributesW((norm + sep + L"MacDock-Uninstall.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+    return install_root::Inspect(NormalizeDirPathForCompare(dir))==install_root::Kind::Existing;
 }
 
-bool IsDirectoryNonEmptyWithoutMacDock(const std::wstring& dir) {
-    const std::wstring norm = NormalizeDirPathForCompare(dir);
-    if (norm.empty()) return false;
-    std::error_code ec;
-    const std::filesystem::path p(norm);
-    if (!std::filesystem::exists(p, ec) || !std::filesystem::is_directory(p, ec)) return false;
-    if (HasMacDockInstallMarker(norm)) return false;
-    auto it = std::filesystem::directory_iterator(p, ec);
-    return !ec && it != std::filesystem::directory_iterator();
-}
-
-std::wstring EnsureSafeInstallSubdir(const std::wstring& dir) {
-    std::wstring norm = NormalizeDirPathForCompare(dir);
+#ifndef MACDOCK_UNINSTALLER_ONLY
+std::wstring EnsureSafeInstallSubdir(const std::wstring& dir, bool pickedFolder=false) {
+    namespace fs = std::filesystem;
+    const auto norm=NormalizeDirPathForCompare(dir);
     if (norm.empty() || IsForbiddenSystemInstallDir(norm)) return {};
-    if (IsUnsafeCleanRootDir(norm) || IsDirectoryNonEmptyWithoutMacDock(norm)) {
-        const std::wstring sep = (norm.back() == L'\\') ? L"" : L"\\";
-        norm += sep + L"MacDock";
-    }
-    if (IsForbiddenSystemInstallDir(norm)) return {};
-    return norm;
+    const auto leaf=fs::path(norm).filename().wstring();
+    const bool named=_wcsicmp(leaf.c_str(),L"MacDock")==0;
+    const bool protectedRoot=IsUnsafeCleanRootDir(norm);
+    const auto kind=protectedRoot ? install_root::Kind::Occupied : install_root::Inspect(norm);
+    if (kind==install_root::Kind::Blocked) return {};
+    if (kind==install_root::Kind::Existing ||
+        (kind==install_root::Kind::Available && (!pickedFolder||named))) return norm;
+    // Never chase a stack of occupied directories. Confirm the single child
+    // too: a parent chosen by the user is not permission to overwrite notes.
+    if (named) return {};
+    const auto child=(fs::path(norm)/L"MacDock").wstring();
+    if (IsUnsafeCleanRootDir(child) || IsForbiddenSystemInstallDir(child) ||
+        !install_root::CanUse(install_root::Inspect(child))) return {};
+    return child;
 }
+#endif
 
 std::wstring ReadRegStr(HKEY root, const wchar_t* subKey, const wchar_t* valName) {
     HKEY k = nullptr;
@@ -281,6 +298,7 @@ std::wstring ReadRegStr(HKEY root, const wchar_t* subKey, const wchar_t* valName
     return res;
 }
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 void WriteRegString(HKEY root, const wchar_t* subKey, const wchar_t* name, const std::wstring& val) {
     HKEY k = nullptr;
     if (RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
@@ -288,6 +306,13 @@ void WriteRegString(HKEY root, const wchar_t* subKey, const wchar_t* name, const
                        static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(k);
     }
+}
+
+DWORD ReadRegDword(HKEY root,const wchar_t* subKey,const wchar_t* name) {
+    DWORD value{}, bytes=sizeof(value);
+    if (RegGetValueW(root,subKey,name,RRF_RT_REG_DWORD,nullptr,&value,&bytes)!=ERROR_SUCCESS ||
+        bytes!=sizeof(value)) return 0; // all checked metadata values must be nonzero
+    return value;
 }
 
 void WriteRegDword(HKEY root, const wchar_t* subKey, const wchar_t* name, DWORD val) {
@@ -299,82 +324,99 @@ void WriteRegDword(HKEY root, const wchar_t* subKey, const wchar_t* name, DWORD 
 }
 
 std::wstring QueryExeFileVersion(const std::wstring& path) {
-    DWORD dummy = 0;
-    const DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
-    if (sz == 0) return {};
-    std::vector<BYTE> data(sz);
-    if (!GetFileVersionInfoW(path.c_str(), 0, sz, data.data())) return {};
-    VS_FIXEDFILEINFO* ffi = nullptr;
-    UINT len = 0;
-    if (VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&ffi), &len) && ffi) {
-        wchar_t ver[64]{};
-        swprintf_s(ver, L"%u.%u.%u", HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
-                   HIWORD(ffi->dwFileVersionLS));
-        return ver;
+    VS_FIXEDFILEINFO info{};
+    if (!package_version::Read(path,info)) return {};
+    auto text=package_version::Triplet(info);
+    if (const WORD build=LOWORD(info.dwFileVersionLS)) text+=L"."+std::to_wstring(build);
+    return text;
+}
+#endif
+
+#ifndef MACDOCK_UNINSTALLER_ONLY
+// Keep a stable key for each installed copy. Missing, occupied and
+// inaccessible are different states. A verified matching slot still works
+// when a different, unreadable slot prevents us from altering shared state.
+const wchar_t* ChooseRegistration(const std::wstring& dir,bool& keepShared) {
+    const wchar_t* current=nullptr;
+    const wchar_t* available=nullptr;
+    bool opaque=false;
+    keepShared=false;
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* slot:{kUninstallKey,kAlternateUninstallKey}) {
+            HKEY handle=nullptr;
+            const auto status=RegOpenKeyExW(root,slot,0,KEY_QUERY_VALUE,&handle);
+            if (status==ERROR_FILE_NOT_FOUND || status==ERROR_PATH_NOT_FOUND) {
+                if (root==HKEY_CURRENT_USER && !available) available=slot;
+                continue;
+            }
+            if (status==ERROR_SUCCESS) RegCloseKey(handle);
+            const auto location=status==ERROR_SUCCESS?
+                TrimPathQuotes(ReadRegStr(root,slot,L"InstallLocation")):std::wstring{};
+            if (location.empty()) {
+                if(root==HKEY_CURRENT_USER) opaque=true;
+                keepShared=true;
+            } else if (upgrade_guard::SamePath(location,dir)) {
+                if (root==HKEY_CURRENT_USER) {
+                    if(current) return nullptr;
+                    current=slot;
+                }
+            } else keepShared=true;
+        }
     }
-    return {};
+    return current ? current : (opaque ? nullptr : available);
 }
 
+bool ExistingForPreferences(const std::wstring& dir) {
+    if (!HasMacDockInstallMarker(dir)) return false;
+    const auto main=(std::filesystem::path(dir)/L"MacDock.exe");
+    if (GetFileAttributesW(main.c_str())!=INVALID_FILE_ATTRIBUTES) return true;
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE})
+        for (const auto* slot:{kUninstallKey,kAlternateUninstallKey})
+            if (upgrade_guard::SamePath(dir,TrimPathQuotes(ReadRegStr(root,slot,L"InstallLocation"))))
+                return true; // registered partial repair, not an orphaned uninstaller
+    return false;
+}
+#endif
+
 std::wstring DetectExistingInstallDir() {
-    std::wstring loc = TrimPathQuotes(ReadRegStr(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation"));
-    if (!loc.empty()) return loc;
-    loc = TrimPathQuotes(ReadRegStr(HKEY_LOCAL_MACHINE, kUninstallKey, L"InstallLocation"));
-    if (!loc.empty()) return loc;
-    loc = TrimPathQuotes(ReadRegStr(HKEY_CURRENT_USER, kLegacyInnoKey, L"InstallLocation"));
-    if (!loc.empty()) return loc;
+    std::wstring loc;
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* slot:{kUninstallKey,kAlternateUninstallKey}) {
+            loc=TrimPathQuotes(ReadRegStr(root,slot,L"InstallLocation"));
+            if (!loc.empty() && HasMacDockInstallMarker(loc)) return loc;
+        }
+    }
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* key:{kLegacyInnoKey,kLegacyInnoGuid}) {
+            loc=TrimPathQuotes(ReadRegStr(root,key,L"InstallLocation"));
+            if(!loc.empty() && HasMacDockInstallMarker(loc)) return loc;
+        }
+    }
     // 卸载后再重装时，读取持久保留的历史安装目录，确保用户自定义盘符路径与关联配置 100% 延续！
     loc = TrimPathQuotes(ReadRegStr(HKEY_CURRENT_USER, kAppSettingsKey, L"LastInstallLocation"));
     if (!loc.empty()) return loc;
     return KnownFolder(FOLDERID_LocalAppData) + L"\\Programs\\MacDock";
 }
 
-std::wstring DetectInstalledVersion() {
-    std::wstring v = ReadRegStr(HKEY_CURRENT_USER, kUninstallKey, L"DisplayVersion");
-    if (!v.empty()) return v;
-    v = ReadRegStr(HKEY_CURRENT_USER, kLegacyInnoKey, L"DisplayVersion");
-    if (!v.empty()) return v;
-    v = ReadRegStr(HKEY_LOCAL_MACHINE, kLegacyInnoKey, L"DisplayVersion");
-    if (!v.empty()) return v;
-
-    const std::wstring existingExe = DetectExistingInstallDir() + L"\\MacDock.exe";
-    if (GetFileAttributesW(existingExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+#ifndef MACDOCK_UNINSTALLER_ONLY
+std::wstring DetectInstalledVersion(const std::wstring& existing) {
+    if (!IsValidLocalInstallPathFormat(existing) || !ExistingForPreferences(existing)) return {};
+    const std::wstring existingExe = existing + L"\\MacDock.exe";
+    std::wstring v;
+    if (install_root::ProductFile(existingExe,L"MacDock.exe")) {
         v = QueryExeFileVersion(existingExe);
-        return v.empty() ? L"旧版" : v;
+        if (!v.empty()) return v;
     }
-    const std::wstring progExe = KnownFolder(FOLDERID_ProgramFiles) + L"\\MacDock\\MacDock.exe";
-    if (GetFileAttributesW(progExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        v = QueryExeFileVersion(progExe);
-        return v.empty() ? L"旧版" : v;
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* key:{kUninstallKey,kAlternateUninstallKey,kLegacyInnoKey,kLegacyInnoGuid}) {
+            if (!upgrade_guard::SamePath(existing,TrimPathQuotes(ReadRegStr(root,key,L"InstallLocation")))) continue;
+            v=ReadRegStr(root,key,L"DisplayVersion");
+            if (!v.empty()) return v;
+        }
     }
     return {};
 }
-
-// 使用微软官方安装包标准 Restart Manager 优雅释放目标目录中的文件占用（替代易触发杀软误报的 Toolhelp32 + TerminateProcess）
-void ReleaseLockedFilesViaRestartManager(const std::vector<std::wstring>& filePaths) {
-    std::vector<LPCWSTR> existing;
-    for (const auto& p : filePaths) {
-        if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            existing.push_back(p.c_str());
-        }
-    }
-    if (existing.empty()) return;
-
-    DWORD session = 0;
-    wchar_t sessionKey[CCH_RM_SESSION_KEY + 1]{};
-    if (RmStartSession(&session, 0, sessionKey) != ERROR_SUCCESS) return;
-
-    if (RmRegisterResources(session, static_cast<UINT>(existing.size()), existing.data(), 0, nullptr, 0,
-                            nullptr) == ERROR_SUCCESS) {
-        DWORD reason = RmRebootReasonNone;
-        UINT needed = 0;
-        UINT count = 0;
-        const DWORD rc = RmGetList(session, &needed, &count, nullptr, &reason);
-        if ((rc == ERROR_MORE_DATA || rc == ERROR_SUCCESS) && needed > 0) {
-            RmShutdown(session, RmForceShutdown, nullptr);
-        }
-    }
-    RmEndSession(session);
-}
+#endif
 
 void AppendUniquePath(std::vector<std::wstring>& list, const std::wstring& path) {
     if (path.empty()) return;
@@ -384,163 +426,152 @@ void AppendUniquePath(std::vector<std::wstring>& list, const std::wstring& path)
     list.push_back(path);
 }
 
-void WaitSingleInstanceMutexFree(DWORD maxWaitMs) {
-    const ULONGLONG start = GetTickCount64();
-    while (GetTickCount64() - start < maxWaitMs) {
-        HANDLE hMtx = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\MacDockSingleInstanceMutex");
-        if (!hMtx) {
-            // BUG-P1-36：仅当明确不存在（ERROR_FILE_NOT_FOUND）才判定已释放；
-            // 跨权限遇到 ERROR_ACCESS_DENIED 说明高权限旧实例仍持有锁，必须继续等待。
-            if (GetLastError() == ERROR_FILE_NOT_FOUND) break;
-            Sleep(80);
-            continue;
-        }
-        CloseHandle(hMtx);
-        Sleep(80);
+bool WaitSingleInstanceMutexFree(DWORD maxWaitMs) {
+    const ULONGLONG start=GetTickCount64();
+    for (;;) {
+        HANDLE lock=OpenMutexW(SYNCHRONIZE,FALSE,L"Local\\MacDockSingleInstanceMutex");
+        if (!lock) {
+            const DWORD error=GetLastError();
+            if (error==ERROR_FILE_NOT_FOUND) return true;
+            // A departing elevated copy may remain briefly inaccessible.
+            // Never treat access denial (or elapsed time) as evidence of absence.
+            if (error!=ERROR_ACCESS_DENIED) return false;
+        } else CloseHandle(lock);
+        const auto elapsed=GetTickCount64()-start;
+        if (elapsed>=maxWaitMs) return false;
+        Sleep(static_cast<DWORD>(std::min<ULONGLONG>(80,maxWaitMs-elapsed)));
     }
 }
 
 bool RemoveOrStageFileForOverwrite(const std::wstring& path) {
     const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) return true;
-    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
-        SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
-    }
-    for (int i = 0; i < 6; ++i) {
-        if (DeleteFileW(path.c_str())) return true;
-        if (GetLastError() == ERROR_FILE_NOT_FOUND) return true;
-        Sleep(70);
-    }
-    // Windows NTFS 原生无锁覆盖兜底：即使旧 EXE 句柄仍被杀软扫描器短时占用，
-    // 原子重命名为 .old 即可立即释放原文件名供新版 100% 写入，并登记重启后自动清理 .old！
-    const std::wstring oldPath =
-        path + L".old." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
-    if (MoveFileExW(path.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MoveFileExW(oldPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        return true;
-    }
-    return false;
+    auto missing=[](DWORD err) {return err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND;};
+    if (attrs==INVALID_FILE_ATTRIBUTES) return missing(GetLastError());
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    // A locked file isn't an uninstall success. Do not rename or schedule a
+    // delayed deletion that might later affect a reinstalled copy. Retain the
+    // repair registration and report the actual file until it can be removed.
+    if (DeleteFileW(path.c_str())) return true;
+    return missing(GetLastError());
 }
 
-void StopRunningMacDock(const std::wstring& customInstallDir, DWORD parentPid,
-                        std::vector<std::wstring>& outDiscoveredDirs) {
-    std::vector<DWORD> pids;
-    auto recordPid = [&](DWORD pid) {
-        if (pid == 0 || pid == GetCurrentProcessId()) return;
-        for (DWORD p : pids) {
-            if (p == pid) return;
-        }
-        pids.push_back(pid);
+struct SetupExitAdapter {
+    struct Process {
+        HANDLE handle{};
+        Process(const Process&)=delete;
+        Process& operator=(const Process&)=delete;
+        explicit Process(HANDLE value):handle(value){}
+        explicit operator bool() const {return handle!=nullptr;}
+        ~Process(){if(handle) CloseHandle(handle);}
     };
-
-    if (parentPid != 0) recordPid(parentPid);
-
-    // 1. 向正在运行的独立灵动岛发送优雅退出事件，并向所有 MacDock / 灵动岛窗口发送标准 WM_CLOSE
-    if (HANDLE hStopEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\MacDockStandaloneIslandStopEvent")) {
-        SetEvent(hStopEvt);
-        CloseHandle(hStopEvt);
+    static const wchar_t* Class(bool island) {
+        return island?L"MacDockStandaloneIslandWindow":L"MacDockRenderWindow";
     }
+    static BOOL CALLBACK CollectOne(HWND wnd,LPARAM raw) {
+        wchar_t name[128]{};
+        if (!GetClassNameW(wnd,name,ARRAYSIZE(name))) return TRUE;
+        const bool island=wcscmp(name,Class(true))==0;
+        if (!island && wcscmp(name,Class(false))!=0) return TRUE;
+        DWORD pid{};
+        if(!GetWindowThreadProcessId(wnd,&pid) || !pid) return TRUE;
+        auto& out=*reinterpret_cast<std::vector<upgrade_guard::Candidate>*>(raw);
+        try {out.push_back({wnd,pid,island});} catch (...) {return FALSE;}
+        return TRUE;
+    }
+    bool Collect(std::vector<upgrade_guard::Candidate>& out) const {
+        return EnumWindows(CollectOne,reinterpret_cast<LPARAM>(&out))!=FALSE;
+    }
+    bool IsSelf(DWORD pid) const {return pid==GetCurrentProcessId();}
+    bool Gone() const {return GetLastError()==ERROR_INVALID_PARAMETER;}
+    Process Open(DWORD pid) const {
+        return Process(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));
+    }
+    bool StartedBeforeSetup(const Process& process) const {
+        FILETIME requested{}, setup{}, ended{}, kernel{}, user{};
+        return GetProcessTimes(process.handle,&requested,&ended,&kernel,&user) &&
+               GetProcessTimes(GetCurrentProcess(),&setup,&ended,&kernel,&user) &&
+               CompareFileTime(&requested,&setup)<=0;
+    }
+    std::wstring Image(const Process& process) const {
+        std::wstring path(32768,L'\0');
+        DWORD len=static_cast<DWORD>(path.size());
+        if (!QueryFullProcessImageNameW(process.handle,0,path.data(),&len)) return {};
+        path.resize(len);
+        return path;
+    }
+    bool Matches(const upgrade_guard::Candidate& c) const {
+        DWORD pid{};
+        wchar_t cls[128]{};
+        return GetClassNameW(c.window,cls,ARRAYSIZE(cls)) && wcscmp(Class(c.island),cls)==0 &&
+               GetWindowThreadProcessId(c.window,&pid) && pid==c.pid;
+    }
+    bool Request(const upgrade_guard::Candidate& c) const {
+        return PostMessageW(c.window,WM_CLOSE,0,0)!=FALSE;
+    }
+    ULONGLONG Now() const {return GetTickCount64();}
+    upgrade_guard::ExitState Wait(const Process& p,DWORD ms) const {
+        switch(WaitForSingleObject(p.handle,ms)) {
+            case WAIT_OBJECT_0:return upgrade_guard::ExitState::Exited;
+            case WAIT_TIMEOUT:return upgrade_guard::ExitState::Running;
+            default:return upgrade_guard::ExitState::Unknown;
+        }
+    }
+};
 
-    const wchar_t* kWinClasses[] = {L"MacDockRenderWindow", L"MacDockStandaloneIslandWindow"};
-    for (const wchar_t* cls : kWinClasses) {
-        HWND cur = nullptr;
-        while ((cur = FindWindowExW(nullptr, cur, cls, nullptr)) != nullptr) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(cur, &pid);
-            recordPid(pid);
-            if (pid != 0) {
-                wchar_t evName[128]{};
-                _snwprintf_s(evName, ARRAYSIZE(evName), _TRUNCATE, L"Local\\MacDockGracefulExit_%lu",
-                             static_cast<unsigned long>(pid));
-                if (HANDLE hGrace = OpenEventW(EVENT_MODIFY_STATE, FALSE, evName)) {
-                    SetEvent(hGrace);
-                    CloseHandle(hGrace);
+upgrade_guard::Stop StopRunningMacDock(const std::wstring& selectedDir,DWORD parentPid) {
+    SetupExitAdapter os;
+    return upgrade_guard::CloseSelected(selectedDir,parentPid,os);
+}
+
+// 只移除发行清单中的附属文件，用户放进同一目录的其他文件由用户保留。
+void RemoveBundledFiles(const std::filesystem::path& root, std::vector<std::wstring>* failed) {
+    namespace fs = std::filesystem;
+    const wchar_t* paths[] = {
+#include "BundledFiles.inc"
+    };
+    std::vector<fs::path> dirs;
+    for (const auto* name : paths) {
+        const fs::path rel(name);
+        bool mayRemove = true;
+        fs::path current = root;
+        for (const auto& component : rel.parent_path()) {
+            current /= component;
+            const DWORD attrs = GetFileAttributesW(current.c_str());
+            // A directory name in the manifest can now be an unrelated ordinary file.
+            if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (attrs == INVALID_FILE_ATTRIBUTES) {
+                    const auto err=GetLastError();
+                    if (failed && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND)
+                        failed->push_back(current.wstring());
                 }
+                mayRemove = false;
+                break;
             }
-            PostMessageW(cur, WM_CLOSE, 0, 0);
+            dirs.push_back(current);
         }
+        if (!mayRemove) continue;
+        const auto file = root / rel;
+        const auto type=GetFileAttributesW(file.c_str());
+        if (type!=INVALID_FILE_ATTRIBUTES && (type & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+            continue; // never interpret a link or a directory as a package file
+        if (type!=INVALID_FILE_ATTRIBUTES && DeleteFileW(file.c_str())) continue;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
+        if (failed) failed->push_back(file.wstring());
     }
-
-    // 2. 通过标准 Win32 OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) 查询旧进程真实所在目录
-    //    并真正等待内核进程句柄退出（彻底修复旧版只等窗口消失、进程尚未退完导致覆盖静默跳过的根因！）
-    std::vector<HANDLE> procHandles;
-    std::vector<std::wstring> discoveredExePaths;
-    for (DWORD pid : pids) {
-        HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProc) continue;
-        wchar_t exeBuf[MAX_PATH * 2]{};
-        DWORD exeLen = ARRAYSIZE(exeBuf);
-        if (QueryFullProcessImageNameW(hProc, 0, exeBuf, &exeLen) && exeLen > 0) {
-            const std::wstring exePath(exeBuf, exeLen);
-            AppendUniquePath(discoveredExePaths, exePath);
-            std::filesystem::path ep(exePath);
-            std::wstring dir = ep.parent_path().wstring();
-            // 若是 tools\DynamicIsland\MacDockIsland.exe，则追溯两级到 MacDock 根目录
-            if (_wcsicmp(ep.filename().c_str(), L"MacDockIsland.exe") == 0) {
-                dir = ep.parent_path().parent_path().parent_path().wstring();
-            }
-            AppendUniquePath(outDiscoveredDirs, dir);
-        }
-        procHandles.push_back(hProc);
-    }
-
-    if (!procHandles.empty()) {
-        const DWORD waitCount = static_cast<DWORD>(std::min<size_t>(procHandles.size(), MAXIMUM_WAIT_OBJECTS));
-        WaitForMultipleObjects(waitCount, procHandles.data(), TRUE, 4500);
-        for (HANDLE h : procHandles) CloseHandle(h);
-    }
-
-    // 3. 通过 Windows Restart Manager 标准接口释放所有已知及实时探测目录中的文件占用（含独立灵动岛与镜像工具）
-    std::vector<std::wstring> candidateDirs;
-    AppendUniquePath(candidateDirs, DetectExistingInstallDir());
-    AppendUniquePath(candidateDirs, KnownFolder(FOLDERID_LocalAppData) + L"\\Programs\\MacDock");
-    AppendUniquePath(candidateDirs, customInstallDir);
-    for (const auto& d : outDiscoveredDirs) AppendUniquePath(candidateDirs, d);
-
-    std::vector<std::wstring> targets = discoveredExePaths;
-    for (const auto& d : candidateDirs) {
-        AppendUniquePath(targets, d + L"\\MacDock.exe");
-        AppendUniquePath(targets, d + L"\\tools\\DynamicIsland\\MacDockIsland.exe");
-        AppendUniquePath(targets, d + L"\\tools\\MirrorDock\\mirror_dock.exe");
-        AppendUniquePath(targets, d + L"\\tools\\AndroidMirror\\scrcpy.exe");
-        AppendUniquePath(targets, d + L"\\tools\\AndroidMirror\\adb.exe");
-    }
-    ReleaseLockedFilesViaRestartManager(targets);
-
-    // 4. 等待单实例互斥锁彻底释放，确保新版本启动不会被旧实例残留锁拦截退出
-    WaitSingleInstanceMutexFree(2500);
-}
-
-void CleanupLegacyInstallArtifacts(const std::wstring& dir) {
-    if (dir.empty()) return;
-    wchar_t selfPath[MAX_PATH * 2]{};
-    GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath));
-
-    std::error_code ec;
-    const std::filesystem::path dirPath(dir);
-    if (!std::filesystem::exists(dirPath, ec)) return;
-
-    const wchar_t* kLegacyPatterns[] = {
-        L"MacDock-Setup-*.exe",
-        L"MacDock-v*-portable.zip",
-        L"MacDock-Setup-*.manifest",
-        L"*.old",
-    };
-    for (const wchar_t* pat : kLegacyPatterns) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE hFind = FindFirstFileW((dir + L"\\" + pat).c_str(), &fd);
-        if (hFind == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            const std::wstring full = dir + L"\\" + fd.cFileName;
-            if (_wcsicmp(full.c_str(), selfPath) == 0) continue;
-            DeleteFileW(full.c_str());
-        } while (FindNextFileW(hFind, &fd));
-        FindClose(hFind);
+    std::sort(dirs.rbegin(), dirs.rend());
+    dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+    for (const auto& dir : dirs) {
+        const auto type=GetFileAttributesW(dir.c_str());
+        if (type!=INVALID_FILE_ATTRIBUTES && (type & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(type & FILE_ATTRIBUTE_REPARSE_POINT)) RemoveDirectoryW(dir.c_str()); // empty directories only
     }
 }
 
-void CleanInstallDirectoryFiles(const std::wstring& dir, bool* outSelfMatchedOldUninst = nullptr) {
+void CleanInstallDirectoryFiles(const std::wstring& dir, bool* outSelfMatchedOldUninst = nullptr,
+                                std::vector<std::wstring>* outFailedFiles = nullptr,
+                                const std::function<bool()>& commitRegistration = {}) {
     const std::wstring normDir = NormalizeDirPathForCompare(dir);
     if (normDir.empty()) return;
 
@@ -549,108 +580,271 @@ void CleanInstallDirectoryFiles(const std::wstring& dir, bool* outSelfMatchedOld
     const std::wstring selfPathNorm = NormalizeDirPathForCompare(selfPathRaw);
 
     const std::filesystem::path dirPath(normDir);
-    std::error_code ec;
-    if (!std::filesystem::exists(dirPath, ec)) return;
+    const auto attrs=GetFileAttributesW(dirPath.c_str());
+    if (attrs==INVALID_FILE_ATTRIBUTES) {
+        const auto err=GetLastError();
+        if (outFailedFiles && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND)
+            outFailedFiles->push_back(normDir);
+        return;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (outFailedFiles) outFailedFiles->push_back(normDir);
+        return;
+    }
 
     // 必须在移除 MacDock.exe / MacDock-Uninstall.exe 之前判定目录安全属性与归属标记（BUG-P0-16）
     const bool unsafeRoot = IsUnsafeCleanRootDir(normDir);
     const bool hasMacDockMarker = HasMacDockInstallMarker(normDir);
-
-    // 仅精确移除明确属于 MacDock 的核心程序与专属子目录，严禁无差别 remove_all(dir / "tools")
-    RemoveOrStageFileForOverwrite((dirPath / L"MacDock.exe").wstring());
-    RemoveOrStageFileForOverwrite((dirPath / L"tools" / L"DynamicIsland" / L"MacDockIsland.exe").wstring());
-    std::filesystem::remove_all(dirPath / L"tools" / L"DynamicIsland", ec);
-    ec.clear();
-    std::filesystem::remove_all(dirPath / L"tools" / L"MirrorDock", ec);
-    ec.clear();
-    std::filesystem::remove_all(dirPath / L"tools" / L"AndroidMirror", ec);
-    ec.clear();
-    std::filesystem::remove(dirPath / L"tools", ec);  // 仅当 tools 目录完全为空时才删除
-    ec.clear();
-
-    const std::wstring oldUninst = (dirPath / L"MacDock-Uninstall.exe").wstring();
-    const std::wstring oldUninstNorm = NormalizeDirPathForCompare(oldUninst);
-    if (_wcsicmp(selfPathNorm.c_str(), oldUninstNorm.c_str()) != 0) {
-        RemoveOrStageFileForOverwrite(oldUninst);
-    } else if (outSelfMatchedOldUninst) {
-        *outSelfMatchedOldUninst = true;
+    std::vector<std::wstring> localFailures;
+    if (!outFailedFiles) outFailedFiles=&localFailures;
+    if (!hasMacDockMarker || unsafeRoot) {
+        outFailedFiles->push_back(normDir);
+        return;
     }
+    const auto mainExe=(dirPath / L"MacDock.exe").wstring();
+    const auto oldUninst=(dirPath / L"MacDock-Uninstall.exe").wstring();
+    const bool isSelf=upgrade_guard::SamePath(selfPathNorm,oldUninst);
 
-    // 若为盘符根/桌面/下载/文档/用户目录/Program Files/Windows/AppData/Temp 等危险目录，
-    // 严禁执行 remove_all("wallpapers"/"changelogs") 与 remove("README.md") 或删目录！
-    if (unsafeRoot) return;
-
-    // 仅在安全专属目录且检测到 MacDock 归属标记时，才清理自带资源与历史安装包残留
-    if (hasMacDockMarker) {
-        std::filesystem::remove(dirPath / L"README.md", ec);
-        ec.clear();
-        std::filesystem::remove(dirPath / L"CHANGELOG.md", ec);
-        ec.clear();
-        std::filesystem::remove(dirPath / L"LICENSE", ec);
-        ec.clear();
-        std::filesystem::remove(dirPath / L"THIRD_PARTY_NOTICES.md", ec);
-        ec.clear();
-        std::filesystem::remove_all(dirPath / L"wallpapers", ec);
-        ec.clear();
-        std::filesystem::remove_all(dirPath / L"changelogs", ec);
-        ec.clear();
-        CleanupLegacyInstallArtifacts(normDir);
-    }
-
-    std::filesystem::remove(dirPath, ec);  // 仅当目录完全为空时才移除空目录，绝不误删用户其他文件！
-}
-
-void AutoUninstallPreviousVersions(const std::wstring& customTargetDir = {}, DWORD parentPid = 0,
-                                   bool* outSelfMatchedOldUninst = nullptr) {
-    std::vector<std::wstring> discoveredDirs;
-    StopRunningMacDock(customTargetDir, parentPid, discoveredDirs);
-
-    const HKEY roots[2] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    for (HKEY r : roots) {
-        const std::wstring innoLoc = TrimPathQuotes(ReadRegStr(r, kLegacyInnoKey, L"InstallLocation"));
-        if (!innoLoc.empty()) {
-            const std::wstring unins = innoLoc + L"\\unins000.exe";
-            if (GetFileAttributesW(unins.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                SHELLEXECUTEINFOW sei{};
-                sei.cbSize = sizeof(sei);
-                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-                sei.lpFile = unins.c_str();
-                sei.lpParameters = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
-                sei.nShow = SW_HIDE;
-                if (ShellExecuteExW(&sei) && sei.hProcess) {
-                    WaitForSingleObject(sei.hProcess, 8000);
-                    CloseHandle(sei.hProcess);
-                }
-            }
+    // Pin the two verified files before touching package data. Do not rely
+    // on a path-only delete after removing the repair registration. A busy
+    // or read-only marker must leave a retryable, recognizable installation.
+    struct MarkerLease {
+        HANDLE h=INVALID_HANDLE_VALUE;
+        bool pending=false;
+        ~MarkerLease(){Cancel();Finish();}
+        bool Acquire(const std::wstring& path) {
+            h=CreateFileW(path.c_str(),DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,
+                          nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            if(h==INVALID_HANDLE_VALUE) return install_root::Missing(GetLastError());
+            BY_HANDLE_FILE_INFORMATION info{};
+            return GetFileInformationByHandle(h,&info) &&
+                !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                                            FILE_ATTRIBUTE_READONLY));
         }
-        RegDeleteTreeW(r, kLegacyInnoKey);
+        bool Plan() {
+            if(h==INVALID_HANDLE_VALUE) return true;
+            FILE_DISPOSITION_INFO dispose{TRUE};
+            pending=SetFileInformationByHandle(h,FileDispositionInfo,&dispose,sizeof(dispose))!=FALSE;
+            return pending;
+        }
+        bool Cancel() {
+            if(!pending) return true;
+            FILE_DISPOSITION_INFO keep{FALSE};
+            if(!SetFileInformationByHandle(h,FileDispositionInfo,&keep,sizeof(keep))) return false;
+            pending=false;
+            return true;
+        }
+        void Finish() {
+            pending=false;
+            if(h!=INVALID_HANDLE_VALUE) CloseHandle(h);
+            h=INVALID_HANDLE_VALUE;
+        }
+    } mainLease,uninstallLease;
+    if (commitRegistration) {
+        if (!mainLease.Acquire(mainExe)) outFailedFiles->push_back(mainExe);
+        if (!isSelf && !uninstallLease.Acquire(oldUninst)) outFailedFiles->push_back(oldUninst);
+        if (!outFailedFiles->empty()) return;
+        if (!isSelf && mainLease.h==INVALID_HANDLE_VALUE && uninstallLease.h==INVALID_HANDLE_VALUE) {
+            outFailedFiles->push_back(normDir);
+            return;
+        }
     }
-
-    std::vector<std::wstring> dirsToClean;
-    AppendUniquePath(dirsToClean, DetectExistingInstallDir());
-    AppendUniquePath(dirsToClean, KnownFolder(FOLDERID_LocalAppData) + L"\\Programs\\MacDock");
-    AppendUniquePath(dirsToClean, customTargetDir);
-    for (const auto& d : discoveredDirs) AppendUniquePath(dirsToClean, d);
-    for (const auto& d : dirsToClean) {
-        CleanInstallDirectoryFiles(d, outSelfMatchedOldUninst);
+    // Retain the registered repair entry point if any package file still
+    // needs attention. Remove the two recognition markers last.
+    RemoveBundledFiles(dirPath, outFailedFiles);
+    // Never use filesystem::remove for type-specific cleanup: a directory named
+    // README.md or a text file named tools does not belong to the package.
+    for (auto name:{L"README.md",L"CHANGELOG.md",L"LICENSE",L"THIRD_PARTY_NOTICES.md"}) {
+        const auto file=dirPath/name;
+        const auto type=GetFileAttributesW(file.c_str());
+        if (type!=INVALID_FILE_ATTRIBUTES && (type & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+            continue;
+        if (type!=INVALID_FILE_ATTRIBUTES && DeleteFileW(file.c_str())) continue;
+        const auto err=GetLastError();
+        if (outFailedFiles && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND)
+            outFailedFiles->push_back(file.wstring());
     }
-
-    DeleteFileW((KnownFolder(FOLDERID_Desktop) + L"\\MacDock.lnk").c_str());
-    DeleteFileW((KnownFolder(FOLDERID_Programs) + L"\\MacDock.lnk").c_str());
-    RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
+    if (!outFailedFiles->empty()) return;
+    if (commitRegistration) {
+        // Check both dispositions before unregistering. No delayed deletes
+        // by path. Cancel on these same open handles if either file or the
+        // final ownership check fails; report rollback failures separately.
+        if (!mainLease.Plan()) outFailedFiles->push_back(mainExe);
+        else if (!uninstallLease.Plan()) outFailedFiles->push_back(oldUninst);
+        else if (!commitRegistration())
+            outFailedFiles->push_back(L"MacDock 卸载登记：请核对登记位置及权限后重试。");
+        if (!outFailedFiles->empty()) {
+            if (!uninstallLease.Cancel()) outFailedFiles->push_back(L"无法撤销卸载器移除，请原址修复。");
+            if (!mainLease.Cancel()) outFailedFiles->push_back(L"无法撤销主程序移除，请原址修复。");
+            return;
+        }
+        mainLease.Finish();
+        uninstallLease.Finish();
+    } else {
+        if (!RemoveOrStageFileForOverwrite(mainExe)) {
+            outFailedFiles->push_back(mainExe);
+            return;
+        }
+        if (!isSelf && !RemoveOrStageFileForOverwrite(oldUninst)) {
+            outFailedFiles->push_back(oldUninst);
+            return;
+        }
+    }
+    if (isSelf && outSelfMatchedOldUninst) *outSelfMatchedOldUninst=true;
+    RemoveDirectoryW(dirPath.c_str()); // only succeeds if the installation directory is empty
 }
 
+std::wstring RegisteredTargetForRemoval(const std::wstring& expected = {}) {
+    for (HKEY key:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE})
+    for (const auto* slot:{kUninstallKey,kAlternateUninstallKey}) {
+        auto registered=NormalizeDirPathForCompare(TrimPathQuotes(ReadRegStr(key,slot,L"InstallLocation")));
+        if (registered.empty() || (!expected.empty() && !upgrade_guard::SamePath(expected,registered)) ||
+            IsUnsafeCleanRootDir(registered) || !HasMacDockInstallMarker(registered)) continue;
+#ifdef MACDOCK_UNINSTALLER_ONLY
+        wchar_t self[MAX_PATH*2]{};
+        const auto length=GetModuleFileNameW(nullptr,self,ARRAYSIZE(self));
+        if (!length || length>=ARRAYSIZE(self) ||
+            !upgrade_guard::SamePath(registered,std::filesystem::path(self).parent_path().wstring())) continue;
+#endif
+        return registered;
+    }
+    return {};
+}
+
+// Do not take a missing/opaque registration for proof that a global task,
+// shortcut or cache is ours. Uninstall a verified copy independently from
+// any decision about shared state, especially on mixed HKCU/HKLM installs.
+bool LegacySharesDirectory(const std::wstring& selected) {
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* key:{kLegacyInnoKey,kLegacyInnoGuid}) {
+            if (upgrade_guard::SamePath(selected,TrimPathQuotes(ReadRegStr(root,key,L"InstallLocation"))))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool MayCleanShared(const std::wstring& selected) {
+    std::vector<std::wstring> locations;
+    for(HKEY root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE}) {
+        for (const auto* subkey:{kUninstallKey,kAlternateUninstallKey,kLegacyInnoKey,kLegacyInnoGuid}) {
+            HKEY key=nullptr;
+            auto code=RegOpenKeyExW(root,subkey,0,KEY_QUERY_VALUE,&key);
+            if(code==ERROR_FILE_NOT_FOUND || code==ERROR_PATH_NOT_FOUND) continue;
+            if(code!=ERROR_SUCCESS) return false;
+            RegCloseKey(key);
+            if (subkey!=kUninstallKey && subkey!=kAlternateUninstallKey) return false; // legacy owns its startup item and shortcuts
+            locations.push_back(TrimPathQuotes(ReadRegStr(root,subkey,L"InstallLocation")));
+        }
+    }
+    SetupExitAdapter os;
+    std::vector<upgrade_guard::Candidate> windows;
+    if(!os.Collect(windows)) return false;
+    for (const auto& w:windows) {
+        auto process=os.Open(w.pid);
+        if (!process) {if(os.Gone()) continue;return false;}
+        if(os.Wait(process,0)==upgrade_guard::ExitState::Exited) continue;
+        if(!upgrade_guard::OwnedBy(selected,os.Image(process),w.island)) return false;
+    }
+    return upgrade_guard::ExclusiveInstall(selected,locations,false);
+}
+
+bool LinkOwnedOrAbsent(const std::wstring& path,const std::wstring& exe) {
+    using Microsoft::WRL::ComPtr;
+    auto attributes=GetFileAttributesW(path.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES){
+        auto err=GetLastError();
+        return err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND;
+    }
+    if(attributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(),STGM_READ))) return false;
+    std::vector<wchar_t> raw(32768);
+    return link->GetPath(raw.data(),static_cast<int>(raw.size()),nullptr,SLGP_RAWPATH)==S_OK &&
+           upgrade_guard::SamePath(raw.data(),exe);
+}
+
+bool RemoveOwnLinks(const std::wstring& selected) {
+    bool ok=true;
+    for(const auto& id:{FOLDERID_Desktop,FOLDERID_Programs}) {
+        const auto parent=QueryKnownFolderNoCreate(id);
+        if(parent.empty()) {ok=false;continue;}
+        auto path=parent+L"\\MacDock.lnk";
+        if (!LinkOwnedOrAbsent(path,selected+L"\\MacDock.exe")) {ok=false;continue;}
+        if (!DeleteFileW(path.c_str())) {
+            auto err=GetLastError();
+            if (err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND) ok=false;
+        }
+    }
+    return ok;
+}
+
+void RemoveRegisteredInstallation(const std::wstring& selected,
+                                  bool* outSelfMatchedOldUninst,
+                                  std::vector<std::wstring>* outFailedFiles) {
+    std::vector<std::wstring> failures;
+    if (!outFailedFiles) outFailedFiles=&failures;
+    struct Binding {HKEY root;const wchar_t* sub;};
+    std::vector<Binding> owned;
+    auto matches=[&](HKEY root,const wchar_t* sub) {
+        return upgrade_guard::SamePath(TrimPathQuotes(ReadRegStr(root,sub,L"InstallLocation")),selected);
+    };
+    for (auto root:{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE})
+        for (const auto* sub:{kUninstallKey,kAlternateUninstallKey})
+            if (matches(root,sub)) owned.push_back({root,sub});
+    if (owned.empty()) {
+        outFailedFiles->push_back(L"无法核实当前安装登记，未删除程序文件。");
+        return;
+    }
+    // Metadata must still identify the selected installation at commit.
+    // Never recursively delete unrecognized child keys. Keep both executable
+    // markers on an unreadable, changed or denied registration.
+    CleanInstallDirectoryFiles(selected,outSelfMatchedOldUninst,outFailedFiles,[&] {
+        for (const auto& item:owned) if (!matches(item.root,item.sub)) return false;
+        for (const auto& item:owned) {
+            if (!matches(item.root,item.sub) || RegDeleteKeyW(item.root,item.sub)!=ERROR_SUCCESS)
+                return false;
+        }
+        return true;
+    });
+}
+
+bool MayChangeScheduledTask(ITaskFolder* root,BSTR taskName,const std::wstring& exe) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IRegisteredTask> current;
+    auto result=root->GetTask(taskName,&current);
+    if (result==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || result==HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) return true;
+    if (FAILED(result)|| !current) return false;
+    ComPtr<ITaskDefinition> task;
+    ComPtr<IActionCollection> actions;
+    ComPtr<IAction> action;
+    ComPtr<IExecAction> exec;
+    LONG count{};
+    if(FAILED(current->get_Definition(&task)) || !task || FAILED(task->get_Actions(&actions)) || !actions ||
+       FAILED(actions->get_Count(&count)) || count!=1 || FAILED(actions->get_Item(1,&action)) || !action ||
+       FAILED(action.As(&exec)) || !exec) return false;
+    BSTR path{};
+    const bool allowed=SUCCEEDED(exec->get_Path(&path)) && path &&
+                       upgrade_guard::AllowStartupMutation(exe,std::wstring(path,SysStringLen(path)));
+    SysFreeString(path);
+    return allowed;
+}
 bool ConfigureScheduledAutoStart(const std::wstring& rawExePath, bool enable) {
     // 路径规范化（BUG-24）：消除 D:\\MacDock\MacDock.exe 双反斜杠
     const std::wstring exePath =
         rawExePath.empty() ? std::wstring{} : std::filesystem::path(rawExePath).lexically_normal().wstring();
-    // 先清理旧版 HKCU\...\Run 注册表项，避免重复双启
+    if(upgrade_guard::Normal(exePath).empty()) return false;
+    // A shared Run value may belong to a different installation.
     HKEY kRun = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &kRun, nullptr) ==
-        ERROR_SUCCESS) {
-        RegDeleteValueW(kRun, L"MacDock");
-        RegCloseKey(kRun);
-    }
+    wchar_t command[2048]{};
+    DWORD bytes=sizeof(command);
+    auto rc=RegGetValueW(HKEY_CURRENT_USER,kRunKey,L"MacDock",RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_NOEXPAND,
+                         nullptr,command,&bytes);
+    const bool existingRun=rc==ERROR_SUCCESS;
+    if (existingRun && !upgrade_guard::AllowStartupMutation(exePath,command)) return false;
+    if (!existingRun && rc!=ERROR_PATH_NOT_FOUND && rc!=ERROR_FILE_NOT_FOUND) return false;
 
     ITaskService* svc = nullptr;
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
@@ -675,7 +869,17 @@ bool ConfigureScheduledAutoStart(const std::wstring& rawExePath, bool enable) {
         BstrGuard rootPath(L"\\");
         if (SUCCEEDED(svc->GetFolder(rootPath.p, &root)) && root) {
             BstrGuard taskName(kTaskName);
-            root->DeleteTask(taskName.p, 0);
+            if (!MayChangeScheduledTask(root,taskName.p,exePath)) {
+                root->Release();
+                svc->Release();
+                return false;
+            }
+            // TASK_CREATE_OR_UPDATE replaces an owned entry atomically. Do
+            // not erase a working task before confirming the new definition.
+            const HRESULT hrDel = enable ? S_OK : root->DeleteTask(taskName.p, 0);
+            const bool deletedOrAbsent =
+                SUCCEEDED(hrDel) || hrDel == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+                hrDel == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
 
             if (enable && !exePath.empty()) {
                 ITaskDefinition* task = nullptr;
@@ -710,12 +914,34 @@ bool ConfigureScheduledAutoStart(const std::wstring& rawExePath, bool enable) {
                             if (SUCCEEDED(trig->QueryInterface(IID_ILogonTrigger,
                                                                reinterpret_cast<void**>(&logon))) &&
                                 logon) {
-                                BstrGuard zeroDelay(L"PT0S");
-                                logon->put_Delay(zeroDelay.p);
-                                wchar_t userBuf[256]{};
-                                DWORD uLen = ARRAYSIZE(userBuf);
-                                if (GetUserNameW(userBuf, &uLen) && uLen > 1) {
-                                    BstrGuard userId(userBuf);
+                                BstrGuard safeDelay(L"PT3S");
+                                logon->put_Delay(safeDelay.p);
+                                std::wstring fullUser;
+                                HANDLE tok = nullptr;
+                                if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok) {
+                                    BYTE tbuf[256]{};
+                                    DWORD rlen = 0;
+                                    if (GetTokenInformation(tok, TokenUser, tbuf, sizeof(tbuf), &rlen)) {
+                                        const auto* tu = reinterpret_cast<const TOKEN_USER*>(tbuf);
+                                        wchar_t uname[128]{};
+                                        wchar_t udom[128]{};
+                                        DWORD cn = ARRAYSIZE(uname), cd = ARRAYSIZE(udom);
+                                        SID_NAME_USE su = SidTypeUnknown;
+                                        if (LookupAccountSidW(nullptr, tu->User.Sid, uname, &cn, udom, &cd, &su) &&
+                                            uname[0] != L'\0') {
+                                            fullUser = (udom[0] != L'\0') ? (std::wstring(udom) + L"\\" + uname)
+                                                                          : std::wstring(uname);
+                                        }
+                                    }
+                                    CloseHandle(tok);
+                                }
+                                if (fullUser.empty()) {
+                                    wchar_t userBuf[256]{};
+                                    DWORD uLen = ARRAYSIZE(userBuf);
+                                    if (GetUserNameW(userBuf, &uLen) && uLen > 1) fullUser = userBuf;
+                                }
+                                if (!fullUser.empty()) {
+                                    BstrGuard userId(fullUser.c_str());
                                     logon->put_UserId(userId.p);
                                 }
                                 logon->Release();
@@ -761,10 +987,46 @@ bool ConfigureScheduledAutoStart(const std::wstring& rawExePath, bool enable) {
                         return SUCCEEDED(hr);
                     };
 
-                    // 默认以用户级桌面同权 (TASK_RUNLEVEL_LUA) 注册零延迟登录任务：
-                    // 免 UAC 弹窗且保持与 explorer.exe 同完整性级别，使 OLE IDropTarget 弹簧拖拽固定 100% 畅通！
-                    ok = registerWithLevel(TASK_RUNLEVEL_LUA);
-                    if (!ok) ok = registerWithLevel(TASK_RUNLEVEL_HIGHEST);
+                    // 对齐桌面 explorer.exe 真实完整性级别：普通 UAC 桌面优先 TASK_RUNLEVEL_LUA，
+                    // Win10 IoT Enterprise LTSC 内置 Administrator (explorer >= High Integrity) 优先 TASK_RUNLEVEL_HIGHEST，
+                    // 杜绝 LUA 降权触发 UIPI 导致无法隐藏 Shell_TrayWnd（BUG-15），且始终与 explorer 保持同权使 OLE 拖拽 100% 畅通！
+                    bool preferHighest = false;
+                    {
+                        HWND shellHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+                        if (!shellHwnd) shellHwnd = GetShellWindow();
+                        DWORD shellPid = 0;
+                        if (shellHwnd) GetWindowThreadProcessId(shellHwnd, &shellPid);
+                        if (shellPid != 0) {
+                            if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid)) {
+                                HANDLE hTok = nullptr;
+                                if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok) && hTok) {
+                                    DWORD len = 0;
+                                    GetTokenInformation(hTok, TokenIntegrityLevel, nullptr, 0, &len);
+                                    if (len > 0) {
+                                        std::vector<uint8_t> buf(len);
+                                        auto* til = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+                                        if (GetTokenInformation(hTok, TokenIntegrityLevel, til, len, &len) &&
+                                            til->Label.Sid) {
+                                            const DWORD subCnt = *GetSidSubAuthorityCount(til->Label.Sid);
+                                            if (subCnt > 0 &&
+                                                *GetSidSubAuthority(til->Label.Sid, subCnt - 1) >=
+                                                    SECURITY_MANDATORY_HIGH_RID) {
+                                                preferHighest = true;
+                                            }
+                                        }
+                                    }
+                                    CloseHandle(hTok);
+                                }
+                                CloseHandle(hProc);
+                            } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+                                preferHighest = true;
+                            }
+                        }
+                    }
+                    const TASK_RUNLEVEL_TYPE firstRl = preferHighest ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA;
+                    const TASK_RUNLEVEL_TYPE secondRl = preferHighest ? TASK_RUNLEVEL_LUA : TASK_RUNLEVEL_HIGHEST;
+                    ok = registerWithLevel(firstRl);
+                    if (!ok) ok = registerWithLevel(secondRl);
                     task->Release();
                 }
 
@@ -777,16 +1039,29 @@ bool ConfigureScheduledAutoStart(const std::wstring& rawExePath, bool enable) {
                     RegCloseKey(kRun);
                 }
             } else {
-                ok = true;
+                ok = deletedOrAbsent;
             }
             root->Release();
         }
     }
     svc->Release();
+    if(ok && existingRun) {
+        // Confirm the observed value again after the task operation.
+        wchar_t now[2048]{};
+        DWORD size=sizeof(now);
+        rc=RegGetValueW(HKEY_CURRENT_USER,kRunKey,L"MacDock",RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_NOEXPAND,
+                        nullptr,now,&size);
+        if(rc==ERROR_FILE_NOT_FOUND || rc==ERROR_PATH_NOT_FOUND) return true;
+        if(rc!=ERROR_SUCCESS || size!=bytes || std::wstring_view(now)!=command) return false;
+        rc=RegDeleteKeyValueW(HKEY_CURRENT_USER,kRunKey,L"MacDock");
+        if (rc!=ERROR_SUCCESS && rc!=ERROR_FILE_NOT_FOUND) return false;
+    }
     return ok;
 }
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& targetExe, const std::wstring& desc) {
+    if (!LinkOwnedOrAbsent(lnkPath,targetExe)) return false;
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
                                 reinterpret_cast<void**>(&link))) ||
@@ -809,218 +1084,29 @@ bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& targetExe, 
     return ok;
 }
 
-bool RunProcessHiddenWait(std::wstring cmdLine, DWORD timeoutMs) {
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                        &si, &pi)) {
-        return false;
-    }
-    WaitForSingleObject(pi.hProcess, timeoutMs);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return exitCode == 0;
-}
-
-bool IsStagedFileReadableAndMinSize(const std::wstring& path, ULONGLONG minBytes) {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
-    const ULONGLONG curSize =
-        (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | static_cast<ULONGLONG>(fad.nFileSizeLow);
-    if (curSize < minBytes) return false;
-    HANDLE hProbe = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hProbe == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(hProbe);
-    return true;
-}
-
-bool WaitForStagedTreeReady(const std::wstring& stagingDir, DWORD timeoutMs = 25000) {
-    const std::wstring mainExe = stagingDir + L"\\MacDock.exe";
-    const std::wstring islandExe = stagingDir + L"\\tools\\DynamicIsland\\MacDockIsland.exe";
-
-    const ULONGLONG start = GetTickCount64();
-    size_t lastFileCount = 0;
-    ULONGLONG lastTotalBytes = 0;
-    ULONGLONG stableSince = 0;
-
-    while (GetTickCount64() - start < timeoutMs) {
-        MSG msg{};
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        const bool coreReady = IsStagedFileReadableAndMinSize(mainExe, 512 * 1024) &&
-                               IsStagedFileReadableAndMinSize(islandExe, 64 * 1024);
-
-        size_t fileCount = 0;
-        ULONGLONG totalBytes = 0;
-        std::error_code iterEc;
-        const std::filesystem::recursive_directory_iterator end;
-        for (auto it = std::filesystem::recursive_directory_iterator(stagingDir, iterEc);
-             !iterEc && it != end; it.increment(iterEc)) {
-            std::error_code opEc;
-            if (it->is_regular_file(opEc) && !opEc) {
-                ++fileCount;
-                const auto sz = it->file_size(opEc);
-                if (!opEc) totalBytes += static_cast<ULONGLONG>(sz);
-            }
-        }
-
-        const ULONGLONG now = GetTickCount64();
-        if (coreReady && !iterEc && fileCount > 0 && totalBytes > 0) {
-            if (fileCount == lastFileCount && totalBytes == lastTotalBytes) {
-                if (stableSince == 0) {
-                    stableSince = now;
-                } else if (now - stableSince >= 800) {
-                    return true;
-                }
-            } else {
-                lastFileCount = fileCount;
-                lastTotalBytes = totalBytes;
-                stableSince = now;
-            }
-        } else {
-            lastFileCount = fileCount;
-            lastTotalBytes = totalBytes;
-            stableSince = 0;
-        }
-        Sleep(200);
-    }
-    return false;
-}
-
-bool ExtractZipViaShellCom(const std::wstring& zipPath, const std::wstring& destDir) {
-    IShellDispatch* shell = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER, IID_IShellDispatch,
-                                reinterpret_cast<void**>(&shell))) ||
-        !shell) {
-        return false;
-    }
-
-    bool copyStarted = false;
-    VARIANT vZip{}, vDest{}, vOpts{};
-    VariantInit(&vZip);
-    VariantInit(&vDest);
-    VariantInit(&vOpts);
-    vZip.vt = VT_BSTR;
-    vZip.bstrVal = SysAllocString(zipPath.c_str());
-    vDest.vt = VT_BSTR;
-    vDest.bstrVal = SysAllocString(destDir.c_str());
-    // 4=NoProgressBox, 16=YesToAll, 512=NoConfirmMkDir, 1024=NoErrorUI
-    vOpts.vt = VT_I4;
-    vOpts.lVal = 4 | 16 | 512 | 1024;
-
-    Folder* zipFolder = nullptr;
-    Folder* dstFolder = nullptr;
-    if (SUCCEEDED(shell->NameSpace(vZip, &zipFolder)) && zipFolder &&
-        SUCCEEDED(shell->NameSpace(vDest, &dstFolder)) && dstFolder) {
-        FolderItems* items = nullptr;
-        if (SUCCEEDED(zipFolder->Items(&items)) && items) {
-            VARIANT vItems{};
-            VariantInit(&vItems);
-            vItems.vt = VT_DISPATCH;
-            vItems.pdispVal = items;
-            copyStarted = SUCCEEDED(dstFolder->CopyHere(vItems, vOpts));
-            items->Release();
-        }
-    }
-    if (dstFolder) dstFolder->Release();
-    if (zipFolder) zipFolder->Release();
-    VariantClear(&vZip);
-    VariantClear(&vDest);
-    shell->Release();
-
-    if (!copyStarted) return false;
-    // BUG-P1-36：Shell CopyHere 为异步执行，必须轮询等待全部核心组件落盘且暂存树总文件数与字节数稳定 800ms
-    return WaitForStagedTreeReady(destDir, 25000);
-}
-
-bool IsCriticalRuntimeFile(const std::filesystem::path& p) {
-    const std::wstring ext = p.extension().wstring();
-    return _wcsicmp(ext.c_str(), L".exe") == 0 ||
-           _wcsicmp(ext.c_str(), L".dll") == 0 ||
-           _wcsicmp(ext.c_str(), L".jar") == 0;
-}
-
-bool MoveStagingTreeToInstallDir(const std::filesystem::path& stagingDir, const std::filesystem::path& installDir,
-                                 std::wstring& outError,
-                                 const flagship_ui::ProgressCallback& onProgress = {}) {
-    // 预统计待部署文件总数，用于精确推进安装进度条（64% -> 84%）
-    size_t totalFiles = 0;
-    {
-        std::error_code cntEc;
-        const std::filesystem::recursive_directory_iterator end;
-        for (auto it = std::filesystem::recursive_directory_iterator(stagingDir, cntEc);
-             !cntEc && it != end; it.increment(cntEc)) {
-            std::error_code opEc;
-            if (it->is_regular_file(opEc) && !opEc) ++totalFiles;
-        }
-    }
-    size_t movedFiles = 0;
-
-    // BUG-P1-36：迭代器错误码 iterEc 与循环体文件操作 opEc 彻底隔离，防止误中断遍历
+DWORD ComputeDirectorySizeKb(const std::wstring& dirPath) {
+    uint64_t totalBytes = 0;
     std::error_code iterEc;
     const std::filesystem::recursive_directory_iterator end;
-    for (auto it = std::filesystem::recursive_directory_iterator(stagingDir, iterEc);
+    for (auto it = std::filesystem::recursive_directory_iterator(std::filesystem::path(dirPath), iterEc);
          !iterEc && it != end; it.increment(iterEc)) {
         std::error_code opEc;
-        const auto& entry = *it;
-        const auto rel = std::filesystem::relative(entry.path(), stagingDir, opEc);
-        if (opEc || rel.empty()) continue;
-        const auto dst = installDir / rel;
-        if (entry.is_directory(opEc)) {
-            if (!opEc) std::filesystem::create_directories(dst, opEc);
-            continue;
-        }
-        std::filesystem::create_directories(dst.parent_path(), opEc);
-        const std::wstring dstStr = dst.wstring();
-        const std::wstring srcStr = entry.path().wstring();
-        const bool isCritical = IsCriticalRuntimeFile(entry.path());
-
-        if (!RemoveOrStageFileForOverwrite(dstStr)) {
-            if (isCritical) {
-                outError = L"目标核心文件被系统或其他程序锁定无法替换：" + dstStr;
-                return false;
-            }
-            continue;
-        }
-        if (!MoveFileExW(srcStr.c_str(), dstStr.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            if (!CopyFileW(srcStr.c_str(), dstStr.c_str(), FALSE)) {
-                const DWORD err = GetLastError();
-                if (isCritical) {
-                    outError = L"写入核心运行时文件失败（错误码 " + std::to_wstring(err) + L"）：" + dstStr;
-                    return false;
-                }
-            }
-        }
-        ++movedFiles;
-        if (onProgress && totalFiles > 0) {
-            const int pct = 64 + static_cast<int>((movedFiles * 20) / totalFiles);
-            if (movedFiles == 1 || movedFiles == totalFiles || (movedFiles % 4) == 0) {
-                onProgress(std::min(84, pct), L"正在部署组件：" + rel.filename().wstring());
-            }
+        if (it->is_regular_file(opEc) && !opEc) {
+            const auto sz = it->file_size(opEc);
+            if (!opEc) totalBytes += static_cast<uint64_t>(sz);
         }
     }
-    if (iterEc) {
-        outError = L"遍历暂存安装文件失败";
-        return false;
-    }
-    return true;
+    const uint64_t kb = (totalBytes + 1023ULL) / 1024ULL;
+    return static_cast<DWORD>(std::clamp<uint64_t>(kb, 1024ULL, 1048576ULL));
 }
 
 bool ExtractPayloadArchive(HINSTANCE hInst, const std::wstring& installDir, std::wstring& outError,
+                           DWORD parentPid,
                            const flagship_ui::ProgressCallback& onProgress = {}) {
     auto report = [&](int pct, const std::wstring& stage) {
         if (onProgress) onProgress(pct, stage);
     };
-    report(28, L"正在读取安装包加密资源与校验完整性…");
+    report(28, L"正在读取内置安装包数据与校验完整性…");
     HRSRC res = FindResourceW(hInst, MAKEINTRESOURCEW(kResPayload), RT_RCDATA);
     if (!res) {
         outError = L"安装包内部资源缺失";
@@ -1041,150 +1127,118 @@ bool ExtractPayloadArchive(HINSTANCE hInst, const std::wstring& installDir, std:
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(installDir), ec);
 
-    wchar_t tmpDir[MAX_PATH]{};
-    GetTempPathW(ARRAYSIZE(tmpDir), tmpDir);
-    const DWORD selfPid = GetCurrentProcessId();
-    const std::wstring tmpZip =
-        std::wstring(tmpDir) + L"macdock_payload_" + std::to_wstring(selfPid) + L".zip";
-
-    report(34, L"正在写入临时安装归档…");
-    {
-        std::ofstream ofs(std::filesystem::path(tmpZip), std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            outError = L"无法写入临时解压包";
-            return false;
-        }
-        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        if (!ofs.good()) {
-            ofs.close();
-            DeleteFileW(tmpZip.c_str());
-            outError = L"写入临时解压包失败，请检查磁盘空间";
-            return false;
-        }
-    }
-
-    // 1. 先解压到同盘干净暂存子目录，彻底避免目标目录残余旧 EXE 导致假成功！
-    const std::wstring stagingDir = installDir + L"\\_staging_" + std::to_wstring(selfPid);
-    std::filesystem::remove_all(std::filesystem::path(stagingDir), ec);
-    std::filesystem::create_directories(std::filesystem::path(stagingDir), ec);
-
-    report(44, L"正在释放核心渲染引擎、4K 壁纸与双生态镜像组件…");
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
-    const std::wstring tarExe = std::wstring(sysDir) + L"\\tar.exe";
-
-    bool extractedOk = false;
-    if (GetFileAttributesW(tarExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        const std::wstring cmd =
-            L"\"" + tarExe + L"\" -xf \"" + tmpZip + L"\" -C \"" + stagingDir + L"\"";
-        extractedOk = RunProcessHiddenWait(cmd, 45000);
-    }
-    if (!extractedOk || GetFileAttributesW((stagingDir + L"\\MacDock.exe").c_str()) == INVALID_FILE_ATTRIBUTES) {
-        report(54, L"正在使用系统组件解压安装归档…");
-        extractedOk = ExtractZipViaShellCom(tmpZip, stagingDir);
-    }
-
-    DeleteFileW(tmpZip.c_str());
-
-    const std::wstring stagedExe = stagingDir + L"\\MacDock.exe";
-    if (!extractedOk || GetFileAttributesW(stagedExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::filesystem::remove_all(std::filesystem::path(stagingDir), ec);
-        outError = L"解压安装包到暂存目录失败，请确认磁盘空间充足或无安全软件拦截";
+    // 1. 使用内置 miniz 从 PE 内存资源同步流式解压至同盘干净暂存子目录（零临时 zip、零外部 tar.exe、零异步轮询！）
+    const auto suffix = std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    const std::wstring stagingDir = installDir + L"\\_staging_" + suffix;
+    if (ec || !std::filesystem::create_directory(stagingDir, ec)) {
+        outError = L"无法创建安装暂存目录，请检查可用空间和写入权限。\n" + installDir;
         return false;
     }
 
-    // 2. 将暂存目录全部文件原子覆盖部署至正式安装目录（带 .old 无锁替换兜底）
-    report(64, L"正在原子部署程序文件至目标安装目录…");
-    const bool movedOk = MoveStagingTreeToInstallDir(stagingDir, installDir, outError, onProgress);
-    std::filesystem::remove_all(std::filesystem::path(stagingDir), ec);
-    if (!movedOk) {
-        return false;
-    }
-
-    // 3. 终极硬核验收：必须读取最终落盘的 MacDock.exe 真实 FileVersion 且与本次 kVersion 100% 一致！
-    report(86, L"正在执行安装文件版本号与完整性强校验…");
-    const std::wstring finalExe = installDir + L"\\MacDock.exe";
-    if (GetFileAttributesW(finalExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        outError = L"目标目录缺少 MacDock.exe";
-        return false;
-    }
-    const std::wstring actualVer = QueryExeFileVersion(finalExe);
-    if (actualVer != kVersion) {
-        outError = L"版本覆写验收失败：目标 MacDock.exe 仍为 v" +
-                   (actualVer.empty() ? L"未知" : actualVer) + L"（预期 v" + kVersion +
-                   L"），旧程序可能仍被锁定。请先完全退出 MacDock 后重新运行安装程序。";
-        return false;
-    }
-    return true;
-}
-
-// 卸载后强制恢复主副屏 Windows 原生任务栏与桌面图标显示（BUG-P1-37）
-void RestoreWindowsTaskbarAndDesktopIcons() {
-    if (HWND hPrimary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        ShowWindow(hPrimary, SW_SHOW);
-        InvalidateRect(hPrimary, nullptr, TRUE);
-    }
-    HWND hSec = nullptr;
-    while ((hSec = FindWindowExW(nullptr, hSec, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        ShowWindow(hSec, SW_SHOW);
-        InvalidateRect(hSec, nullptr, TRUE);
-    }
-
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    HWND defView = progman ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
-    if (!defView) {
-        HWND worker = nullptr;
-        while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
-            defView = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
-            if (defView) break;
-        }
-    }
-    if (defView) {
-        if (!IsWindowVisible(defView)) {
-            ShowWindow(defView, SW_SHOW);
-        }
-        HWND listView = FindWindowExW(defView, nullptr, L"SysListView32", nullptr);
-        if (listView && !IsWindowVisible(listView)) {
-            SendMessageW(defView, WM_COMMAND, 0x7402, 0);
-            if (!IsWindowVisible(listView)) {
-                ShowWindow(listView, SW_SHOW);
+    report(34, L"正在内置同步解压核心渲染引擎、4K 壁纸与辅助组件…");
+    std::wstring zipErr;
+    install_tx::StageReceipts receipts(stagingDir);
+    auto finish=[&](bool result) {
+        if(!receipts.Cleanup()) outError+=L"\n暂存目录内有无法核实或已更改的项目，已保留：\n"+stagingDir;
+        return result;
+    };
+    const bool extractedOk = miniz_extract::ExtractZipFromMemory(
+        data, static_cast<size_t>(size), stagingDir, zipErr,
+        [&](size_t done, size_t total, const std::wstring& leaf) {
+            if (onProgress && total > 0 && (done == 1 || done == total || (done % 4) == 0)) {
+                const int pct = 34 + static_cast<int>((done * 30) / total);
+                onProgress(std::min(64, pct), L"正在解压：" + leaf);
             }
+        },[&](const std::filesystem::path& file,HANDLE h){return receipts.CaptureWritten(file,h);});
+
+    auto versionsMatch = [](const std::wstring& dir) {
+        return package_version::MatchesFile(dir + L"\\MacDock.exe", kVersion) &&
+               package_version::MatchesFile(dir + L"\\MacDock-Uninstall.exe", kVersion) &&
+               package_version::MatchesFile(dir + L"\\tools\\DynamicIsland\\MacDockIsland.exe", kVersion);
+    };
+    if (!extractedOk || !versionsMatch(stagingDir)) {
+        outError = zipErr.empty() ? L"安装包解压或组件版本校验失败，旧版未更改。" : zipErr;
+        return finish(false);
+    }
+    // One stable per-target marker prevents concurrent transactions. A
+    // left-over rollback tree means an interrupted update, not disposable data.
+    const auto backup=installDir+L"\\_rollback_421";
+    if (std::filesystem::exists(backup,ec) || ec) {
+        outError=L"有未核对的上次升级备份。请先保存并按回滚说明处理，旧版未更改。\n"+backup;
+        return finish(false);
+    }
+    // Check all three actual target files before asking anybody to exit.
+    // The version shown on the first page is not a transaction receipt.
+    namespace fs=std::filesystem;
+    std::map<fs::path,install_tx::detail::Stamp> prior;
+    for (const auto* relative:{L"MacDock.exe",L"MacDock-Uninstall.exe",L"tools\\DynamicIsland\\MacDockIsland.exe"}) {
+        const auto path=fs::path(installDir)/relative;
+        const auto incoming=fs::path(stagingDir)/relative;
+        auto& receipt=prior[path];
+        outError=L"无法核对当前程序组件，请关闭占用程序或选择新的空目录。未请求退出，未替换文件。\n"+path.wstring();
+        if (!install_tx::detail::PlainParents(path,installDir)) return finish(false);
+        install_tx::detail::FileHandle hold{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if (hold.value==INVALID_HANDLE_VALUE) {
+            if (install_tx::detail::Missing(GetLastError())) continue;
+            return finish(false);
+        }
+        VS_FIXEDFILEINFO original{},next{};
+        if (!install_tx::detail::Describe(hold.value,receipt) ||
+            !install_root::ProductFile(path,path.filename().c_str()) ||
+            !package_version::Read(path.wstring(),original) ||
+            !package_version::Read(incoming.wstring(),next)) return finish(false);
+        if (!package_version::AllowsReplacement(original,next)) {
+            outError=L"所选目录包含更新的程序组件。未请求退出或覆盖；如需回退，请保留原目录和对应配置，按回滚说明操作。";
+            return finish(false);
         }
     }
-}
-
-void ScheduleSelfDeleteAfterUninstall(const std::wstring& selfPath) {
-    if (selfPath.empty()) return;
-    const std::wstring normSelf = NormalizeDirPathForCompare(selfPath);
-    const std::wstring selfDir = NormalizeDirPathForCompare(std::filesystem::path(normSelf).parent_path().wstring());
-
-    // 1. 登记重启后清理兜底
-    MoveFileExW(normSelf.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-
-    // 2. 拉起无窗口延迟自删命令（仅当所在目录为安全目录且完全为空时执行 rd）
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
-    const std::wstring cmdExe = std::wstring(sysDir) + L"\\cmd.exe";
-    std::wstring cmdLine = L"\"" + cmdExe + L"\" /c ping -n 2 127.0.0.1 >nul & del /f /q \"" + normSelf + L"\"";
-    if (!selfDir.empty() && !IsUnsafeCleanRootDir(selfDir)) {
-        cmdLine += L" & rd \"" + selfDir + L"\"";
+    outError.clear();
+    report(64,L"新版组件已校验，正在请求目标安装目录下的旧版正常退出…");
+    const auto status=StopRunningMacDock(installDir,parentPid);
+    if (status!=upgrade_guard::Stop::Ready) {
+        outError=upgrade_guard::Explain(status);
+        return finish(false);
     }
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                       sysDir[0] ? sysDir : nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    const bool deployed = install_tx::Deploy(stagingDir, installDir, backup, outError, [&] {
+        report(86, L"正在校验主程序、灵动岛和卸载组件…");
+        return versionsMatch(installDir);
+    }, [&](size_t done, size_t total) {
+        if (done == total || done % 4 == 0)
+            report(65 + static_cast<int>(done * 19 / total), L"正在更新程序文件并保留原有设置…");
+    },&receipts,&prior);
+    return finish(deployed);
 }
+#endif
 
-// 降权启动 MacDock.exe，防止安装程序高权限拉起导致 UIPI 拦截普通进程拖放（BUG-P2-29）
-bool LaunchUnelevatedOrFallback(const std::wstring& exe, const wchar_t* args, const std::wstring& workDir) {
-    bool launched = false;
+// Desktop state belongs to the running client. Its normal-exit path and
+// watchdog already restore resources for which they hold ownership receipts.
+// A standalone uninstaller cannot infer prior preferences from a hidden window,
+// a backup file, or a rule name, and must not reset unrelated system settings.
+
+#ifndef MACDOCK_UNINSTALLER_ONLY
+// Do not turn an uncertain remote handoff into a second launch, nor
+// silently start a desktop application with the installer's elevated token.
+bool CanLaunchDirectly() {
+    HANDLE token=nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)) return false;
+    DWORD size{};
+    TOKEN_ELEVATION value{};
+    const bool ordinary=GetTokenInformation(token,TokenElevation,&value,sizeof(value),&size) &&
+                        size==sizeof(value) && value.TokenIsElevated==0;
+    CloseHandle(token);
+    return ordinary;
+}
+bool LaunchTargetReady(const std::wstring& exe,const std::wstring& workDir) {
+    return upgrade_guard::OwnedBy(workDir,exe,false) && install_root::PlainChain(workDir) &&
+           install_root::ProductFile(exe,L"MacDock.exe") &&
+           package_version::MatchesFile(exe,kVersion) && WaitSingleInstanceMutexFree(0);
+}
+bool LaunchUnelevatedOrFallback(const std::wstring& exe, const wchar_t* args, const std::wstring& workDir,
+                                bool& uncertain) {
+    uncertain=false;
+    if (!LaunchTargetReady(exe,workDir)) return false;
+    bool launched=false,attempted=false,invalidated=false;
     IShellWindows* shellWindows = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
                                    IID_PPV_ARGS(&shellWindows))) &&
@@ -1228,7 +1282,14 @@ bool LaunchUnelevatedOrFallback(const std::wstring& exe, const wchar_t* args, co
                                         vShow.vt = VT_I4;
                                         vShow.lVal = SW_SHOWNORMAL;
 
-                                        launched = SUCCEEDED(shellDisp2->ShellExecute(fileB.p, vArgs, vDir, vOp, vShow));
+                                        if (fileB.p && vOp.bstrVal && (!(args && *args) || vArgs.bstrVal) &&
+                                            vDir.bstrVal) {
+                                            invalidated=!LaunchTargetReady(exe,workDir);
+                                            if (!invalidated) {
+                                                attempted=true;
+                                                launched=shellDisp2->ShellExecute(fileB.p,vArgs,vDir,vOp,vShow)==S_OK;
+                                            }
+                                        }
 
                                         VariantClear(&vArgs);
                                         VariantClear(&vDir);
@@ -1253,11 +1314,31 @@ bool LaunchUnelevatedOrFallback(const std::wstring& exe, const wchar_t* args, co
         shellWindows->Release();
     }
 
-    if (launched) return true;
+    if (attempted) {
+        uncertain=!launched;
+        return launched;
+    }
+    if (invalidated || !CanLaunchDirectly() || !LaunchTargetReady(exe,workDir)) return false;
     const HINSTANCE rc = ShellExecuteW(nullptr, L"open", exe.c_str(), (args && *args) ? args : nullptr,
                                        workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(rc) > 32;
 }
+bool TryLaunchInstalled(flagship_ui::InstallOutcome& out,bool notifyUpgrade,DWORD waitMs) {
+    if (out.launchRequested) return true;
+    if (out.launchUnconfirmed || !out.ok) return false;
+    if (!WaitSingleInstanceMutexFree(waitMs)) {
+        out.launchIssue=L"已有 MacDock 实例或无法确认单实例锁已释放。未启动另一份，请先检查运行中的版本。";
+        return false;
+    }
+    const auto* args=(out.replacing || notifyUpgrade)?L"--upgrade-notify":nullptr;
+    out.launchRequested=LaunchUnelevatedOrFallback(out.targetExe,args,out.finalInstallDir,out.launchUnconfirmed);
+    if (out.launchRequested) out.launchIssue.clear();
+    else out.launchIssue=out.launchUnconfirmed
+        ? L"已尝试提交启动请求，未获明确结果。请先核对已运行的程序，勿重复启动。"
+        : L"未能安全发出启动请求。请先检查是否已有实例、当前权限和安装目录中的版本。";
+    return out.launchRequested;
+}
+#endif
 
 struct ComThreadGuard {
     HRESULT hr = E_FAIL;
@@ -1269,33 +1350,202 @@ struct ComThreadGuard {
     ComThreadGuard& operator=(const ComThreadGuard&) = delete;
 };
 
-int RunUninstall(HINSTANCE hInst, bool silent) {
-    auto doActualUninstall = []() {
-        ComThreadGuard comGuard;
-        ConfigureScheduledAutoStart(L"", false);
-        bool selfMatchedOldUninst = false;
-        AutoUninstallPreviousVersions({}, 0, &selfMatchedOldUninst);
+bool NeedsAdminElevationForUninstall(const std::wstring& selected,bool exclusive) {
+    if (IsUserAnAdmin()) return false;
 
-        // 无论卸载前 MacDock 是否正在运行，均显式恢复原生主副屏任务栏与桌面图标显示（BUG-P1-37）
-        RestoreWindowsTaskbarAndDesktopIcons();
+    // 不因同类名窗口存在而请求提权。仅检查本次卸载所需的文件和登记权限。
+    // 2. 检测安装目录是否无写权限（如 Program Files）
+    const std::vector<std::wstring> checkDirs{selected};
+    for (const auto& d : checkDirs) {
+        if (d.empty() || GetFileAttributesW(d.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        wchar_t probe[MAX_PATH * 2]{};
+        _snwprintf_s(probe, ARRAYSIZE(probe), _TRUNCATE, L"%s\\.macdock_uninst_probe_%lu.tmp",
+                     d.c_str(), static_cast<unsigned long>(GetCurrentProcessId()));
+        HANDLE h = CreateFileW(probe, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) return true;
+        } else {
+            CloseHandle(h);
+        }
+    }
 
-        if (selfMatchedOldUninst) {
-            wchar_t selfPath[MAX_PATH * 2]{};
-            if (GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath)) > 0) {
-                ScheduleSelfDeleteAfterUninstall(selfPath);
+    // 3. 检测是否存在高权计划任务或 HKLM 卸载项
+    for (const auto* slot:{kUninstallKey,kAlternateUninstallKey})
+        if(upgrade_guard::SamePath(TrimPathQuotes(ReadRegStr(HKEY_LOCAL_MACHINE,slot,L"InstallLocation")),
+                                   selected)) return true;
+    if(!exclusive) return false;
+    ITaskService* svc = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
+                                   reinterpret_cast<void**>(&svc))) &&
+        svc) {
+        VARIANT empty{};
+        VariantInit(&empty);
+        if (SUCCEEDED(svc->Connect(empty, empty, empty, empty))) {
+            ITaskFolder* root = nullptr;
+            BstrGuard rootPath(L"\\");
+            if (SUCCEEDED(svc->GetFolder(rootPath.p, &root)) && root) {
+                IRegisteredTask* existing = nullptr;
+                BstrGuard tName(kTaskName);
+                if (SUCCEEDED(root->GetTask(tName.p, &existing)) && existing) {
+                    ITaskDefinition* def = nullptr;
+                    bool highest = false;
+                    if (SUCCEEDED(existing->get_Definition(&def)) && def) {
+                        IPrincipal* prin = nullptr;
+                        if (SUCCEEDED(def->get_Principal(&prin)) && prin) {
+                            TASK_RUNLEVEL_TYPE rl = TASK_RUNLEVEL_LUA;
+                            if (SUCCEEDED(prin->get_RunLevel(&rl)) && rl == TASK_RUNLEVEL_HIGHEST) highest = true;
+                            prin->Release();
+                        }
+                        def->Release();
+                    }
+                    existing->Release();
+                    if (highest) {
+                        root->Release();
+                        svc->Release();
+                        return true;
+                    }
+                }
+                root->Release();
             }
         }
+        svc->Release();
+    }
+    return false;
+}
+
+int RunUninstall(HINSTANCE hInst, bool silent, bool cliCleanCache, bool isElevatedHelper,
+                 const std::wstring& expected) {
+    // Freeze the directory during confirmation too; a refreshed registration
+    // must never reinterpret confirmation of installation A as permission for B.
+    if (isElevatedHelper && expected.empty()) return 2;
+    const auto confirmed=RegisteredTargetForRemoval(expected);
+    auto doActualUninstall = [isElevatedHelper,confirmed](bool cleanCache) -> flagship_ui::UninstallOutcome {
+        ComThreadGuard comGuard;
+        flagship_ui::UninstallOutcome outcome{};
+
+        const auto selected=confirmed.empty()?std::wstring{}:RegisteredTargetForRemoval(confirmed);
+        if (selected.empty()) {
+            outcome.ok=false;
+            outcome.warningMessage=L"该目录不是已登记的安装位置。未清理任何已安装版本、快捷方式或个人配置。";
+            return outcome;
+        }
+
+        // 受保护目录 / 高权计划任务按需申请一次 UAC 提权执行卸载。
+        const bool single=MayCleanShared(selected);
+        if (!isElevatedHelper && NeedsAdminElevationForUninstall(selected,single)) {
+            wchar_t selfPath[MAX_PATH * 2]{};
+            if (GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath)) > 0) {
+                std::wstring params = L"/uninstall /S /elevated-helper";
+                if (cleanCache) params += L" /clean-cache";
+                params += L" /progress-pid=" + std::to_wstring(GetCurrentProcessId());
+                params += L" /D=\"" + selected + L"\"";
+                SHELLEXECUTEINFOW sei{sizeof(sei)};
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                sei.lpVerb = L"runas";
+                sei.lpFile = selfPath;
+                sei.lpParameters = params.c_str();
+                sei.nShow = SW_HIDE;
+                if (ShellExecuteExW(&sei) && sei.hProcess) {
+                    if(WaitForSingleObject(sei.hProcess,90000)!=WAIT_OBJECT_0) {
+                        CloseHandle(sei.hProcess);
+                        outcome.ok=false;
+                        outcome.warningMessage=L"未确认卸载助手退出；请先等待文件处理结束，不要重复卸载。";
+                        return outcome;
+                    }
+                    DWORD code = 1;
+                    GetExitCodeProcess(sei.hProcess, &code);
+                    CloseHandle(sei.hProcess);
+                    if (code == 0 || code==3) {
+                        if (code==3) {
+                            outcome.warningMessage=L"部分共享设置、缓存或正在运行的卸载器已保留。关闭后若未重装，请核对安装目录。\n"+selected;
+                        }
+                        outcome.ok = true;
+                        return outcome;
+                    }
+                    outcome.ok = false;
+                    if (code==4) {
+                        outcome.warningMessage=L"授权账号或原卸载会话无法核对，未操作不同账号或其他安装。";
+                        return outcome;
+                    }
+                    outcome.warningMessage = L"管理员提权卸载未能完全清理部分组件（错误码 " + std::to_wstring(code) +
+                                             L"）。请核对目标程序是否已关闭及安装目录权限。";
+                    return outcome;
+                }
+                if (GetLastError() == ERROR_CANCELLED) {
+                    outcome.ok = false;
+                    outcome.warningMessage =
+                        L"检测到受保护安装目录或高权计划任务需要管理员权限移除，您取消了 UAC 授权提示。";
+                    return outcome;
+                }
+            }
+            outcome.ok=false;
+            outcome.warningMessage=L"无法确认卸载助手已启动，未继续处理安装目录。";
+            return outcome;
+        }
+
+        const auto status=StopRunningMacDock(selected,0);
+        if (status!=upgrade_guard::Stop::Ready) {
+            outcome.ok=false;
+            outcome.warningMessage=upgrade_guard::Explain(status);
+            return outcome;
+        }
+        const bool hasLegacy=LegacySharesDirectory(selected);
+        const bool exclusive=single && !hasLegacy && MayCleanShared(selected);
+        bool selfMatchedOldUninst = false;
+        std::vector<std::wstring> failedFiles;
+        RemoveRegisteredInstallation(selected,&selfMatchedOldUninst,&failedFiles);
+        const bool taskCleaned=!exclusive || !failedFiles.empty() ||
+            ConfigureScheduledAutoStart(selected+L"\\MacDock.exe",false);
+        const bool linksCleaned=!exclusive || !failedFiles.empty() || RemoveOwnLinks(selected);
+
+        if (exclusive && cleanCache && failedFiles.empty()) {
+            const auto local=QueryKnownFolderNoCreate(FOLDERID_LocalAppData);
+            if(local.empty() || !local_cache::Clean(std::filesystem::path(local)/L"MacDock",selected)) {
+                outcome.warningMessage=L"部分可再生成的缓存无法确认或正在使用，已保留。个人配置与历史未清理。";
+            }
+        }
+        if (hasLegacy) {
+            outcome.warningMessage=L"同目录还有旧版安装登记。仅处理本次组件，包括共用的主程序；"
+                                   L"旧版卸载器、旧版登记和共享设置未动。请先核对目录，勿直接运行旧版卸载器。";
+        } else if (!exclusive) {
+            outcome.warningMessage=L"可能存在其他安装或运行中的实例。本次仅处理所选目录和登记，"
+                                   L"已保留共享的开机项、快捷方式、缓存和桌面状态。";
+        }
+
+        if (selfMatchedOldUninst && failedFiles.empty()) {
+            // Do not queue a name-based delete for a still-running uninstaller:
+            // that pathname may already belong to a new install after restart.
+            if (!outcome.warningMessage.empty()) outcome.warningMessage+=L"\n";
+            outcome.warningMessage+=L"保留了正在运行的 MacDock-Uninstall.exe。关闭后若未重装，可手动移除该文件。\n"+selected;
+        }
+
+        if (!failedFiles.empty() || !taskCleaned || !linksCleaned) {
+            outcome.ok = false;
+            std::wstring msg=outcome.warningMessage;
+            if(!msg.empty()) msg+=L"\n";
+            msg+=L"以下项目归属不明或未能完全清理，请核对文件占用或目录权限：\n";
+            if(!linksCleaned) msg+=L"• 桌面或开始菜单快捷方式\n";
+            if (!taskCleaned) msg += L"• 开机计划任务 MacDockAutoStart（可能需要管理员权限删除）\n";
+            for (size_t i = 0; i < failedFiles.size() && i < 3; ++i) {
+                msg += L"• " + failedFiles[i] + L"\n";
+            }
+            outcome.warningMessage = std::move(msg);
+        }
+        return outcome;
     };
 
     if (silent) {
-        doActualUninstall();
-        return 0;
+        const auto res = doActualUninstall(cliCleanCache);
+        return !res.ok ? 1 : res.warningMessage.empty() ? 0 : 3;
     }
 
-    flagship_ui::FlagshipUninstallerWindow win(hInst, kResAppIcon, kResIconPng, kVersion, doActualUninstall);
+    flagship_ui::FlagshipUninstallerWindow win(hInst, kResAppIcon, kResIconPng, kVersion, {},
+                                               doActualUninstall);
     return win.Run();
 }
 
+#ifndef MACDOCK_UNINSTALLER_ONLY
 std::wstring FormatFreeSpaceLabel(const std::wstring& dirPath, bool& outInvalid) {
     outInvalid = false;
     std::wstring probe = TrimPathQuotes(dirPath);
@@ -1311,15 +1561,22 @@ std::wstring FormatFreeSpaceLabel(const std::wstring& dirPath, bool& outInvalid)
         const std::wstring root = probe.substr(0, 2) + L"\\";
         ULARGE_INTEGER avail{}, total{};
         if (GetDiskFreeSpaceExW(root.c_str(), &avail, &total, nullptr)) {
-            const double freeGb = static_cast<double>(avail.QuadPart) / (1024.0 * 1024.0 * 1024.0);
-            if (freeGb < 0.08) outInvalid = true;
+            const double freeMiB = static_cast<double>(avail.QuadPart) / (1024.0 * 1024.0);
+            const bool low = freeMiB < 0.08 * 1024.0;
+            outInvalid = low; // Warning only. Extraction verifies actual write success.
             wchar_t buf[160]{};
-            swprintf_s(buf, L"目标磁盘 (%s) 可用空间 %.1f GB · 完整旗舰套件预计占用 ~20 MB",
-                       probe.substr(0, 2).c_str(), freeGb);
+            if (freeMiB < 1024.0) {
+                swprintf_s(buf, L"目标盘 (%s) 可用 %.0f MiB · %s", probe.substr(0, 2).c_str(),
+                           freeMiB, low ? L"空间偏少，请先释放空间" : L"升级需额外临时空间");
+            } else {
+                swprintf_s(buf, L"目标盘 (%s) 可用 %.1f GiB · 升级需额外临时空间",
+                           probe.substr(0, 2).c_str(), freeMiB / 1024.0);
+            }
             return buf;
         }
     }
-    return L"支持安装至任意本地磁盘目录 · 完整旗舰套件预计占用 ~20 MB";
+    outInvalid = true;
+    return L"可用空间未知，请核对本地目录及临时空间。";
 }
 
 bool ValidateAndNormalizeInstallDir(const std::wstring& rawDir, std::wstring& outNormalized, std::wstring& outReason) {
@@ -1336,7 +1593,7 @@ bool ValidateAndNormalizeInstallDir(const std::wstring& rawDir, std::wstring& ou
     }
     chosen = EnsureSafeInstallSubdir(chosen);
     if (chosen.empty() || !IsValidLocalInstallPathFormat(chosen) || IsForbiddenSystemInstallDir(chosen)) {
-        outReason = L"所选安装路径不受支持，请改选其他本地目录（例如 D:\\MacDock）。";
+        outReason = L"所选位置或 MacDock 子目录已有其他内容、存在重定向或无法核对。请使用空白本地目录或原 MacDock 安装目录。";
         return false;
     }
     outNormalized = std::move(chosen);
@@ -1372,15 +1629,9 @@ bool PickInstallFolderDialog(HWND owner, std::wstring& ioPath, std::wstring& out
                     } else if (IsForbiddenSystemInstallDir(norm)) {
                         outWarn = L"出于系统安全保护，禁止安装到 Windows / System32 系统目录，请改选其他目录。";
                     } else {
-                        const std::wstring leaf = std::filesystem::path(norm).filename().wstring();
-                        if (IsUnsafeCleanRootDir(norm) || IsDirectoryNonEmptyWithoutMacDock(norm) ||
-                            (_wcsicmp(leaf.c_str(), L"MacDock") != 0 && !HasMacDockInstallMarker(norm))) {
-                            const std::wstring sep = (!norm.empty() && norm.back() == L'\\') ? L"" : L"\\";
-                            ioPath = norm + sep + L"MacDock";
-                        } else {
-                            ioPath = norm;
-                        }
-                        ok = true;
+                        auto target=EnsureSafeInstallSubdir(norm,true);
+                        if (target.empty()) outWarn = L"该位置或 MacDock 子目录已被其他内容占用、重定向或无法核对。请选择空白本地目录。";
+                        else { ioPath=std::move(target);ok=true; }
                     }
                 }
             }
@@ -1395,21 +1646,7 @@ bool PickInstallFolderDialog(HWND owner, std::wstring& ioPath, std::wstring& out
 bool NeedsAdminElevationForInstall(const std::wstring& normInstallDir) {
     if (IsUserAnAdmin()) return false;
 
-    // 1) 检测是否存在旧版以管理员高权限运行的 MacDock.exe（低权限无法终止或发送 WM_CLOSE）
-    HWND hRunning = FindWindowW(L"MacDockRenderWindow", nullptr);
-    if (hRunning) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hRunning, &pid);
-        if (pid != 0 && pid != GetCurrentProcessId()) {
-            HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-            if (!hProc) {
-                if (GetLastError() == ERROR_ACCESS_DENIED) return true;
-            } else {
-                CloseHandle(hProc);
-            }
-        }
-    }
-
+    // 用户可手动关闭受保护的旧进程，安装器不申请终止进程的权限。
     // 2) 检测目标安装目录（或其最近已存在的父目录）是否无写权限（如 C:\Program Files\MacDock）
     std::filesystem::path probeDir(normInstallDir);
     std::error_code ec;
@@ -1422,7 +1659,7 @@ bool NeedsAdminElevationForInstall(const std::wstring& normInstallDir) {
         wchar_t testFile[MAX_PATH * 2]{};
         _snwprintf_s(testFile, ARRAYSIZE(testFile), _TRUNCATE, L"%s\\.macdock_write_probe_%lu.tmp",
                      probeDir.wstring().c_str(), static_cast<unsigned long>(GetCurrentProcessId()));
-        HANDLE hProbe = CreateFileW(testFile, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        HANDLE hProbe = CreateFileW(testFile, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (hProbe == INVALID_HANDLE_VALUE) {
             if (GetLastError() == ERROR_ACCESS_DENIED) return true;
@@ -1473,18 +1710,52 @@ bool NeedsAdminElevationForInstall(const std::wstring& normInstallDir) {
     return false;
 }
 
+struct SetupProgressShared {
+    volatile LONG seq;
+    volatile LONG pct;
+    wchar_t stage[160];
+    volatile LONG done;
+    volatile LONG ok;
+    wchar_t errorMsg[512];
+    wchar_t warningMsg[256];
+};
+
+std::wstring BuildSetupProgressMapName(DWORD hostPid) {
+    return L"Local\\MacDockSetupProg_" + std::to_wstring(hostPid);
+}
+
 bool RunElevatedInstallHelper(const flagship_ui::InstallRequest& req, const std::wstring& normInstallDir,
-                              DWORD parentPid, std::wstring& outErr) {
+                              DWORD parentPid, const flagship_ui::ProgressCallback& onProgress,
+                              std::wstring& outErr, std::wstring& outWarning,bool& helperPending) {
     wchar_t selfPath[MAX_PATH * 2]{};
     if (GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath)) == 0) {
         outErr = L"无法定位安装程序自身路径以请求管理员授权。";
         return false;
     }
 
+    const DWORD progHostPid = GetCurrentProcessId();
+    // Same user only. Never publish status to all authenticated accounts.
+    HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                     sizeof(SetupProgressShared), BuildSetupProgressMapName(progHostPid).c_str());
+    if (hMap && GetLastError()==ERROR_ALREADY_EXISTS) {
+        CloseHandle(hMap);
+        outErr=L"已有同一安装会话的进度通道，请确认先前安装已结束。";
+        return false;
+    }
+    SetupProgressShared* shm =
+        hMap ? reinterpret_cast<SetupProgressShared*>(
+                   MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SetupProgressShared)))
+             : nullptr;
+    if (shm) {
+        ZeroMemory(shm, sizeof(SetupProgressShared));
+    }
+
     std::wstring params = L"/S /elevated-helper /nolaunch";
-    if (!req.autoStart) params += L" /noautostart";
+    if (req.keepStartup) params += L" /keep-startup";
+    else if (!req.autoStart) params += L" /noautostart";
     if (!req.createShortcuts) params += L" /noshortcuts";
     if (parentPid != 0) params += L" /parent-pid=" + std::to_wstring(parentPid);
+    params += L" /progress-pid=" + std::to_wstring(progHostPid);
     params += L" /D=\"" + normInstallDir + L"\"";
 
     SHELLEXECUTEINFOW sei{};
@@ -1496,124 +1767,305 @@ bool RunElevatedInstallHelper(const flagship_ui::InstallRequest& req, const std:
     sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei) || !sei.hProcess) {
         const DWORD err = GetLastError();
+        if (shm) UnmapViewOfFile(shm);
+        if (hMap) CloseHandle(hMap);
         outErr = (err == ERROR_CANCELLED)
                      ? L"该目录或旧版高权组件需要管理员授权才能写入，您取消了 UAC 授权提示（也可改选默认用户目录免授权安装）。"
                      : L"无法启动管理员授权安装子进程。";
         return false;
     }
-    WaitForSingleObject(sei.hProcess, 120000);
+
+    LONG lastSeq = 0;
+    const ULONGLONG started=GetTickCount64();
+    ULONGLONG lastUpdate=started;
+    bool slowNoticeShown = false;
+    while (true) {
+        const DWORD wr = WaitForSingleObject(sei.hProcess, 60);
+        if (shm) {
+            const LONG curSeq = InterlockedCompareExchange(&shm->seq, 0, 0);
+            if (curSeq != lastSeq) {
+                lastSeq = curSeq;
+                lastUpdate = GetTickCount64();
+                slowNoticeShown = false;
+                const int pct = std::clamp(static_cast<int>(InterlockedCompareExchange(&shm->pct, 0, 0)), 1, 99);
+                wchar_t stageCopy[160]{};
+                wcsncpy_s(stageCopy, shm->stage, ARRAYSIZE(stageCopy)-1);
+                if (onProgress && stageCopy[0] != L'\0') {
+                    onProgress(pct, stageCopy);
+                }
+            }
+        }
+        if (wr == WAIT_OBJECT_0) break;
+        // 不要在替换文件或回滚途中强制终止工作进程。
+        const auto now=GetTickCount64();
+        if (wr == WAIT_FAILED || upgrade_guard::Stalled(now-started,now-lastUpdate)) {
+            helperPending=true;
+            if (shm) UnmapViewOfFile(shm);
+            if (hMap) CloseHandle(hMap);
+            CloseHandle(sei.hProcess);
+            outErr=L"安装助手尚未确认退出。请等待其完成并检查版本，切勿再次安装。";
+            return false;
+        }
+        if (!slowNoticeShown && onProgress && GetTickCount64() - lastUpdate >= 180000ULL) {
+            const int pct = shm ? std::clamp(static_cast<int>(InterlockedCompareExchange(&shm->pct, 0, 0)), 1, 99) : 16;
+            onProgress(pct, L"安装时间较长，请检查系统提示并等待文件处理完成，勿重复安装。");
+            slowNoticeShown = true;
+        }
+    }
+
     DWORD exitCode = 1;
     GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
+
+    std::wstring childErr;
+    const bool receipt = shm && shm->done && shm->ok;
+    if (shm) {
+        if (exitCode != 0 && shm->errorMsg[0] != L'\0') {
+            childErr.assign(shm->errorMsg,wcsnlen_s(shm->errorMsg,ARRAYSIZE(shm->errorMsg)));
+        }
+        if (exitCode == 0 && shm->done && shm->ok) {
+            outWarning.assign(shm->warningMsg, wcsnlen_s(shm->warningMsg, ARRAYSIZE(shm->warningMsg)));
+        }
+        UnmapViewOfFile(shm);
+    }
+    if (hMap) CloseHandle(hMap);
+
     if (exitCode != 0) {
-        outErr = L"管理员提权安装子进程未能完成文件部署（错误码 " + std::to_wstring(exitCode) + L"）。";
+        if (exitCode==4) {
+            outErr=L"无法核对授权账号和原安装会话。请用同一账号授权，或改选无需提权的用户目录。";
+            return false;
+        }
+        outErr = childErr.empty()
+                     ? (L"管理员提权安装子进程未能完成文件部署（错误码 " + std::to_wstring(exitCode) + L"）。")
+                     : childErr;
         return false;
     }
+    if (!package_version::MatchesFile(normInstallDir+L"\\MacDock.exe",kVersion) ||
+        !package_version::MatchesFile(normInstallDir+L"\\MacDock-Uninstall.exe",kVersion) ||
+        !package_version::MatchesFile(normInstallDir+L"\\tools\\DynamicIsland\\MacDockIsland.exe",kVersion)) {
+        outErr=L"安装助手返回后，所选目录的组件版本未通过复核，未启动客户端。";
+        return false;
+    }
+    if(!receipt) outWarning=L"助手返回成功，组件已核对，但缺少安装回执，请复核快捷方式和开机设置。";
     return true;
 }
 
 flagship_ui::InstallOutcome ExecuteFullInstall(HINSTANCE hInst, const flagship_ui::InstallRequest& req,
                                                DWORD parentPid,
                                                bool allowOnDemandElevation = true,
-                                               const flagship_ui::ProgressCallback& onProgress = {}) {
+                                               const flagship_ui::ProgressCallback& onProgress = {},
+                                               DWORD progressPipePid = 0) {
     ComThreadGuard comGuard;
     flagship_ui::InstallOutcome out;
+
+    HANDLE hShmMap = nullptr;
+    SetupProgressShared* shmOut = nullptr;
+    if (progressPipePid != 0) {
+        hShmMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, BuildSetupProgressMapName(progressPipePid).c_str());
+        if (hShmMap) {
+            shmOut = reinterpret_cast<SetupProgressShared*>(
+                MapViewOfFile(hShmMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SetupProgressShared)));
+        }
+    }
+    struct ShmGuard {
+        HANDLE h = nullptr;
+        SetupProgressShared* p = nullptr;
+        ~ShmGuard() {
+            if (p) UnmapViewOfFile(p);
+            if (h) CloseHandle(h);
+        }
+    } shmGuard{hShmMap, shmOut};
+
     auto report = [&](int pct, const std::wstring& stage) {
         if (onProgress) onProgress(pct, stage);
+        if (shmOut) {
+            InterlockedExchange(&shmOut->pct, static_cast<LONG>(std::clamp(pct, 0, 100)));
+            wcsncpy_s(shmOut->stage, stage.c_str(), _TRUNCATE);
+            InterlockedIncrement(&shmOut->seq);
+        }
+    };
+    auto failOut = [&](const std::wstring& err) -> flagship_ui::InstallOutcome {
+        // Closing is cooperative; taskbar state belongs to the previous host.
+        // A failed install is not permission to alter Explorer's regions.
+        out.errorMessage = err;
+        if (shmOut) {
+            wcsncpy_s(shmOut->errorMsg, err.c_str(), _TRUNCATE);
+            InterlockedExchange(&shmOut->ok, 0);
+            InterlockedExchange(&shmOut->done, 1);
+        }
+        return out;
     };
 
     std::wstring installDir;
     std::wstring pathErr;
     if (!ValidateAndNormalizeInstallDir(req.installDir, installDir, pathErr)) {
-        out.errorMessage = pathErr;
-        return out;
+        return failOut(pathErr);
     }
+    if (!upgrade_guard::SamePath(req.installDir,installDir))
+        return failOut(L"确认后安装位置发生变化，未自动改到其他目录。请重新选择安装位置。");
 
     const std::wstring targetExe = (std::filesystem::path(installDir) / L"MacDock.exe").lexically_normal().wstring();
     const std::wstring uninstallerExe =
         (std::filesystem::path(installDir) / L"MacDock-Uninstall.exe").lexically_normal().wstring();
 
+    out.replacing=ExistingForPreferences(installDir);
+    bool keepShared=false;
+    const auto* chosenKey=ChooseRegistration(installDir,keepShared);
+    if (!chosenKey) {
+        return failOut(L"无法核实唯一可用的卸载登记。请核对当前用户的安装权限，选择原安装目录升级，"
+                       L"或使用便携版。未替换程序文件。");
+    }
     if (allowOnDemandElevation && NeedsAdminElevationForInstall(installDir)) {
-        report(20, L"正在请求管理员权限以写入受保护目录或迁移旧版组件…");
+        report(16, L"正在请求管理员权限以写入受保护目录或迁移旧版组件…");
         std::wstring elevErr;
-        if (!RunElevatedInstallHelper(req, installDir, parentPid, elevErr)) {
-            out.errorMessage = elevErr;
-            return out;
+        if (!RunElevatedInstallHelper(req, installDir, parentPid, onProgress, elevErr, out.warningMessage,out.helperPending)) {
+            return failOut(elevErr);
         }
-        report(100, L"安装与版本校验已全部完成！");
+        report(100, out.warningMessage.empty() ? L"安装与版本校验已完成。" : L"程序文件已部署，部分项目需核对。");
         out.ok = true;
         out.finalInstallDir = installDir;
         out.targetExe = targetExe;
         return out;
     }
 
-    report(12, L"正在安全停止旧版 MacDock 与独立灵动岛进程…");
-    AutoUninstallPreviousVersions(installDir, parentPid);
-
     std::wstring extractErr;
-    if (!ExtractPayloadArchive(hInst, installDir, extractErr, onProgress)) {
-        out.errorMessage = extractErr.empty()
-                               ? L"无法完成覆盖安装，请确认磁盘空间充足或检查安全软件拦截后重试。"
-                               : extractErr;
-        return out;
+    if (!ExtractPayloadArchive(hInst, installDir, extractErr, parentPid, report)) {
+        return failOut(extractErr.empty()
+                           ? L"无法完成覆盖安装，请确认磁盘空间充足或检查安全软件拦截后重试。"
+                           : extractErr);
     }
 
-    report(89, L"正在写入安全卸载组件…");
-    wchar_t selfPath[MAX_PATH * 2]{};
-    GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath));
-    if (_wcsicmp(selfPath, uninstallerExe.c_str()) != 0) {
-        RemoveOrStageFileForOverwrite(uninstallerExe);
-        CopyFileW(selfPath, uninstallerExe.c_str(), FALSE);
+    if (!extractErr.empty()) out.warningMessage+=extractErr;
+    report(89, L"正在校验独立轻量卸载组件…");
+    if (GetFileAttributesW(uninstallerExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return failOut(L"目标目录缺少轻量卸载组件 MacDock-Uninstall.exe");
     }
 
-    if (req.createShortcuts) {
-        report(92, L"正在创建桌面与开始菜单快捷方式…");
-        const std::wstring desktopDir = KnownFolder(FOLDERID_Desktop);
-        if (!desktopDir.empty() && _wcsicmp(desktopDir.c_str(), installDir.c_str()) != 0) {
-            const std::wstring strayDesktopExe = desktopDir + L"\\MacDock.exe";
-            DeleteFileW(strayDesktopExe.c_str());
+    const auto* displayName=chosenKey==kUninstallKey ? L"MacDock" : L"MacDock（第二安装目录）";
+    // The directory scan may take time. Re-check after it, not before it;
+    // write the ownership and metadata before calling shortcut/task helpers.
+    const DWORD actualEstimatedSizeKb = ComputeDirectorySizeKb(installDir);
+    bool stillShared=false;
+    if (ChooseRegistration(installDir,stillShared)!=chosenKey) {
+        out.warningMessage+=L"部署期间安装登记有变化。未覆盖登记、快捷方式或开机项，请核对后在原目录重试。";
+    } else {
+        WriteRegString(HKEY_CURRENT_USER, chosenKey, L"InstallLocation", installDir);
+        if (upgrade_guard::SamePath(ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"InstallLocation"),installDir)) {
+            WriteRegString(HKEY_CURRENT_USER, chosenKey, L"DisplayName", displayName);
+            WriteRegString(HKEY_CURRENT_USER, chosenKey, L"DisplayVersion", kVersion);
+            WriteRegString(HKEY_CURRENT_USER, chosenKey, L"Publisher", kPublisher);
+            WriteRegString(HKEY_CURRENT_USER, chosenKey, L"DisplayIcon", targetExe + L",0");
+            WriteRegString(HKEY_CURRENT_USER, chosenKey, L"UninstallString",
+                           L"\"" + uninstallerExe + L"\" /uninstall");
+            WriteRegDword(HKEY_CURRENT_USER, chosenKey, L"EstimatedSize", actualEstimatedSizeKb);
+            WriteRegDword(HKEY_CURRENT_USER, chosenKey, L"NoModify", 1);
+            WriteRegDword(HKEY_CURRENT_USER, chosenKey, L"NoRepair", 1);
         }
-        const std::wstring lnkDesc = std::wstring(L"MacDock v") + kVersion + L" - iOS 液态玻璃原生 macOS 桌面套件";
-        CreateShortcut(desktopDir + L"\\MacDock.lnk", targetExe, lnkDesc.c_str());
-        CreateShortcut(KnownFolder(FOLDERID_Programs) + L"\\MacDock.lnk", targetExe, lnkDesc.c_str());
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        keepShared=keepShared||stillShared;
+        if (keepShared) {
+            out.warningMessage+=L"可能存在其他安装。已保留原来的快捷方式、开机项和默认目录。请核对安装路径后手动启动。";
+        }
+        const bool mayUpdateShared=!keepShared &&
+            upgrade_guard::SamePath(ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"InstallLocation"),installDir);
+        if (req.createShortcuts && mayUpdateShared) {
+            report(92, L"正在创建桌面与开始菜单快捷方式…");
+            const std::wstring desktopDir = KnownFolder(FOLDERID_Desktop);
+            const std::wstring lnkDesc = std::wstring(L"MacDock v") + kVersion + L" - iOS 液态玻璃原生 macOS 桌面套件";
+            const std::wstring programsDir = KnownFolder(FOLDERID_Programs);
+            if (desktopDir.empty() || !CreateShortcut(desktopDir + L"\\MacDock.lnk", targetExe, lnkDesc.c_str()))
+                out.warningMessage += L"桌面快捷方式未创建。";
+            if (programsDir.empty() || !CreateShortcut(programsDir + L"\\MacDock.lnk", targetExe, lnkDesc.c_str()))
+                out.warningMessage += L"开始菜单快捷方式未创建。";
+            if (!desktopDir.empty()) {
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, desktopDir.c_str(), nullptr);
+            }
+            if (!programsDir.empty()) {
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, programsDir.c_str(), nullptr);
+            }
+        }
+
+        report(95, L"正在配置开机零延迟计划任务与系统注册表…");
+        if (mayUpdateShared && !req.keepStartup && !ConfigureScheduledAutoStart(targetExe, req.autoStart)) {
+            out.warningMessage += L"请核对开机自启设置。";
+        }
+
+        // 持久记住用户选择的安装目录（卸载时不清理此项，确保卸载后重新安装仍默认回到原目录并无缝衔接原配置）
+        if (mayUpdateShared) WriteRegString(HKEY_CURRENT_USER, kAppSettingsKey, L"LastInstallLocation", installDir);
+
+        if (ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"DisplayVersion")!=kVersion ||
+            !upgrade_guard::SamePath(ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"InstallLocation"),installDir) ||
+            ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"UninstallString")!=L"\""+uninstallerExe+L"\" /uninstall" ||
+            ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"DisplayName")!=displayName ||
+            ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"Publisher")!=kPublisher ||
+            ReadRegStr(HKEY_CURRENT_USER,chosenKey,L"DisplayIcon")!=targetExe+L",0" ||
+            (!keepShared && !upgrade_guard::SamePath(ReadRegStr(HKEY_CURRENT_USER,kAppSettingsKey,L"LastInstallLocation"),installDir)) ||
+            ReadRegDword(HKEY_CURRENT_USER,chosenKey,L"EstimatedSize")!=actualEstimatedSizeKb ||
+            ReadRegDword(HKEY_CURRENT_USER,chosenKey,L"NoModify")!=1 ||
+            ReadRegDword(HKEY_CURRENT_USER,chosenKey,L"NoRepair")!=1) {
+            out.warningMessage+=L"程序文件已部署，但未能核实全部安装登记。请核对卸载入口、版本、位置和当前用户权限。";
+        }
     }
 
-    report(95, L"正在配置开机零延迟计划任务与系统注册表…");
-    ConfigureScheduledAutoStart(targetExe, req.autoStart);
-
-    // 持久记住用户选择的安装目录（卸载时不清理此项，确保卸载后重新安装仍默认回到原目录并无缝衔接原配置）
-    WriteRegString(HKEY_CURRENT_USER, kAppSettingsKey, L"LastInstallLocation", installDir);
-
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"DisplayName", L"MacDock");
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"DisplayVersion", kVersion);
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"Publisher", kPublisher);
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation", installDir);
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"DisplayIcon", targetExe + L",0");
-    WriteRegString(HKEY_CURRENT_USER, kUninstallKey, L"UninstallString",
-                   L"\"" + uninstallerExe + L"\" /uninstall");
-    WriteRegDword(HKEY_CURRENT_USER, kUninstallKey, L"EstimatedSize", 20480);
-    WriteRegDword(HKEY_CURRENT_USER, kUninstallKey, L"NoModify", 1);
-    WriteRegDword(HKEY_CURRENT_USER, kUninstallKey, L"NoRepair", 1);
-
-    report(100, L"安装与版本校验已全部完成！");
+    if (shmOut) {
+        wcsncpy_s(shmOut->warningMsg, out.warningMessage.c_str(), _TRUNCATE);
+        InterlockedExchange(&shmOut->ok, 1);
+        InterlockedExchange(&shmOut->done, 1);
+    }
+    report(100, out.warningMessage.empty() ? L"安装与版本校验已完成。" : L"程序文件已部署，部分项目需核对。");
     out.ok = true;
     out.finalInstallDir = installDir;
     out.targetExe = targetExe;
     return out;
 }
+#endif
+
+// A second account can approve UAC for a standard user. In that case the
+// helper's HKCU, shortcuts, cache and scheduled tasks belong to a different
+// person. Do not touch them. Inspect only the launcher's same-image local
+// process and compare user identities in memory, without logging either SID.
+bool SameInstallerAccount(DWORD ownerPid) {
+    if (!ownerPid || ownerPid==GetCurrentProcessId()) return false;
+    DWORD session{},ownerSession{};
+    if (!ProcessIdToSessionId(ownerPid,&ownerSession) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(),&session) || session!=ownerSession) return false;
+    struct Handle {
+        HANDLE value{};
+        ~Handle(){if(value) CloseHandle(value);}
+    };
+    Handle owner{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,ownerPid)};
+    if (!owner.value || WaitForSingleObject(owner.value,0)!=WAIT_TIMEOUT) return false;
+    wchar_t here[MAX_PATH*2]{},there[MAX_PATH*2]{};
+    DWORD count=ARRAYSIZE(there);
+    const auto len=GetModuleFileNameW(nullptr,here,ARRAYSIZE(here));
+    if (!len || len>=ARRAYSIZE(here) || !QueryFullProcessImageNameW(owner.value,0,there,&count) ||
+        !upgrade_guard::SamePath(here,there)) return false;
+    Handle ownToken,ownerToken;
+    if (!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&ownToken.value) ||
+        !OpenProcessToken(owner.value,TOKEN_QUERY,&ownerToken.value)) return false;
+    alignas(TOKEN_USER) BYTE us[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};
+    alignas(TOKEN_USER) BYTE caller[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes{};
+    return GetTokenInformation(ownToken.value,TokenUser,us,sizeof(us),&bytes) &&
+           GetTokenInformation(ownerToken.value,TokenUser,caller,sizeof(caller),&bytes) &&
+           EqualSid(reinterpret_cast<TOKEN_USER*>(us)->User.Sid,reinterpret_cast<TOKEN_USER*>(caller)->User.Sid) &&
+           WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
+}
 
 struct CliOptions {
+    bool valid = true;
     bool silent = false;
     bool uninstall = false;
+    bool cleanCache = false;
     bool notifyUpgrade = false;
     bool noLaunch = false;
     bool noAutoStart = false;
     bool noShortcuts = false;
+    bool keepStartup = false;
     bool elevatedHelper = false;
     bool preview = false;
     std::wstring customDir;
     DWORD parentPid = 0;
+    DWORD progressPid = 0;
 };
 
 // 按完整 token 精确解析命令行参数，避免裸子串匹配误伤自定义路径（BUG-P1-36）
@@ -1621,7 +2073,23 @@ CliOptions ParseCliOptions() {
     CliOptions opt;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return opt;
+    if (!argv) { opt.valid=false; return opt; }
+
+    // A damaged explicit upgrade argument must not silently fall through to
+    // a generic installation, a different installation root, or another PID.
+    const auto parsePid = [](const std::wstring& tok, size_t key, DWORD& field) {
+        if (field || tok.size()<=key+1 || tok[key]!=L'=') return false;
+        DWORD value=0;
+        for (size_t i=key+1; i<tok.size(); ++i) {
+            if (tok[i]<L'0'||tok[i]>L'9') return false;
+            const DWORD digit=static_cast<DWORD>(tok[i]-L'0');
+            if (value>(MAXDWORD-digit)/10u) return false;
+            value=value*10u+digit;
+        }
+        if (!value) return false;
+        field=value;
+        return true;
+    };
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring tok = argv[i] ? std::wstring(argv[i]) : std::wstring{};
@@ -1631,12 +2099,16 @@ CliOptions ParseCliOptions() {
             opt.silent = true;
         } else if (_wcsicmp(tok.c_str(), L"/uninstall") == 0) {
             opt.uninstall = true;
+        } else if (_wcsicmp(tok.c_str(), L"/clean-cache") == 0 || _wcsicmp(tok.c_str(), L"/CLEAN_CACHE") == 0) {
+            opt.cleanCache = true;
         } else if (_wcsicmp(tok.c_str(), L"/upgrade-notify") == 0) {
             opt.notifyUpgrade = true;
         } else if (_wcsicmp(tok.c_str(), L"/nolaunch") == 0) {
             opt.noLaunch = true;
         } else if (_wcsicmp(tok.c_str(), L"/noautostart") == 0) {
             opt.noAutoStart = true;
+        } else if (_wcsicmp(tok.c_str(), L"/keep-startup") == 0) {
+            opt.keepStartup=true;
         } else if (_wcsicmp(tok.c_str(), L"/noshortcuts") == 0) {
             opt.noShortcuts = true;
         } else if (_wcsicmp(tok.c_str(), L"/elevated-helper") == 0) {
@@ -1644,17 +2116,25 @@ CliOptions ParseCliOptions() {
         } else if (_wcsicmp(tok.c_str(), L"/preview") == 0) {
             opt.preview = true;
         } else if (_wcsnicmp(tok.c_str(), L"/D=", 3) == 0) {
+            if (!opt.customDir.empty()) opt.valid=false;
             std::wstring val = tok.substr(3);
             while (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != L'/' && argv[i + 1][0] != L'-') {
                 val += L' ';
                 val += argv[++i];
             }
             opt.customDir = TrimPathQuotes(val);
-        } else if (_wcsnicmp(tok.c_str(), L"/parent-pid=", 12) == 0) {
-            opt.parentPid = static_cast<DWORD>(wcstoul(tok.c_str() + 12, nullptr, 10));
+            if (opt.customDir.empty()) opt.valid=false;
+        } else if (_wcsnicmp(tok.c_str(), L"/parent-pid", 11) == 0) {
+            if (!parsePid(tok,11,opt.parentPid)) opt.valid=false;
+        } else if (_wcsnicmp(tok.c_str(), L"/progress-pid", 13) == 0) {
+            if (!parsePid(tok,13,opt.progressPid)) opt.valid=false;
         }
     }
 
+    // An older /S /upgrade-notify /D=... sender may have no parent PID.
+    // Plain /S without an upgrade intent still uses normal discovery.
+    if ((opt.parentPid || opt.notifyUpgrade) &&
+        (!opt.silent || opt.uninstall || opt.customDir.empty())) opt.valid=false;
     LocalFree(argv);
     return opt;
 }
@@ -1662,16 +2142,49 @@ CliOptions ParseCliOptions() {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // 安装/卸载程序入口 DLL 搜索路径加固，杜绝下载目录同级恶意 DLL 劫持
+    if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+        using PFN_SetDefaultDllDirectories = BOOL(WINAPI*)(DWORD);
+        if (auto pfn = reinterpret_cast<PFN_SetDefaultDllDirectories>(
+                GetProcAddress(k32, "SetDefaultDllDirectories"))) {
+            pfn(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     const CliOptions cli = ParseCliOptions();
+    const auto rejectBeforeInstall=[&](int code,const wchar_t* why) {
+        // Keep /S silent unless the initiating client explicitly requested
+        // user feedback. A helper reports back through its initiating setup.
+#ifndef MACDOCK_UNINSTALLER_ONLY
+        if (!cli.silent && cli.notifyUpgrade && !cli.uninstall && !cli.elevatedHelper) {
+            MessageBoxW(nullptr,why,L"MacDock 升级未开始",MB_OK | MB_ICONWARNING);
+        }
+#else
+        (void)why;
+#endif
+        CoUninitialize();
+        return code;
+    };
+    if (!cli.valid) {
+        return rejectBeforeInstall(2,L"升级参数缺失或冲突。请核对原程序目录后重试。");
+    }
     const bool silent = cli.silent;
+    if (cli.elevatedHelper && (!silent || cli.customDir.empty() || !SameInstallerAccount(cli.progressPid))) {
+        return rejectBeforeInstall(4,L"未能确认发起用户或安装目录。");
+    }
+
+#ifdef MACDOCK_UNINSTALLER_ONLY
+    const int rc = RunUninstall(hInst, silent, cli.cleanCache, cli.elevatedHelper,cli.customDir);
+    CoUninitialize();
+    return rc;
+#else
     const bool notifyUpgrade = cli.notifyUpgrade;
     const bool noLaunch = cli.noLaunch;
     const DWORD parentPid = cli.parentPid;
 
     if (cli.uninstall) {
-        const int rc = RunUninstall(hInst, silent);
+        const int rc = RunUninstall(hInst, silent, cli.cleanCache, cli.elevatedHelper,cli.customDir);
         CoUninitialize();
         return rc;
     }
@@ -1680,23 +2193,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (installDir.empty()) {
         installDir = DetectExistingInstallDir();
     }
-    const std::wstring previousVersion = DetectInstalledVersion();
+    const std::wstring previousVersion = DetectInstalledVersion(installDir);
 
     // 1. 静默热升级分支（完全兼容旧版客户端 UpdateChecker 一键在线升级协议 /S /upgrade-notify /D=...）
     if (silent) {
         flagship_ui::InstallRequest req;
         req.installDir = installDir;
-        req.autoStart = !cli.noAutoStart;
-        req.createShortcuts = !cli.noShortcuts;
         req.launchAfter = !noLaunch;
 
         std::wstring normCheck, reasonCheck;
         if (!ValidateAndNormalizeInstallDir(req.installDir, normCheck, reasonCheck)) {
-            CoUninitialize();
-            return 2;
+            return rejectBeforeInstall(2,reasonCheck.empty()
+                ? L"无法确认当前程序目录。没有执行覆盖安装。" : reasonCheck.c_str());
         }
 
-        const flagship_ui::InstallOutcome out = ExecuteFullInstall(hInst, req, parentPid, !cli.elevatedHelper);
+        if ((cli.elevatedHelper || parentPid || notifyUpgrade) &&
+            !upgrade_guard::SamePath(req.installDir,normCheck)) {
+            return rejectBeforeInstall(2,L"规范化后的目录与原程序位置不符。没有关闭客户端或切换到其他目录。");
+        }
+        req.installDir=normCheck;
+        const auto prefs=upgrade_guard::SilentPreferences(
+            ExistingForPreferences(normCheck),cli.elevatedHelper,
+            cli.noAutoStart,cli.noShortcuts,cli.keepStartup);
+        req.autoStart=prefs.autoStart;
+        req.keepStartup=prefs.keepStartup;
+        req.createShortcuts=prefs.createShortcuts;
+        flagship_ui::InstallOutcome out =
+            ExecuteFullInstall(hInst, req, parentPid, !cli.elevatedHelper, {}, cli.elevatedHelper?cli.progressPid:0);
         if (!out.ok) {
             if (notifyUpgrade) {
                 const std::wstring errText =
@@ -1704,26 +2227,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 MessageBoxW(nullptr, errText.c_str(), L"MacDock 安装失败", MB_OK | MB_ICONERROR | MB_TOPMOST);
             }
             CoUninitialize();
-            return 1;
+            return (!cli.elevatedHelper && out.helperPending)
+                ? static_cast<int>(package_version::kSetupHelperPending) : 1;
         }
 
-        if (req.launchAfter) {
-            WaitSingleInstanceMutexFree(1500);
-            const wchar_t* launchArgs = (!previousVersion.empty() || notifyUpgrade) ? L"--upgrade-notify" : nullptr;
-            LaunchUnelevatedOrFallback(out.targetExe, launchArgs, out.finalInstallDir);
-        }
+        bool launchRequested = false;
+        const bool mayLaunch=upgrade_guard::ShouldStartAfterInstall(
+            req.launchAfter,out.ok,!out.warningMessage.empty(),noLaunch||cli.elevatedHelper);
+        if (mayLaunch) launchRequested=TryLaunchInstalled(out,notifyUpgrade,1500);
 
-        if (!previousVersion.empty() && notifyUpgrade) {
-            const std::wstring msg =
-                L"✅ 已自动为您清理旧版本 MacDock (v" + previousVersion + L")！\n"
-                L"✨ 当前已成功升级" + (req.launchAfter ? L"并启动" : L"") + L"最新版本 MacDock v" + kVersion +
-                L"\n📂 安装路径：" + out.finalInstallDir + L"\n（您的个人配置与图标排序已自动无损保留）。";
-            const std::wstring upgCap = std::wstring(L"MacDock v") + kVersion + L" 自动升级完成";
-            ShowAutoClosePrompt(msg, upgCap, 3500);
+        if (notifyUpgrade) {
+            std::wstring msg = std::wstring(L"已安装 MacDock v") + kVersion + L"。";
+            if (req.launchAfter) {
+                if (!mayLaunch) msg += L"部分项目需复核，未自动启动。";
+                else if (launchRequested) msg += L"已发出启动请求。";
+                else msg += out.launchIssue;
+            }
+            if (!out.warningMessage.empty()) msg += L"\n" + out.warningMessage;
+            msg += L"\n安装目录 " + out.finalInstallDir;
+            const std::wstring upgCap = std::wstring(L"MacDock v") + kVersion + L" 安装完成";
+            ShowAutoClosePrompt(msg, upgCap, (!out.warningMessage.empty() || (req.launchAfter && !launchRequested))
+                                                 ? 9000 : 3500);
         }
 
         CoUninitialize();
-        return 0;
+        // The helper reports warnings over the private progress receipt.
+        return upgrade_guard::CompletionCode(true,true,out.ok,
+            !cli.elevatedHelper && (!out.warningMessage.empty() || (mayLaunch && !launchRequested)));
     }
 
     // 2. Apple 旗舰发布 × 腾讯软件风液态玻璃图形化安装程序
@@ -1735,10 +2265,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     uiCfg.version = kVersion;
     uiCfg.publisher = kPublisher;
     uiCfg.previousVersion = previousVersion;
+    uiCfg.versionAt = DetectInstalledVersion;
     uiCfg.defaultInstallDir = installDir;
     uiCfg.defaultAutoStart = true;
     uiCfg.defaultCreateShortcuts = true;
-    uiCfg.defaultLaunchAfter = !noLaunch;
+    // Preserve the former user-visible default (wait for the launch button);
+    // an explicit check now actually sends a single launch request.
+    uiCfg.defaultLaunchAfter=false;
+    uiCfg.existingInstall=[](const std::wstring& path){
+        return IsValidLocalInstallPathFormat(path) && ExistingForPreferences(path);
+    };
     uiCfg.previewMode = cli.preview;
 
     uiCfg.onPickFolder = [](HWND owner, std::wstring& ioPath, std::wstring& outWarn) {
@@ -1750,19 +2286,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     uiCfg.onFormatSpace = [](const std::wstring& dir, bool& outInvalid) {
         return FormatFreeSpaceLabel(dir, outInvalid);
     };
-    uiCfg.onExecuteInstall = [hInst, parentPid](const flagship_ui::InstallRequest& req,
-                                                const flagship_ui::ProgressCallback& cb) {
-        return ExecuteFullInstall(hInst, req, parentPid, true, cb);
+    uiCfg.onExecuteInstall = [hInst,parentPid,noLaunch](const flagship_ui::InstallRequest& req,
+                                                       const flagship_ui::ProgressCallback& cb) {
+        auto out=ExecuteFullInstall(hInst,req,parentPid,true,cb);
+        out.autoLaunchPending=upgrade_guard::ShouldStartAfterInstall(
+            req.launchAfter,out.ok,!out.warningMessage.empty(),noLaunch);
+        return out;
     };
-    uiCfg.onLaunchApp = [previousVersion, notifyUpgrade](const std::wstring& targetExe,
-                                                         const std::wstring& finalDir) {
-        WaitSingleInstanceMutexFree(1500);
-        const wchar_t* launchArgs = (!previousVersion.empty() || notifyUpgrade) ? L"--upgrade-notify" : nullptr;
-        LaunchUnelevatedOrFallback(targetExe, launchArgs, finalDir);
+    uiCfg.onLaunchApp = [notifyUpgrade](flagship_ui::InstallOutcome& out,bool automatic) {
+        // Both finish-page paths use the launch worker. Never resolve
+        // Explorer's COM objects on the UI thread, even on a manual retry.
+        ComThreadGuard thread;
+        return TryLaunchInstalled(out,notifyUpgrade,automatic ? 1500u : 0u);
     };
 
     flagship_ui::FlagshipInstallerWindow win(std::move(uiCfg));
     const int rc = win.Run();
     CoUninitialize();
     return rc;
+#endif
 }

@@ -1,13 +1,27 @@
 #include "pch.h"
+#include "core/FixtureBoundary.h"
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+#include "core/OfflineTest.h"
+#endif
+#include "render/GlassOptics.h"
+#include "shell/ClipboardService.h"
+#include "shell/ClipboardIO.h"
+#include "core/AtomicFile.h"
 
 #include <cmath>
+#include <future>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 
 #include "app/Config.h"
+#include "app/ConfigLock.h"
+#include "app/DesignTokens.h"
 #include "app/Theme.h"
+#include "miniz.h"
 #include "core/FrameClock.h"
+#include "core/Log.h"
 #include "core/MathEvalLogic.h"
 #include "core/PerfState.h"
 #include "core/Spring.h"
@@ -16,8 +30,10 @@
 #include "dock/DockHideAndMonitorLogic.h"
 #include "dock/DockLayout.h"
 #include "dock/DockTooltip.h"
+#include "render/CompositionHost.h"
 #include "render/FontManager.h"
 #include "shell/AppResolver.h"
+#include "shell/ProcessAppId.h"
 #include "shell/CompatRules.h"
 #include "shell/BugReportService.h"
 #include "shell/ClipboardLogic.h"
@@ -28,8 +44,12 @@
 #include "shell/IconExtractor.h"
 #include "shell/ImeHelper.h"
 #include "shell/IslandHubService.h"
+#include "shell/IslandIpc.h"
+#include "shell/MessagePreview.h"
+#include "shell/IslandInbox.h"
 #include "shell/Launcher.h"
 #include "shell/MediaSession.h"
+#include "shell/MusicFavoriteController.h"
 #include "shell/NotificationFeed.h"
 #include "shell/SystemAudio.h"
 #include "shell/TrayBridge.h"
@@ -38,24 +58,42 @@
 #include "shell/UpdateChecker.h"
 #include "shell/WallpaperManager.h"
 #include "shell/WatchdogGuard.h"
+#include "core/LogSession.h"
 #include "shell/WeatherService.h"
 #include "shell/WorkAreaLogic.h"
 #include "stage/StageLogic.h"
 #include "ui/AndroidMirrorLogic.h"
 #include "ui/DesktopBoxLogic.h"
+#include "ui/DesktopFileOps.h"
+#include "ui/DesktopZOrder.h"
 #include "ui/LaunchpadLogic.h"
+#include "ui/ResultRow.h"
 #include "ui/LunarCalendarLogic.h"
 #include "ui/MacAppIcons.h"
+#include "ui/MenuBarClockLogic.h"
 #include "ui/MissionControlLayout.h"
 #include "ui/NotificationLayout.h"
 #include "ui/SearchMatchLogic.h"
 #include "ui/TextEditLogic.h"
 #include "ui/DockFloatingTipWindow.h"
+#include "ui/WallpaperContrastHelper.h"
 #include "ui/WidgetLayoutLogic.h"
+#include "MinizZipExtract.h"
+#include "InstallTransaction.h"
 
 namespace {
 
 std::wstring g_sandboxDir;
+
+// Shape and ordering fixtures, not discovery of real tray items.
+std::vector<BackgroundTrayApp> SyntheticTrayApps() {
+    std::vector<BackgroundTrayApp> rows(2);
+    rows[0].name = L"Fixture Alpha"; rows[0].pinKey = L"fixture.a";
+    rows[0].pid = 100; rows[0].pids = {100,101};
+    rows[1].name = L"Fixture Beta"; rows[1].pinKey = L"fixture.b";
+    rows[1].pid = 200; rows[1].pids = {200};
+    return rows;
+}
 
 void CleanupSandboxDir() {
     if (g_sandboxDir.empty()) return;
@@ -67,18 +105,36 @@ void CleanupSandboxDir() {
 
 struct SandboxGuard {
     SandboxGuard() {
-        wchar_t tmpRoot[MAX_PATH]{};
-        const DWORD n = GetTempPathW(ARRAYSIZE(tmpRoot), tmpRoot);
-        const std::filesystem::path base =
-            (n > 0 && n < ARRAYSIZE(tmpRoot)) ? std::filesystem::path(tmpRoot)
-                                              : std::filesystem::temp_directory_path();
+        // No implicit fallback to the user's OS temporary directory.
+        std::filesystem::path base(Str::EnvVar(L"MACDOCK_LAYOUT_TEMP"));
+        if (base.empty()) {
+            wchar_t module[32768]{};
+            const auto size = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+            if (!size || size >= ARRAYSIZE(module)) std::abort();
+            base = std::filesystem::path(module).parent_path();
+        }
+        if (!base.is_absolute() || !std::filesystem::is_directory(base) ||
+            base.lexically_normal() != std::filesystem::canonical(base) ||
+            !SetEnvironmentVariableW(L"TEMP", base.c_str()) ||
+            !SetEnvironmentVariableW(L"TMP", base.c_str())) std::abort();
         const std::wstring dirName = L"MacDockLayoutTests_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
                                      std::to_wstring(GetTickCount64());
         const std::filesystem::path dir = base / dirName;
         std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
+        if (!std::filesystem::create_directory(dir, ec) || ec ||
+            std::filesystem::canonical(dir).parent_path() != std::filesystem::canonical(base))
+            std::abort();
+        if (ec || !std::filesystem::is_directory(dir) || config_lock::Name().find(L"MacDockLayoutTestsConfig_") == std::wstring::npos)
+            std::abort();
         g_sandboxDir = dir.wstring();
-        SetEnvironmentVariableW(L"MACDOCK_DATA_DIR", g_sandboxDir.c_str());
+        for (const auto name : {L"LOCALAPPDATA", L"APPDATA", L"USERPROFILE", L"ProgramFiles",
+                                L"ProgramFiles(x86)", L"HOME"}) {
+            if (!SetEnvironmentVariableW(name, g_sandboxDir.c_str())) std::abort();
+        }
+        if (!SetEnvironmentVariableW(L"MACDOCK_ISOLATED_FIXTURE", L"1")) std::abort();
+        const auto tag = L"MacDockLayoutTests_" + std::to_wstring(GetCurrentProcessId());
+        if (!SetEnvironmentVariableW(L"MACDOCK_DATA_DIR", g_sandboxDir.c_str()) ||
+            !SetEnvironmentVariableW(L"MACDOCK_INSTANCE_TAG", tag.c_str())) std::abort();
         std::atexit(&CleanupSandboxDir);
     }
     ~SandboxGuard() {
@@ -253,6 +309,24 @@ void TestBounceAndSquashCurve() {
 }
 
 void TestAppResolverMatching() {
+    const std::wstring oldPath = LR"(C:\Apps\SketchUp 2018\SketchUp.exe)";
+    const std::wstring newPath = LR"(C:\Apps\SketchUp 2026\SketchUp.exe)";
+    auto oldPin = AppResolver::ResolveConfigTarget(oldPath, L"SketchUp");
+    CHECK(!AppResolver::Matches(oldPin, newPath, L"", L"SketchUp"));
+    CHECK(AppResolver::Matches(oldPin, LR"(c:/apps/SketchUp 2018/./SketchUp.exe)", L""));
+    const std::wstring hostRoot = LR"(c:\program files\windowsapps\host_1.0)";
+    CHECK(process_app_id::InheritedFromHost(oldPin.exePathLower, hostRoot));
+    CHECK(!process_app_id::InheritedFromHost(hostRoot + LR"(\app\host.exe)", hostRoot));
+    CHECK(!process_app_id::InheritedFromHost(oldPin.exePathLower, L""));
+    CHECK(!process_app_id::InheritedFromHost(L"sketchup.exe", hostRoot));
+    CHECK(!process_app_id::InheritedFromHost(LR"(c:\tools\python.exe)", hostRoot));
+    CHECK(!process_app_id::InheritedFromHost(oldPin.exePathLower, LR"(c:\windows\systemapps\settings)"));
+    oldPin.aumidLower = L"trimble.sketchup";
+    CHECK(!AppResolver::Matches(oldPin, newPath, L"trimble.sketchup"));
+    CHECK(!AppResolver::MatchesTrayApp(oldPin, newPath, L"SketchUp", L"sketchup"));
+    CHECK(!AppResolver::MatchesNotificationApp(oldPin, L"SketchUp", newPath));
+    CHECK(!notif_layout::IsWeChatProcessPath(L"c:\\fakewechat.exe"));
+    CHECK(notif_layout::IsWeChatProcessPath(L"C:\\Weixin.exe"));
     const auto settings = AppResolver::ResolveConfigTarget(L"ms-settings:", L"设置");
     CHECK(AppResolver::Matches(
         settings, L"c:\\windows\\immersivecontrolpanel\\systemsettings.exe",
@@ -280,7 +354,44 @@ void TestSyncedLyricsParser() {
     CHECK(next == L"最后一句");
 }
 
+void TestIslandReminderSwitching() {
+    island_inbox::Inbox inbox;
+    CHECK(inbox.Push({L"wechat", L"微信", L"C:\\Weixin.exe", L"小王 · 八点见", 11, 1000, true}));
+    CHECK(!inbox.Push({L"wechat", L"微信", L"", L"点击查看", 0, 1500, false}));
+    CHECK(inbox.Top().text == L"小王 · 八点见");
+    CHECK(inbox.Push({L"qq", L"QQ", L"", L"明天开会", 0, 1550, true}));
+    CHECK(inbox.Top().exe.empty() && inbox.Top().window == 0);
+    CHECK(inbox.Count() == 2 && inbox.Rotate(true));
+    CHECK(inbox.Top().key == L"wechat" && inbox.Top().window == 11);
+    CHECK(inbox.Rotate(false) && inbox.Top().key == L"qq");
+    inbox.Remove(L"qq");
+    CHECK(inbox.Count() == 1 && inbox.Top().key == L"wechat");
+    CHECK(inbox.Push({L"wechat", L"微信", L"", L"新的正文", 12, 1800, true}));
+    CHECK(inbox.Top().window == 12 && inbox.Count() == 1);
+    for (int i = 0; i != 12; ++i)
+        inbox.Push({std::to_wstring(i), L"应用", L"", L"提醒", 0, 3000, false});
+    CHECK(inbox.Count() == 8 && inbox.Top().key == L"11");
+    inbox.Remove(L"");
+    CHECK(!inbox.Count() && !inbox.Rotate(false));
+}
+
 void TestToastXmlParser() {
+    std::wstring sender, preview;
+    CHECK(message_preview::Parse({L"微信", L" 小王\r\n今晚八点\n会议室见 ", L"关闭"}, sender, preview));
+    CHECK(sender == L"小王" && preview == L"今晚八点 · 会议室见");
+    CHECK(message_preview::Parse({L"单行通知"}, sender, preview));
+    CHECK(sender.empty() && preview == L"单行通知");
+    CHECK(!message_preview::Parse({L"微信", L"关闭", L" "}, sender, preview));
+    CHECK(sender.empty() && preview.empty());
+    CHECK(message_preview::Parse({L"A", std::wstring(511, L'字') + L"😀你好"}, sender, preview));
+    CHECK(preview.size() <= 513 && preview.back() == L'…' && preview[510] == L'字');
+    CHECK(message_preview::IsCard(L"Qt6QWindowToolSaveBits", true));
+    CHECK(!message_preview::IsCard(L"Qt6QWindowIcon", false));
+    CHECK(!message_preview::IsCard(L"mmui::MainWindow", true));
+    CHECK(!message_preview::IsCard(L"ChatWnd", true));
+    CHECK(message_preview::IsCard(L"WeChatNotifyWndForPC", false));
+    CHECK(message_preview::IsFallback(L"收到新的微信消息，点击立即打开回复"));
+    CHECK(!message_preview::IsFallback(L"周末一起去公园吗？"));
     const std::wstring xml =
         L"<toast><visual><binding template=\"ToastGeneric\">"
         L"<text>微信消息 &amp; 提醒</text>"
@@ -317,12 +428,12 @@ void TestMacAppIconsAndV31Features() {
     const IconBitmap mono = TrayBridge::MakeMonochromeMenuIcon(finderBmp, true);
     CHECK(!mono.Empty());
     CHECK(mono.width == 128 && mono.height == 128);
-    const auto bgApps = TrayBridge::EnumerateBackgroundApps(64);
+    const auto bgApps = SyntheticTrayApps();
     for (const auto& a : bgApps) {
         CHECK(!a.pinKey.empty());
         CHECK(!a.name.empty());
     }
-    std::printf("Detected %zu live background tray apps.\n", bgApps.size());
+    std::printf("Checked %zu synthetic tray fixtures.\n", bgApps.size());
 
     // 测试 v3.2 右侧模块区间拖拽插槽计算
     {
@@ -372,7 +483,8 @@ void TestMacAppIconsAndV31Features() {
 void TestV34ConfigAndFeatures() {
     // 1. 默认配置：schema v10，程序坞与启动台统一 0.22f 液态玻璃基准浓度，默认开启来消息跳动提醒
     DockConfig defCfg;
-    CHECK(defCfg.configVersion == 11);
+    CHECK(defCfg.configVersion == 12);
+    CHECK(Near(defCfg.menuBarBorderOpacity, 0.0f));
     CHECK(defCfg.dynamicIslandEnabled == false);
     CHECK(defCfg.useAppleFont == true);
     CHECK(defCfg.showRunningUnpinned == true);
@@ -424,6 +536,67 @@ void TestV34ConfigAndFeatures() {
     {
         NotificationFeed feed;
         SystemNotificationItem n1;
+        {
+            SystemNotificationItem a, other;
+            a.id = 152;
+            a.appId = L"test";
+            a.exePath = LR"(Z:\synthetic\app-a.exe)";
+            a.targetHwnd = 700;
+            a.targetProof = {700, 1, 2, 3};
+            other = a;
+            CHECK(SameNotificationOrigin(a, other));
+            ++other.targetProof.epoch;
+            CHECK(!SameNotificationOrigin(a, other));
+            CHECK(!SameNotificationRecord(a, other));
+            CHECK(NotificationCardId(a) != NotificationCardId(other));
+            CHECK(NotificationDismissId(a) == 0);
+            other = a;
+            other.exePath = LR"(Z:\synthetic\app-b.exe)";
+            CHECK(!SameNotificationOrigin(a, other));
+            a.targetHwnd = 0;
+            a.targetProof = {};
+            other = a;
+            a.winrtId = 8;
+            other.winrtId = 9;
+            CHECK(!SameNotificationOrigin(a, other));
+            CHECK(NotificationCardId(a) != NotificationCardId(other));
+            other.winrtId = 8;
+            a.arrivalFileTime = other.arrivalFileTime = 123456;
+            CHECK(SameNotificationOrigin(a, other));
+            CHECK(SameNotificationRecord(a, other));
+            CHECK(NotificationCardId(a) == NotificationCardId(other));
+            a.id = other.id = (1ull << 32) | 8;
+            other.winrtId = 0; // reloaded from history, no authority to call the listener
+            CHECK(SameNotificationRecord(a, other));
+            CHECK(NotificationCardId(a) == NotificationCardId(other));
+            ++a.arrivalFileTime;
+            CHECK(!SameNotificationOrigin(a, other));
+            CHECK(!SameNotificationRecord(a, other));
+            CHECK(NotificationCardId(a) != NotificationCardId(other));
+        }
+        {
+            SystemNotificationItem live, fallback;
+            live.id = (1ull << 32) | 41;
+            live.winrtId = 41;
+            live.appId = L"Test";
+            live.arrivalFileTime = 200;
+            fallback = live;
+            fallback.winrtId = 0;
+            fallback.id = 41;
+            CHECK(!SameNotificationRecord(live, fallback));
+            fallback.fromWpn = true;
+            fallback.appId = L"test";
+            CHECK(SameNotificationRecord(live, fallback));
+            CHECK(NotificationDismissId(live) == NotificationDismissId(fallback));
+            ++fallback.arrivalFileTime;
+            CHECK(!SameNotificationRecord(live, fallback));
+            CHECK(!SameNotificationOrigin(live, fallback));
+            CHECK(NotificationDismissId(live) != NotificationDismissId(fallback));
+            fallback.arrivalFileTime = 0;
+            CHECK(!SameNotificationRecord(live, fallback));
+            CHECK(ValidNotificationClearTime(100, 200) == 100);
+            CHECK(ValidNotificationClearTime(300, 200) == 0);
+        }
         n1.appName = L"微信";
         n1.title = L"测试通知标题";
         n1.body = L"这是一条会进入灵动岛历史栏的消息";
@@ -435,6 +608,15 @@ void TestV34ConfigAndFeatures() {
         CHECK(hist.front().title == L"测试通知标题");
         feed.ClearHistory();
         CHECK(feed.HistoryItems().empty());
+        n1.id = 731;
+        n1.arrivalFileTime = 500;
+        n1.body = L"";
+        feed.RecordHistoryItem(n1);
+        n1.body = L"稍后加载完成的通知正文";
+        feed.RecordHistoryItem(n1);
+        CHECK(feed.HistoryItems().size() == 1);
+        CHECK(feed.HistoryItems().front().body == n1.body);
+        feed.ClearHistory();
     }
 
     // 6. Dock 停靠偏移（bottomMargin）拉条对布局位置实时生效验证
@@ -648,7 +830,7 @@ void TestTopDockAndTraySyncFixes() {
     CHECK(!IconExtractor::IsSuspiciousBlankWhiteIcon(finder));
 
     // 3) 后台托盘枚举必须采集完整进程家族 pids 以支持安全退出
-    const auto bgApps = TrayBridge::EnumerateBackgroundApps(64);
+    const auto bgApps = SyntheticTrayApps();
     for (const auto& a : bgApps) {
         CHECK(!a.pids.empty());
     }
@@ -853,29 +1035,17 @@ void TestAndroidMirrorParserAndBundledEngine() {
     const std::wstring scrcpyExe = Str::ResolveBundledPath(L"tools\\AndroidMirror\\scrcpy.exe");
     const std::wstring adbExe = Str::ResolveBundledPath(L"tools\\AndroidMirror\\adb.exe");
     CHECK(!scrcpyExe.empty());
+    const auto bundledTools = std::filesystem::path(MACDOCK_TEST_SOURCE_ROOT) / L"res/tools/AndroidMirror";
+    CHECK(std::filesystem::equivalent(scrcpyExe, bundledTools / L"scrcpy.exe"));
+    CHECK(std::filesystem::equivalent(adbExe, bundledTools / L"adb.exe"));
     CHECK(!adbExe.empty());
 
-    auto runExitZero = [](const std::wstring& exe, const wchar_t* arg) -> bool {
-        std::wstring line = L"\"" + exe + L"\" " + arg;
-        const std::wstring dir = Str::ParentDirectory(exe);
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                            dir.c_str(), &si, &pi)) {
-            return false;
-        }
-        WaitForSingleObject(pi.hProcess, 6000);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return code == 0;
-    };
-    CHECK(runExitZero(scrcpyExe, L"--version"));
-    CHECK(runExitZero(adbExe, L"version"));
+    // File-presence checks only. Third-party executables are never launched.
+    for (const auto& tool : {scrcpyExe, adbExe}) {
+        std::ifstream in(std::filesystem::path(tool), std::ios::binary);
+        char magic[2]{};
+        CHECK(in.read(magic, 2) && magic[0] == 'M' && magic[1] == 'Z');
+    }
 
     // 5) #10 多线程 HTTP Range 极速下载字节区间无重叠、无遗漏切分验证
     const uint64_t fileSz = 18654321ull;
@@ -895,7 +1065,7 @@ void TestAndroidMirrorParserAndBundledEngine() {
     const RECT monRc{0, 0, 1920, 1080};
     const RECT topCombined = workarea_logic::ComputeDesiredWorkArea(monRc, true, ABE_TOP, 76, 28);
     CHECK(topCombined.top == 104);
-    CHECK(DockConfig{}.configVersion == 11);
+    CHECK(DockConfig{}.configVersion == 12);
 }
 
 void TestV342WeChatFreezeLaunchpadAndIosBadge() {
@@ -1035,7 +1205,7 @@ void TestV342WeChatFreezeLaunchpadAndIosBadge() {
         CHECK(Near(y, 312.0f, 0.01f));
     }
 
-    // 10) 10 款 Mac 官方壁纸 + 5 款动态流光壁纸目录完整性与 iPhone 镜像竖屏不裁剪默认配置验证
+    // 10) 50 款官方纯静态真 4K 云端壁纸目录完整性（新增 11 款置顶并标注「新」、零动态壁纸）与 iPhone 镜像竖屏不裁剪默认配置验证
     {
         DockConfig defCfg;
         CHECK(defCfg.iphoneMirrorAutoCrop == false);
@@ -1046,6 +1216,7 @@ void TestV342WeChatFreezeLaunchpadAndIosBadge() {
         size_t officialCnt = 0;
         size_t dynamicCnt = 0;
         size_t cloudCnt = 0;
+        size_t newCnt = 0;
         for (const auto& e : entries) {
             if (e.builtIn) {
                 if (e.isCloud && e.cloudUrl.find(L"https://macdock-win.pages.dev/wallpapers/") == 0) {
@@ -1053,11 +1224,40 @@ void TestV342WeChatFreezeLaunchpadAndIosBadge() {
                 }
                 if (e.isDynamic) ++dynamicCnt;
                 else ++officialCnt;
+                if (e.isNew) ++newCnt;
+                CHECK(e.id.find(L"_dyn_") == std::wstring::npos);
             }
         }
-        CHECK(officialCnt >= 10);
-        CHECK(dynamicCnt >= 5);
-        CHECK(cloudCnt >= 15);
+        CHECK(officialCnt == 50);
+        CHECK(dynamicCnt == 0);
+        CHECK(cloudCnt == 50);
+        CHECK(newCnt == 11);
+        // 新增的 11 张壁纸（含用户伦敦雨窗 + 10 款 Google Flow 原创壁纸）必须严格置顶于索引 0..10 且标注 isNew=true
+        const std::vector<std::wstring> expectedTopNewIds = {
+            L"45_london_rain_window",
+            L"46_flow_fuji_dawn",
+            L"47_flow_swiss_ridge",
+            L"48_flow_kyoto_rain",
+            L"49_flow_santorini_blue",
+            L"50_flow_desert_ribbon",
+            L"51_flow_nordic_fjord",
+            L"52_flow_sequoia_silk",
+            L"53_flow_obsidian_wave",
+            L"54_flow_forest_sunbeam",
+            L"55_flow_coastal_lighthouse",
+        };
+        CHECK(entries.size() >= expectedTopNewIds.size());
+        for (size_t i = 0; i < expectedTopNewIds.size(); ++i) {
+            CHECK(entries[i].id == expectedTopNewIds[i]);
+            CHECK(entries[i].isNew);
+            CHECK(!entries[i].isDynamic);
+            CHECK(entries[i].isCloud);
+            CHECK(entries[i].cloudUrl == L"https://macdock-win.pages.dev/wallpapers/" + expectedTopNewIds[i] + L".jpg");
+        }
+        for (size_t i = expectedTopNewIds.size(); i < 50 && i < entries.size(); ++i) {
+            CHECK(!entries[i].isNew);
+            CHECK(!entries[i].isDynamic);
+        }
         CHECK(!WallpaperManager::CloudCacheDir().empty());
     }
 
@@ -1191,9 +1391,10 @@ void TestTenFixesAndOptimizations() {
         WallpaperManager wpMgr;
         wpMgr.RefreshCatalog(L"");
         const auto wpEntries = wpMgr.Entries();
-        CHECK(wpEntries.size() >= 15);
+        CHECK(wpEntries.size() >= 50);
         CHECK(wpEntries[0].isCloud);
-        CHECK(wpEntries[0].cloudUrl == L"https://macdock-win.pages.dev/wallpapers/01_tahoe_lake.jpg");
+        CHECK(wpEntries[0].isNew);
+        CHECK(wpEntries[0].cloudUrl == L"https://macdock-win.pages.dev/wallpapers/45_london_rain_window.jpg");
         CHECK(!WallpaperManager::CloudCacheDir().empty());
 
         // 4) Dock 触边滑出防秒收 & 多显示器固定策略防回归测试
@@ -1272,11 +1473,11 @@ void TestV345LaunchpadMaximizedAutoHideAndRemoteReadClear() {
         CHECK(!defCfg.hideOnMaximized);
         CHECK(!defCfg.iphoneMirrorAutoCrop);
         CHECK(defCfg.launchpadCustomApps.empty());
-        CHECK(std::wstring(kMacDockVersionW) == L"4.0.2");
+        CHECK(std::wstring(kMacDockVersionW) == L"4.3.1");
         CHECK(std::wstring(kMacDockVersionStr) == std::wstring(kMacDockVersionW));
         UpdateChecker uc;
         CHECK(uc.Status().currentVersion == std::wstring(kMacDockVersionStr));
-        CHECK(UpdateChecker::CompareSemver(kMacDockVersionStr, L"4.0.2") == 0);
+        CHECK(UpdateChecker::CompareSemver(kMacDockVersionStr, L"4.3.1") == 0);
 
         // 无损备份并验证 JSON 持久化往返（launchpadCustomApps + hideOnMaximized + Bug 2 灵动岛固定不复活）
         const std::wstring liveCfgPath = DockConfig::ConfigPath();
@@ -1608,6 +1809,7 @@ void TestV348ComprehensiveUpgrades() {
         CHECK(foundAnime && foundPortrait && foundLandscape);
 
         wpMgr.SetRotationSelection(true, {L"16_anime_starlight_train", L"23_landscape_dolomites_alpenglow"});
+        const auto rotations = offline_test::RotationCount();
         const int idx1 = wpMgr.NextWallpaper();
         CHECK(idx1 >= 0 && idx1 < static_cast<int>(entries.size()));
         const std::wstring picked1 = entries[static_cast<size_t>(idx1)].id;
@@ -1618,12 +1820,13 @@ void TestV348ComprehensiveUpgrades() {
         const std::wstring picked2 = entries[static_cast<size_t>(idx2)].id;
         CHECK(picked2 == L"16_anime_starlight_train" || picked2 == L"23_landscape_dolomites_alpenglow");
         CHECK(picked2 != picked1);
+        CHECK(offline_test::RotationCount() == rotations + 2);
     }
 
     // 5) Config v10 新增字段持久化 + 升级/损坏后自动从双保险备份自愈恢复用户自定义固定图标
     {
         DockConfig defCfg;
-        CHECK(defCfg.configVersion == 11);
+        CHECK(defCfg.configVersion == 12);
         CHECK(defCfg.attentionBounce == true);
         CHECK(Near(defCfg.menuBarScale, 1.0f));
         CHECK(defCfg.menuBarPosition == L"top");
@@ -1695,14 +1898,7 @@ void TestV348ComprehensiveUpgrades() {
         CHECK(IslandHubService::InferImapHost(L"tester@qq.com") == L"imap.qq.com");
         CHECK(IslandHubService::InferImapHost(L"dev@163.com") == L"imap.163.com");
 
-        const std::wstring prevKey = BugReportService::LoadAdminKeyDpapi();
-        CHECK(BugReportService::SaveAdminKeyDpapi(L"MDK-TEST-ROUNDTRIP-2026"));
-        CHECK(BugReportService::LoadAdminKeyDpapi() == L"MDK-TEST-ROUNDTRIP-2026");
-        BugReportService::ClearAdminKeyDpapi();
-        CHECK(BugReportService::LoadAdminKeyDpapi().empty());
-        if (!prevKey.empty()) {
-            CHECK(BugReportService::SaveAdminKeyDpapi(prevKey));
-        }
+        // No test loads or alters administrative credentials.
     }
 }
 
@@ -1780,13 +1976,6 @@ void TestV349EightRequirementsAndRegressions() {
     // 4) 问题反馈截图压缩 + Base64 + 预览生成实测（优先相对路径探测，缺失则在沙箱内实时生成有效 WIC JPEG 保证跨机器可运行）
     {
         std::wstring sampleImg = Str::ResolveBundledPath(L"website\\assets\\hero-desktop.jpg");
-        if (sampleImg.empty()) {
-            const std::filesystem::path relCand = std::filesystem::path(L"website") / L"assets" / L"hero-desktop.jpg";
-            std::error_code ec;
-            if (std::filesystem::exists(relCand, ec)) {
-                sampleImg = relCand.wstring();
-            }
-        }
         if (sampleImg.empty()) {
             const std::wstring genPath = (std::filesystem::path(g_sandboxDir) / L"synthetic_hero.jpg").wstring();
             winrt::com_ptr<IWICImagingFactory> wic;
@@ -2395,10 +2584,8 @@ void TestV355FourCriticalFixes() {
 
     // 3) 问题 4：UpdateChecker SHA-256 精确计算与 VerifyDownloadedSetup 防截断/防伪造/防哈希错配
     {
-        wchar_t tmpDir[MAX_PATH]{};
-        GetTempPathW(ARRAYSIZE(tmpDir), tmpDir);
-        const std::wstring testFile = std::wstring(tmpDir) + L"macdock_v355_sha_test.bin";
-        const std::wstring badFile = std::wstring(tmpDir) + L"macdock_v355_bad_test.bin";
+        const std::wstring testFile = g_sandboxDir + L"\\macdock_v355_sha_test.bin";
+        const std::wstring badFile = g_sandboxDir + L"\\macdock_v355_bad_test.bin";
 
         // 写入 "abc" 标准测试向量，其 SHA-256 恒等于 BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD
         {
@@ -3224,32 +3411,20 @@ void TestV361EdgePwaAndHighRefreshRegressions() {
 
     // 3) 若本机存在已安装的 Chrome/Edge PWA（如 Chrome._crx_hichoggbhebcgfpkjmohpcflhh），验证参数解析与高清图标直提
     {
-        std::wstring afExe, afArgs, afIcon;
-        if (AppResolver::ResolveAppsFolderLaunchInfo(L"Chrome._crx_hichoggbhebcgfpkjmohpcflhh", afExe, afArgs,
-                                                     &afIcon)) {
-            CHECK(AppResolver::IsBrowserProxyExe(afExe));
-            CHECK(afArgs.find(L"--app-id=") != std::wstring::npos);
-            CHECK(!afIcon.empty());
-            const IconBitmap bmp = IconExtractor::Extract(L"shell:AppsFolder\\Chrome._crx_hichoggbhebcgfpkjmohpcflhh",
-                                                          128);
-            CHECK(!bmp.Empty() && bmp.width == 128 && bmp.height == 128);
-            size_t visPx = 0;
-            for (size_t i = 3; i < bmp.bgra.size(); i += 4) {
-                if (bmp.bgra[i] >= 32) ++visPx;
-            }
-            CHECK(visPx >= 400);
-        }
+        // Resolve only a synthetic identity, never the user's browser profile.
+        const auto pin = AppResolver::ResolveConfigTarget(L"shell:AppsFolder\\Chrome._crx_fixture", L"Fixture");
+        CHECK(AppResolver::IsBrowserPwaAumid(pin.aumidLower));
+        CHECK(pin.exePathLower.empty());
     }
 
     // 4) 高刷帧时钟初始化与 DCompositionBoostCompositorClock 切换安全校验
     {
         FrameClock clk;
         clk.Initialize();
+        clk.Initialize();  // 重复初始化不再重复持有模块和定时器
         CHECK(clk.Now() > 0.0);
-        clk.SetHighRefreshBoost(true);
-        clk.SetHighRefreshBoost(true);
-        clk.SetHighRefreshBoost(false);
-        clk.SetHighRefreshBoost(false);
+        // The actual compositor boost API is a manual lab check.
+        CHECK(clk.Now() > 0.0);
     }
 }
 
@@ -3257,7 +3432,7 @@ void TestV361ZeroIntrusionHotkeysAndMinimizedDedup() {
     // 1) 零侵入快捷键默认策略 + 解析/格式化/高危按键防线验证
     {
         DockConfig defCfg;
-        CHECK(defCfg.configVersion == 11);
+        CHECK(defCfg.configVersion == 12);
         CHECK(!defCfg.enableGlobalHotkeys);
         CHECK(!defCfg.enableWinDigitHotkeys);
         CHECK(!defCfg.enableMouseSideSnap);
@@ -3320,7 +3495,8 @@ void TestV361ZeroIntrusionHotkeysAndMinimizedDedup() {
             ofs.write(v10Json.data(), static_cast<std::streamsize>(v10Json.size()));
         }
         DockConfig migrated = DockConfig::LoadOrCreateDefault();
-        CHECK(migrated.configVersion == 11);
+        CHECK(migrated.configVersion == 12);
+        CHECK(Near(migrated.menuBarBorderOpacity, 0.0f));
         CHECK(!migrated.enableGlobalHotkeys);
         CHECK(!migrated.enableWinDigitHotkeys);
         CHECK(!migrated.enableMouseSideSnap);
@@ -3338,7 +3514,7 @@ void TestV361ZeroIntrusionHotkeysAndMinimizedDedup() {
         CHECK(migrated.Save());
 
         DockConfig reloaded = DockConfig::LoadOrCreateDefault();
-        CHECK(reloaded.configVersion == 11);
+        CHECK(reloaded.configVersion == 12);
         CHECK(reloaded.enableGlobalHotkeys);
         CHECK(reloaded.launchpadHotkey == L"ctrl+shift+f8");
         CHECK(reloaded.missionControlHotkey == L"off");
@@ -3440,6 +3616,28 @@ void TestV361NineItemsAndTicket134Regressions() {
         const auto cm = tray_wake::ClassifyTrayCallbackWindow(
             L"orpheus_trayicon_window", L"", false);
         CHECK(cm.protocol == tray_wake::TrayWakeProtocol::None);
+
+        // 抖音辅助窗口防抢绑 + 真实 TRAY_CLASS 识别 + Steam CEF 空壳 Chrome_StatusTrayWindow 过滤
+        const auto dyUam = tray_wake::ClassifyTrayCallbackWindow(
+            L"DouyinTray_UAM_Window_Class", L"DouyinTray_UAM_Window", false);
+        CHECK(dyUam.protocol == tray_wake::TrayWakeProtocol::None);
+        const auto dyTask = tray_wake::ClassifyTrayCallbackWindow(
+            L"TrayClientTaskRunnerWindow", L"", false);
+        CHECK(dyTask.protocol == tray_wake::TrayWakeProtocol::None);
+        const auto dyReal = tray_wake::ClassifyTrayCallbackWindow(L"TRAY_CLASS", L"", false);
+        CHECK(dyReal.protocol == tray_wake::TrayWakeProtocol::DouyinTray);
+        CHECK(dyReal.callbackMsg == 0x041Bu);
+
+        const auto tauriTray = tray_wake::ClassifyTrayCallbackWindow(L"tray_icon_app", L"", false);
+        CHECK(tauriTray.protocol == tray_wake::TrayWakeProtocol::TauriTray);
+        CHECK(tauriTray.callbackMsg == 0x1772u);
+        CHECK(tauriTray.allowPhase2Fallback);
+
+        CHECK(tray_wake::IsIgnoredDummyTrayWindow(L"steamwebhelper.exe", L"Chrome_StatusTrayWindow"));
+        CHECK(!tray_wake::IsIgnoredDummyTrayWindow(L"steamwebhelper.exe", L"SDL_app"));
+        CHECK(!tray_wake::IsIgnoredDummyTrayWindow(L"chrome.exe", L"Chrome_StatusTrayWindow"));
+        CHECK(!tray_wake::IsIgnoredDummyTrayWindow(L"antigravity.exe", L"Electron_NotifyIconHostWindow"));
+        CHECK(!tray_wake::IsIgnoredDummyTrayWindow(L"douyin_tray.exe", L"TRAY_CLASS"));
     }
 
     // 3) BUG 8（工单 #134）：英雄联盟双窗口（主页大厅 LeagueClientUx.exe + 对局游戏窗 League of Legends.exe / RiotWindowClass）
@@ -3901,17 +4099,17 @@ void TestV363EverythingQuickSearchAndDoubleCtrl() {
         CHECK(DecideInitialSearchMode(photoViewer) == QuickSearchMode::Files);
     }
 
-    // 5) 配置持久化往返（enableDoubleCtrlSearch 默认 true，可关闭并恢复）
+    // 5) 配置持久化往返（v4.0.3 起默认 false 真正零占用，可开启并持久化保留）
     {
         DockConfig defCfg;
-        CHECK(defCfg.enableDoubleCtrlSearch);
-        defCfg.enableDoubleCtrlSearch = false;
+        CHECK(!defCfg.enableDoubleCtrlSearch);
+        defCfg.enableDoubleCtrlSearch = true;
         CHECK(defCfg.Save());
         DockConfig loaded = DockConfig::LoadOrCreateDefault();
-        CHECK(!loaded.enableDoubleCtrlSearch);
-        loaded.enableDoubleCtrlSearch = true;
+        CHECK(loaded.enableDoubleCtrlSearch);
+        loaded.enableDoubleCtrlSearch = false;
         CHECK(loaded.Save());
-        CHECK(DockConfig::LoadOrCreateDefault().enableDoubleCtrlSearch);
+        CHECK(!DockConfig::LoadOrCreateDefault().enableDoubleCtrlSearch);
     }
 }
 
@@ -4018,10 +4216,11 @@ void TestV364TwelveFixesAndRegressions() {
         CHECK(SystemAudio::FormatNetworkSpeedCompact(2.5 * 1024.0 * 1024.0) == L"2.5 M/s");
         CHECK(SystemAudio::FormatStorageSizeCompact(128ULL * 1024ULL * 1024ULL * 1024ULL) == L"128.0 GB");
         CHECK(SystemAudio::FormatStorageSizeCompact(2ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL) == L"2.00 TB");
-        const auto drives = SystemAudio::EnumerateExternalDrives();
-        (void)drives;
-        const auto speed = SystemAudio::SampleNetworkSpeed();
-        CHECK(speed.downloadBytesPerSec >= 0.0 && speed.uploadBytesPerSec >= 0.0);
+        NetworkSpeedSample speed;
+        speed.uploadBytesPerSec = 1.5 * 1024 * 1024;
+        speed.downloadBytesPerSec = 640 * 1024;
+        CHECK(SystemAudio::FormatNetworkSpeedCompact(speed.uploadBytesPerSec) == L"1.5 M/s");
+        CHECK(SystemAudio::FormatNetworkSpeedCompact(speed.downloadBytesPerSec) == L"640 K/s");
     }
 
     // 6) 全局索引自定义唤起快捷键（默认 double_ctrl 零系统热键占用，支持任意合法组合键持久化往返）
@@ -4044,11 +4243,17 @@ void TestV364TwelveFixesAndRegressions() {
 }
 
 void TestV400SeventeenUpgradesAndRegressions() {
-    // 1) 版本号与 4.0.0 全链路一致性
+    // 1) 客户端版本与升级顺序
     {
-        CHECK(std::wstring(kMacDockVersionW) == L"4.0.2");
-        CHECK(UpdateChecker::CompareSemver(kMacDockVersionStr, L"4.0.2") == 0);
+        CHECK(std::wstring(kMacDockVersionW) == L"4.3.1");
+        CHECK(UpdateChecker::CompareSemver(kMacDockVersionStr, L"4.3.1") == 0);
         CHECK(UpdateChecker::CompareSemver(L"3.6.4", L"4.0.0") < 0);
+        CHECK(UpdateChecker::CompareSemver(L"4.1.4", kMacDockVersionStr) < 0);
+        CHECK(UpdateChecker::CompareSemver(L"4.3.0", kMacDockVersionStr) < 0);
+        CHECK(UpdateChecker::CompareSemver(L"4.1.7", kMacDockVersionStr) < 0);
+        CHECK(UpdateChecker::CompareSemver(L"4.2.0", kMacDockVersionStr) < 0);
+        CHECK(UpdateChecker::CompareSemver(L"4.2.1", kMacDockVersionStr) < 0);
+        CHECK(UpdateChecker::CompareSemver(L"9.9.9", kMacDockVersionStr) > 0);
     }
 
     // 2) 农历核心算法：春节、闰月、干支生肖、二十四节气与公历节日准确性
@@ -4101,9 +4306,7 @@ void TestV400SeventeenUpgradesAndRegressions() {
         const auto avDim = widget_layout::DimensionsForType(L"aviation");
         CHECK(Near(avDim.width, 348.0f) && Near(avDim.height, 366.0f));
 
-        const auto av = SystemAudio::SampleAviationTelemetry();
-        CHECK(av.ramTotalGb > 0.0f && av.ramPercent >= 0.0f && av.ramPercent <= 100.0f);
-        CHECK(av.sampleCount >= 1);
+        // Do not sample live RAM, PDH, or the GPU here. Retain the layout check above.
     }
 
     // 5) Dock 时间/日期宽胶囊布局（DockSlotKind::Clock）
@@ -4137,18 +4340,19 @@ void TestV400SeventeenUpgradesAndRegressions() {
         CHECK(hasAviation);
 
         DockConfig cfg;
-        CHECK(cfg.showDockClock == true);
+        CHECK(cfg.showDockClock == false);
+        CHECK(cfg.showDockTray == false);
         CHECK(cfg.launchpadHideAppNames == false);
-        cfg.showDockClock = false;
+        cfg.showDockClock = true;
         cfg.launchpadHideAppNames = true;
         CHECK(cfg.Save());
 
         const DockConfig reloaded = DockConfig::LoadOrCreateDefault();
-        CHECK(reloaded.showDockClock == false);
+        CHECK(reloaded.showDockClock == true);
         CHECK(reloaded.launchpadHideAppNames == true);
 
         DockConfig restored = reloaded;
-        restored.showDockClock = true;
+        restored.showDockClock = false;
         restored.launchpadHideAppNames = false;
         CHECK(restored.Save());
     }
@@ -4184,9 +4388,10 @@ void TestPureLiquidGlassMultiMonitorWeChatAndNineFixes() {
         CHECK(loaded.widgets[0].transparent == true);
     }
 
-    // 2) 新装与版本升级后自动默认开启：Finder 菜单栏、顶部/底部工作区预留、全屏自动隐藏与多屏同显
+    // 2) 全新安装默认开箱布局预设（纯液态玻璃 + 顶栏去重），且老版本覆盖升级 100% 保留用户已有配置绝不覆写！
     {
         const DockConfig fresh = DockConfig::ResetToDefault();
+        CHECK(fresh.dockTheme == L"lume_liquid");
         CHECK(fresh.menuBarEnabled == true);
         CHECK(fresh.menuBarAutoHide == false);
         CHECK(fresh.menuBarReserveTop == true);
@@ -4194,58 +4399,49 @@ void TestPureLiquidGlassMultiMonitorWeChatAndNineFixes() {
         CHECK(fresh.smartHide == false);
         CHECK(fresh.hideOnFullscreen == true);
         CHECK(fresh.alwaysAutoHide == false);
+        CHECK(fresh.showDockClock == false);
+        CHECK(fresh.showDockTray == false);
+        CHECK(fresh.enableDoubleCtrlSearch == false);
         CHECK(fresh.dockMonitorMode == L"all");
         CHECK(fresh.lastAppliedAppVersion == kMacDockVersionStr);
 
-        // 模拟旧版本遗留配置（未开启菜单栏、未开启工作区预留、未开启全屏隐藏、旧版单屏 primary）升级首次启动
+        // 模拟老用户自定义配置（关顶栏、开自动隐藏、保留底栏时钟/托盘、开启双击Ctrl、保留 sequoia_glass 主题）升级至当前版本
         const std::wstring cfgPath = DockConfig::ConfigPath();
         {
             const std::string legacyJson =
                 "{\n"
+                "  \"configVersion\": 11,\n"
+                "  \"lastAppliedAppVersion\": \"4.0.2\",\n"
+                "  \"dockTheme\": \"sequoia_glass\",\n"
                 "  \"menuBarEnabled\": false,\n"
                 "  \"menuBarAutoHide\": true,\n"
                 "  \"menuBarReserveTop\": false,\n"
                 "  \"dockReserveWorkArea\": false,\n"
                 "  \"alwaysAutoHide\": true,\n"
                 "  \"hideOnMaximized\": true,\n"
-                "  \"dockHideOnMaximized\": true,\n"
                 "  \"hideOnFullscreen\": false,\n"
+                "  \"showDockClock\": true,\n"
+                "  \"showDockTray\": true,\n"
+                "  \"enableDoubleCtrlSearch\": true,\n"
                 "  \"dockMonitorMode\": \"primary\"\n"
                 "}\n";
             std::ofstream ofs(std::filesystem::path(cfgPath), std::ios::binary | std::ios::trunc);
             ofs.write(legacyJson.data(), static_cast<std::streamsize>(legacyJson.size()));
         }
         const DockConfig upgraded = DockConfig::LoadOrCreateDefault();
-        CHECK(upgraded.menuBarEnabled == true);
-        CHECK(upgraded.menuBarAutoHide == false);
-        CHECK(upgraded.menuBarReserveTop == true);
-        CHECK(upgraded.dockReserveWorkArea == true);
-        CHECK(upgraded.alwaysAutoHide == false);
-        CHECK(upgraded.hideOnMaximized == false);
-        CHECK(upgraded.dockHideOnMaximized == false);
-        CHECK(upgraded.hideOnFullscreen == true);
-        CHECK(upgraded.dockMonitorMode == L"all");
+        CHECK(upgraded.dockTheme == L"sequoia_glass");
+        CHECK(upgraded.menuBarEnabled == false);
+        CHECK(upgraded.menuBarAutoHide == true);
+        CHECK(upgraded.menuBarReserveTop == false);
+        CHECK(upgraded.dockReserveWorkArea == false);
+        CHECK(upgraded.alwaysAutoHide == true);
+        CHECK(upgraded.hideOnMaximized == true);
+        CHECK(upgraded.hideOnFullscreen == false);
+        CHECK(upgraded.showDockClock == true);
+        CHECK(upgraded.showDockTray == true);
+        CHECK(upgraded.enableDoubleCtrlSearch == true);
+        CHECK(upgraded.dockMonitorMode == L"primary");
         CHECK(upgraded.lastAppliedAppVersion == kMacDockVersionStr);
-
-        // 模拟从另一带历史版本号 (v3.6.4) 的旧配置升级到当前版本，同样自动开启上述核心功能
-        {
-            const std::string prevVerJson =
-                "{\n"
-                "  \"lastAppliedAppVersion\": \"3.6.4\",\n"
-                "  \"menuBarEnabled\": false,\n"
-                "  \"menuBarReserveTop\": false,\n"
-                "  \"dockReserveWorkArea\": false,\n"
-                "  \"hideOnFullscreen\": false\n"
-                "}\n";
-            std::ofstream ofs(std::filesystem::path(cfgPath), std::ios::binary | std::ios::trunc);
-            ofs.write(prevVerJson.data(), static_cast<std::streamsize>(prevVerJson.size()));
-        }
-        const DockConfig upgraded2 = DockConfig::LoadOrCreateDefault();
-        CHECK(upgraded2.menuBarEnabled == true);
-        CHECK(upgraded2.menuBarReserveTop == true);
-        CHECK(upgraded2.dockReserveWorkArea == true);
-        CHECK(upgraded2.hideOnFullscreen == true);
-        CHECK(upgraded2.lastAppliedAppVersion == kMacDockVersionStr);
     }
 
     // 3) 多显示器程序坞分配：默认 "all" 模式下主副屏同时拥有独立程序坞
@@ -4345,23 +4541,18 @@ void TestPureLiquidGlassMultiMonitorWeChatAndNineFixes() {
 
     // 7) 无定位权限/常规网络状态查询稳定性校验
     {
-        const auto net = SystemAudio::QueryNetworkStatus(true);
-        if (net.wifiConnected) {
-            CHECK(net.hasWifiAdapter);
-            CHECK(net.wifiSignal > 0);
-            CHECK(!net.wifiSsid.empty());
-        }
+        // Deterministic policy for adapter presence; no SSIDs or route queries.
+        CHECK(ResolveNetworkIconKind(true) != ResolveNetworkIconKind(false));
     }
 }
 
 void TestV402SuperGrillSlice1DragPinAndCompatRules() {
     // 1) D-01：拖入桌面 .lnk 快捷方式自动脱敏为真实 .exe + 参数，删除桌面 .lnk 后目标依然存活！
     {
-        wchar_t sysDir[MAX_PATH]{};
-        GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
-        const std::wstring notepadExe = std::wstring(sysDir) + L"\\notepad.exe";
         const std::wstring deskDir = Str::RoamingDataDir() + L"\\FakeDesktop";
         SHCreateDirectoryExW(nullptr, deskDir.c_str(), nullptr);
+        const std::wstring notepadExe = deskDir + L"\\notepad.exe";
+        std::ofstream(std::filesystem::path(notepadExe), std::ios::binary).put('X');
         const std::wstring lnkPath = deskDir + L"\\我的记事本 - 快捷方式.lnk";
 
         winrt::com_ptr<IShellLinkW> link;
@@ -4387,6 +4578,33 @@ void TestV402SuperGrillSlice1DragPinAndCompatRules() {
         CHECK(_wcsicmp(resolved.target.c_str(), notepadExe.c_str()) == 0);
         CHECK(resolved.args == L"--open-log");
         CHECK(GetFileAttributesW(resolved.target.c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+
+    // 同一文件名、不同版本的真实 ShellLink 经过固定和窗口匹配后仍一一对应。
+    {
+        std::vector<DockItemConfig> pins;
+        for (const auto year : {L"2018", L"2026"}) {
+            const auto dir = std::filesystem::path(Str::RoamingDataDir()) / year;
+            std::filesystem::create_directories(dir);
+            const auto exe = dir / L"SketchUp.exe";
+            const auto shortcut = dir / L"SketchUp.lnk";
+            std::ofstream(exe, std::ios::binary).put('X');
+            winrt::com_ptr<IShellLinkW> shellLink;
+            CHECK(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                             IID_PPV_ARGS(shellLink.put()))));
+            CHECK(SUCCEEDED(shellLink->SetPath(exe.c_str())));
+            CHECK(SUCCEEDED(shellLink->SetArguments(year)));
+            CHECK(SUCCEEDED(shellLink.as<IPersistFile>()->Save(shortcut.c_str(), TRUE)));
+            DockItemConfig pin{};
+            CHECK(AppResolver::ResolveDroppedItemForPin(shortcut.wstring(), pin));
+            CHECK(_wcsicmp(pin.target.c_str(), exe.c_str()) == 0 && pin.args == year);
+            pins.push_back(pin);
+        }
+        for (size_t i = 0; i < pins.size(); ++i) {
+            const auto id = AppResolver::ResolveConfigTarget(pins[i].target, pins[i].name);
+            CHECK(AppResolver::Matches(id, pins[i].target, L"trimble.sketchup"));
+            CHECK(!AppResolver::Matches(id, pins[1-i].target, L"trimble.sketchup"));
+        }
     }
 
     // 2) 外置可热更新兼容规则表 compat_rules.json（内置基线 + 本地追加/覆盖热更新）
@@ -4425,9 +4643,9 @@ void TestV402SuperGrillSlice1DragPinAndCompatRules() {
         CHECK(erpByExe.matched && erpByExe.bypassGenieMinimize && erpByExe.preferScRestore);
         const auto erpByCls = CompatRules::Evaluate(L"unknown.exe", L"Qt6CustomPopupShadow", L"");
         CHECK(erpByCls.matched && erpByCls.bypassGenieRestore);
-        // 基线规则在合并后依然保留生效
+        // 基线规则在合并后依然保留生效（Item 2 升级后微信默认同时启用最小化与恢复神奇动画）
         const auto wxRule = CompatRules::Evaluate(L"Weixin.exe", L"", L"wechat");
-        CHECK(wxRule.matched && !wxRule.bypassGenieMinimize && wxRule.bypassGenieRestore);
+        CHECK(wxRule.matched && !wxRule.bypassGenieMinimize && !wxRule.bypassGenieRestore);
     }
 }
 
@@ -4475,8 +4693,7 @@ void TestV402SuperGrillSlice2WatchdogAndCrashLogTail() {
         const std::wstring dstTail = crashDir + L"\\test_crash_tail.log";
         {
             std::ofstream ofs(std::filesystem::path(srcLog), std::ios::binary | std::ios::trunc);
-            static constexpr uint8_t kBom[3] = {0xEF, 0xBB, 0xBF};
-            ofs.write(reinterpret_cast<const char*>(kBom), 3);
+            ofs << log_session::Header(log_session::Origin(GetCurrentProcess()));
             for (int i = 1; i <= 320; ++i) {
                 char buf[64]{};
                 std::snprintf(buf, sizeof(buf), "line_%03d: telemetry_ok\r\n", i);
@@ -4484,7 +4701,12 @@ void TestV402SuperGrillSlice2WatchdogAndCrashLogTail() {
             }
         }
 
-        const std::wstring out = WatchdogGuard::SnapshotRecentLogTail(srcLog, dstTail, 200);
+        const auto origin=log_session::Origin(GetCurrentProcess());
+        CHECK(origin!=0);
+        CHECK(WatchdogGuard::SnapshotRecentLogTail(srcLog,dstTail,200,0).empty());
+        CHECK(WatchdogGuard::SnapshotRecentLogTail(srcLog,dstTail,200,origin^1u).empty());
+        const std::wstring out = WatchdogGuard::SnapshotRecentLogTail(srcLog,dstTail,200,origin);
+        CHECK(WatchdogGuard::SnapshotRecentLogTail(srcLog,dstTail,200,origin).empty());
         CHECK(out == dstTail);
         std::ifstream ifs(std::filesystem::path(dstTail), std::ios::binary);
         const std::string saved((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -4551,10 +4773,2056 @@ void TestV402SuperGrillSlice3PowerTierAndDgpuSleep() {
     }
 }
 
+void TestV403RoadmapUpgradesAndRegressions() {
+    // 1) 脱敏主题预设导出/导入：零凭据泄露 + 目标机个人固定栏与凭据 100% 保留 + 非法 JSON 事务防污染
+    {
+        DockConfig src = DockConfig::ResetToDefault();
+        src.dockTheme = L"aurora_neon";
+        src.dockTintStyle = L"ocean_cyan";
+        src.iconSize = 56.0f;
+        src.glassOpacity = 0.42f;
+        src.dockPosition = L"left";
+        src.menuBarOpacity = 0.28f;
+        src.widgetTransparent = true;
+        src.emailEnabled = true;
+        src.emailAddress = L"secret_user@qq.com";
+        src.emailAuthCode = L"SUPER_SECRET_IMAP_TOKEN_9988";
+        src.quickNote = L"PRIVATE_BANK_PIN_123456";
+        src.gameModeApps = {L"secretgame.exe"};
+        if (!src.aiProviders.empty()) {
+            src.aiProviders[0].apiKey = L"sk-live-SUPER-SECRET-API-KEY-XYZ";
+        }
+        src.pinned.push_back({L"MyPrivateTool", L"D:\\Private\\tool.exe", L"--secret", L""});
+
+        const std::string exported = src.ExportSanitizedJson();
+        CHECK(exported.find("aurora_neon") != std::string::npos);
+        CHECK(exported.find("ocean_cyan") != std::string::npos);
+        CHECK(exported.find("SUPER_SECRET_IMAP_TOKEN_9988") == std::string::npos);
+        CHECK(exported.find("sk-live-SUPER-SECRET-API-KEY-XYZ") == std::string::npos);
+        CHECK(exported.find("PRIVATE_BANK_PIN_123456") == std::string::npos);
+        CHECK(exported.find("secret_user@qq.com") == std::string::npos);
+        CHECK(exported.find("dpapi:") == std::string::npos);
+        CHECK(exported.find("MyPrivateTool") == std::string::npos);
+        CHECK(exported.find("secretgame.exe") == std::string::npos);
+
+        DockConfig dst = DockConfig::ResetToDefault();
+        dst.emailAuthCode = L"DST_LOCAL_EMAIL_SECRET";
+        dst.quickNote = L"DST_NOTE_MUST_STAY";
+        dst.pinned = {{L"DstOnlyApp", L"C:\\Windows\\notepad.exe", L"", L""}};
+
+        std::wstring err;
+        CHECK(DockConfig::ImportSanitizedJson(exported, dst, err));
+        CHECK(err.empty());
+        CHECK(dst.dockTheme == L"aurora_neon");
+        CHECK(dst.dockTintStyle == L"ocean_cyan");
+        CHECK(Near(dst.iconSize, 56.0f));
+        CHECK(Near(dst.glassOpacity, 0.42f));
+        CHECK(dst.dockPosition == L"left");
+        CHECK(dst.widgetTransparent == true);
+        // 目标机本地敏感凭据、固定栏与便签必须 100% 完好无损
+        CHECK(dst.emailAuthCode == L"DST_LOCAL_EMAIL_SECRET");
+        CHECK(dst.quickNote == L"DST_NOTE_MUST_STAY");
+        CHECK(dst.pinned.size() == 1 && dst.pinned[0].name == L"DstOnlyApp");
+
+        // 无关 JSON 与损坏 JSON 必须安全拒收且不污染现有配置
+        CHECK(!DockConfig::ImportSanitizedJson("{\"unrelated\": 123}", dst, err));
+        CHECK(!err.empty());
+        CHECK(dst.dockTheme == L"aurora_neon");
+        CHECK(!DockConfig::ImportSanitizedJson("{broken json", dst, err));
+        CHECK(dst.dockTheme == L"aurora_neon");
+    }
+
+    // 2) 非管理员文件索引：开机零扫盘懒加载 + 黑名单过滤 + ReadDirectoryChangesW 实时增量监听
+    {
+        FileIndexEngine lazyEngine;
+        lazyEngine.SetStatusCallback([]() {});
+        CHECK(!lazyEngine.IsStarted());
+        const auto s0 = lazyEngine.Stats();
+        CHECK(!s0.indexing && !s0.ready && s0.totalItems == 0);
+
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L"node_modules", L"d:\\proj\\node_modules", L'D'));
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L".git", L"d:\\proj\\.git", L'D'));
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L"Temp", L"c:\\users\\a\\appdata\\local\\temp", L'C'));
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L"ProgramData", L"c:\\programdata", L'C'));
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L"SteamLibrary", L"d:\\steamlibrary", L'D'));
+        CHECK(FileIndexEngine::ShouldSkipFallbackDirectory(L"Windows", L"c:\\windows", L'C'));
+        CHECK(!FileIndexEngine::ShouldSkipFallbackDirectory(L"Desktop", L"c:\\users\\a\\desktop", L'C'));
+        CHECK(!FileIndexEngine::ShouldSkipFallbackDirectory(L"Documents", L"c:\\users\\a\\documents", L'C'));
+        CHECK(!FileIndexEngine::ShouldSkipFallbackDirectory(L"Downloads", L"c:\\users\\a\\downloads", L'C'));
+
+        // 单目录隔离沙箱：验证跳过 node_modules/.git + 实时捕获新建、重命名与删除事件
+        const std::wstring watchRoot = Str::LocalDataDir() + L"\\FileIndexWatchSandbox";
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(watchRoot), ec);
+        std::filesystem::create_directories(std::filesystem::path(watchRoot + L"\\node_modules\\pkg"), ec);
+        std::filesystem::create_directories(std::filesystem::path(watchRoot + L"\\.git"), ec);
+        {
+            std::ofstream(std::filesystem::path(watchRoot + L"\\node_modules\\pkg\\noise_hidden.js")) << "x";
+            std::ofstream(std::filesystem::path(watchRoot + L"\\.git\\HEAD")) << "ref";
+            std::ofstream(std::filesystem::path(watchRoot + L"\\initial_report_v403.pdf")) << "pdf";
+        }
+
+        lazyEngine.StartSingleDirectoryForTesting(watchRoot);
+        for (int i = 0; i < 60 && !lazyEngine.Stats().ready; ++i) Sleep(25);
+        CHECK(lazyEngine.Stats().ready);
+
+        // 验证初始索引找到有效文件且跳过了 node_modules 与 .git
+        const auto initHits = lazyEngine.SearchSync(L"initial_report_v403", file_search_logic::FileCategory::All, 20);
+        CHECK(!initHits.empty());
+        const auto noiseHits = lazyEngine.SearchSync(L"noise_hidden", file_search_logic::FileCategory::All, 20);
+        CHECK(noiseHits.empty());
+
+        // 实时创建新文件 -> ReadDirectoryChangesW 应立即增量入库
+        const std::wstring liveCreated = watchRoot + L"\\live_hot_v403.txt";
+        {
+            std::ofstream(std::filesystem::path(liveCreated)) << "hello live watch";
+        }
+        bool foundCreated = false;
+        for (int i = 0; i < 40; ++i) {
+            if (!lazyEngine.SearchSync(L"live_hot_v403", file_search_logic::FileCategory::All, 10).empty()) {
+                foundCreated = true;
+                break;
+            }
+            Sleep(40);
+        }
+        CHECK(foundCreated);
+
+        // 实时重命名 -> 旧名消失、新名可搜
+        const std::wstring liveRenamed = watchRoot + L"\\live_renamed_v403.txt";
+        CHECK(MoveFileW(liveCreated.c_str(), liveRenamed.c_str()) != FALSE);
+        bool foundRenamed = false;
+        bool oldGone = false;
+        for (int i = 0; i < 40; ++i) {
+            const bool hasNew =
+                !lazyEngine.SearchSync(L"live_renamed_v403", file_search_logic::FileCategory::All, 10).empty();
+            const bool hasOld =
+                !lazyEngine.SearchSync(L"live_hot_v403", file_search_logic::FileCategory::All, 10).empty();
+            if (hasNew && !hasOld) {
+                foundRenamed = true;
+                oldGone = true;
+                break;
+            }
+            Sleep(40);
+        }
+        CHECK(foundRenamed && oldGone);
+
+        // 实时删除 -> 立即从搜索结果移除
+        CHECK(DeleteFileW(liveRenamed.c_str()) != FALSE);
+        bool deletedGone = false;
+        for (int i = 0; i < 40; ++i) {
+            if (lazyEngine.SearchSync(L"live_renamed_v403", file_search_logic::FileCategory::All, 10).empty()) {
+                deletedGone = true;
+                break;
+            }
+            Sleep(40);
+        }
+        CHECK(deletedGone);
+
+        lazyEngine.Shutdown();
+        std::filesystem::remove_all(std::filesystem::path(watchRoot), ec);
+    }
+
+    // 3) UpdateChecker 百度网盘白名单 + 官网/GitHub Releases 容灾清单双解析
+    {
+        CHECK(UpdateChecker::IsAllowedRemoteShellUrl(L"https://pan.baidu.com/s/17rabgHIWMRt87PayMdm5WA?pwd=985q"));
+        CHECK(UpdateChecker::IsAllowedRemoteShellUrl(L"https://pan.quark.cn/s/5cda6f6ae11d"));
+        CHECK(UpdateChecker::IsAllowedRemoteShellUrl(L"https://macdock-win.pages.dev/#download"));
+        CHECK(UpdateChecker::IsAllowedRemoteShellUrl(L"https://github.com/wanghcongcong-lulu/MacDock/releases"));
+        CHECK(!UpdateChecker::IsAllowedRemoteShellUrl(L"http://pan.baidu.com/s/insecure"));
+        CHECK(!UpdateChecker::IsAllowedRemoteShellUrl(L"https://evil-phishing.example.com/setup.exe"));
+
+        const std::string ghJson =
+            "{\n"
+            "  \"tag_name\": \"v4.0.9\",\n"
+            "  \"html_url\": \"https://github.com/wanghcongcong-lulu/MacDock/releases/tag/v4.0.9\",\n"
+            "  \"body\": \"Fallback release notes\",\n"
+            "  \"assets\": [\n"
+            "    {\n"
+            "      \"name\": \"MacDock-Setup-4.0.9-x64.exe\",\n"
+            "      \"size\": 21000000,\n"
+            "      \"digest\": \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n"
+            "      \"browser_download_url\": \"https://github.com/wanghcongcong-lulu/MacDock/releases/download/v4.0.9/MacDock-Setup-4.0.9-x64.exe\"\n"
+            "    }\n"
+            "  ]\n"
+            "}\n";
+        ParsedReleaseManifest ghManifest{};
+        CHECK(UpdateChecker::ParseReleaseManifestJson(ghJson, ghManifest));
+        CHECK(ghManifest.version == L"4.0.9");
+        CHECK(ghManifest.htmlUrl == L"https://github.com/wanghcongcong-lulu/MacDock/releases/tag/v4.0.9");
+        CHECK(ghManifest.expectedSetupBytes == 21000000ULL);
+        CHECK(ghManifest.expectedSetupSha256 ==
+              L"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+        CHECK(ghManifest.downloadUrl.find(L"MacDock-Setup-4.0.9-x64.exe") != std::wstring::npos);
+
+        const std::string cfJson =
+            "{\n"
+            "  \"version\": \"4.0.3\",\n"
+            "  \"quark_url\": \"https://pan.quark.cn/s/abc123\",\n"
+            "  \"baidu_url\": \"https://pan.baidu.com/s/xyz789?pwd=abcd\"\n"
+            "}\n";
+        ParsedReleaseManifest cfManifest{};
+        CHECK(UpdateChecker::ParseReleaseManifestJson(cfJson, cfManifest));
+        CHECK(cfManifest.quarkUrl == L"https://pan.quark.cn/s/abc123");
+        for(const auto& version:{"4.2.1+7","4.2.1+nightly.7","4.2.2+nightly.7","4.2.2-rc.1+build.36","4.2.1.0"}) {
+            ParsedReleaseManifest metadata{};
+            CHECK(UpdateChecker::ParseReleaseManifestJson(std::string("{\"tag_name\":\"v")+version+"\"}",metadata));
+            CHECK(metadata.version==Str::FromUtf8(version));
+            CHECK(UpdateChecker::CompareSemver(L"4.2.1",metadata.version)==
+                  (std::string_view(version).starts_with("4.2.2")?-1:0));
+        }
+        for(const auto& version:{"4.2.1++7","4.2.1+","4.2.2+nightly..7","4.2.2-","4.2 1","4.2.123456","4.2.+1",
+                                  "4.2.1.3","4.2.1+7+8","4.2.2 beta","4.2.1.0."}) {
+            ParsedReleaseManifest malformed{};
+            CHECK(!UpdateChecker::ParseReleaseManifestJson(std::string("{\"version\":\"")+version+"\"}",malformed));
+        }
+        CHECK(UpdateChecker::CompareSemver(L"4.2.1-rc.99999999999999999999",L"4.2.1-rc.100000000000000000000")<0);
+        CHECK(cfManifest.baiduUrl == L"https://pan.baidu.com/s/xyz789?pwd=abcd");
+    }
+
+    // 4) 内置 miniz 纯内存同步解压 + Zip-Slip 路径穿越安全拦截
+    {
+        std::wstring safeRel;
+        CHECK(miniz_extract::NormalizeSafeZipRelativePath(L"tools/DynamicIsland/MacDockIsland.exe", safeRel));
+        CHECK(safeRel == L"tools\\DynamicIsland\\MacDockIsland.exe");
+        CHECK(!miniz_extract::NormalizeSafeZipRelativePath(L"../../evil.exe", safeRel));
+        CHECK(!miniz_extract::NormalizeSafeZipRelativePath(L"C:\\Windows\\evil.exe", safeRel));
+        CHECK(!miniz_extract::NormalizeSafeZipRelativePath(L"/etc/passwd", safeRel));
+
+        // 构造真实内存 ZIP 并执行同步提取校验
+        mz_zip_archive writer{};
+        CHECK(mz_zip_writer_init_heap(&writer, 0, 65536) != 0);
+        const char kPayloadA[] = "MacDock v4.0.3 miniz sync payload OK!";
+        const char kPayloadB[] = "Subdir file payload";
+        CHECK(mz_zip_writer_add_mem(&writer, "MacDock.txt", kPayloadA, sizeof(kPayloadA) - 1, MZ_DEFAULT_LEVEL) != 0);
+        CHECK(mz_zip_writer_add_mem(&writer, "tools/中文目录/sub.txt", kPayloadB, sizeof(kPayloadB) - 1, MZ_DEFAULT_LEVEL) != 0);
+        void* zipBuf = nullptr;
+        size_t zipSize = 0;
+        CHECK(mz_zip_writer_finalize_heap_archive(&writer, &zipBuf, &zipSize) != 0);
+        mz_zip_writer_end(&writer);
+
+        const std::wstring extractDir = Str::LocalDataDir() + L"\\MinizExtractTest";
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(extractDir), ec);
+        std::wstring zipErr;
+        size_t progressCount = 0;
+        CHECK(miniz_extract::ExtractZipFromMemory(
+            zipBuf, zipSize, extractDir, zipErr,
+            [&](size_t, size_t, const std::wstring&) { ++progressCount; }));
+        mz_free(zipBuf);
+        CHECK(zipErr.empty());
+        CHECK(progressCount == 2);
+
+        std::ifstream ifsA(std::filesystem::path(extractDir + L"\\MacDock.txt"), std::ios::binary);
+        const std::string gotA((std::istreambuf_iterator<char>(ifsA)), std::istreambuf_iterator<char>());
+        CHECK(gotA == kPayloadA);
+        std::ifstream ifsB(std::filesystem::path(extractDir + L"\\tools\\中文目录\\sub.txt"), std::ios::binary);
+        const std::string gotB((std::istreambuf_iterator<char>(ifsB)), std::istreambuf_iterator<char>());
+        CHECK(gotB == kPayloadB);
+
+        // 构造恶意 Zip-Slip 归档，必须 100% 拦截失败
+        mz_zip_archive evilWriter{};
+        CHECK(mz_zip_writer_init_heap(&evilWriter, 0, 4096) != 0);
+        CHECK(mz_zip_writer_add_mem(&evilWriter, "../../escaped_evil.txt", "boom", 4, MZ_DEFAULT_LEVEL) != 0);
+        void* evilBuf = nullptr;
+        size_t evilSize = 0;
+        CHECK(mz_zip_writer_finalize_heap_archive(&evilWriter, &evilBuf, &evilSize) != 0);
+        mz_zip_writer_end(&evilWriter);
+
+        const std::wstring evilExtractDir = extractDir + L"\\sub";
+        CHECK(!miniz_extract::ExtractZipFromMemory(evilBuf, evilSize, evilExtractDir, zipErr));
+        mz_free(evilBuf);
+        CHECK(!zipErr.empty());
+        CHECK(GetFileAttributesW((Str::LocalDataDir() + L"\\escaped_evil.txt").c_str()) == INVALID_FILE_ATTRIBUTES);
+
+        std::filesystem::remove_all(std::filesystem::path(extractDir), ec);
+    }
+}
+
+void TestV404TwentyItemsComprehensiveRegressions() {
+    // Item 1: 底部 Dock 顶边输入热区零外扩（绝不遮挡 BS 应用贴边底部按钮）
+    {
+        DockLayoutResult lay{};
+        lay.orientation = DockOrientation::Bottom;
+        lay.interactiveLeft = 400.0f;
+        lay.interactiveRight = 1520.0f;
+        lay.interactiveTop = 120.0f;
+        lay.interactiveBottom = 208.0f;
+        const dock_hide_logic::DockScreenMetrics sm{DockOrientation::Bottom, 1.0f, 0, 0, 1920, 1080, 0, 860};
+        const RECT expRc = dock_hide_logic::ComputeDockInputBoundsPx(lay, sm, false);
+        CHECK(expRc.top == 980);  // 860 + 120，桌面内侧 0px 外扩！
+        CHECK(expRc.bottom == 1080);
+        const RECT colRc = dock_hide_logic::ComputeDockInputBoundsPx(lay, sm, true);
+        CHECK((colRc.bottom - colRc.top) <= 4);
+    }
+
+    // Item 2: CompatRules 微信默认启用恢复过渡动画，且 schemaVersion 1 -> 2 自动无损迁移
+    {
+        const std::wstring rulePath = CompatRules::RulesFilePath();
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(rulePath), ec);
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+        const auto wAct = CompatRules::Evaluate(L"weixin.exe", L"Qt51514QWindowIcon", L"wechat");
+        CHECK(wAct.matched);
+        CHECK(!wAct.bypassGenieRestore);
+        CHECK(!wAct.bypassGenieMinimize);
+
+        // 模拟老用户磁盘旧版 schemaVersion=1 且 wechat_pc.bypassGenieRestore=true
+        {
+            std::ofstream ofs(std::filesystem::path(rulePath), std::ios::binary | std::ios::trunc);
+            ofs << "{\n"
+                   "  \"schemaVersion\": 1,\n"
+                   "  \"rules\": [\n"
+                   "    {\"id\":\"wechat_pc\",\"appKeys\":[\"wechat\"],\"exeNames\":[\"weixin.exe\",\"wechat.exe\"],"
+                   "\"bypassGenieMinimize\":false,\"bypassGenieRestore\":true,\"preferScRestore\":false}\n"
+                   "  ]\n"
+                   "}\n";
+        }
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+        const auto migrated = CompatRules::Evaluate(L"weixin.exe", L"", L"wechat");
+        CHECK(!migrated.bypassGenieRestore);
+        std::filesystem::remove(std::filesystem::path(rulePath), ec);
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+    }
+
+    // Item 8(b), Item 17, Item 20: dockPerMonitorApps / DesktopBoxConfig.sortMode / onboardingSeenVersion 持久化闭环
+    {
+        const std::wstring cfgPath = DockConfig::ConfigPath();
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(cfgPath), ec);
+        std::filesystem::remove(std::filesystem::path(cfgPath + L".bak"), ec);
+        std::filesystem::remove(std::filesystem::path(DockConfig::ShadowBackupPath()), ec);
+
+        // 全新下载无配置文件 -> 首次新用户引导模式 1
+        DockConfig fresh = DockConfig::LoadOrCreateDefault();
+        CHECK(fresh.runtimeStartupOnboardingMode == 1);
+        CHECK(fresh.onboardingSeenVersion.empty());
+
+        fresh.dockPerMonitorApps = true;
+        DesktopBoxConfig bx;
+        bx.id = L"box_test_sort";
+        bx.title = L"测试框";
+        bx.sortMode = 2;
+        fresh.desktopBoxes = {bx};
+        fresh.onboardingSeenVersion = L"4.0.2";  // 模拟从 4.0.2 升级上来
+        CHECK(fresh.Save());
+
+        DockConfig upgraded = DockConfig::LoadOrCreateDefault();
+        CHECK(upgraded.dockPerMonitorApps == true);
+        CHECK(upgraded.runtimeStartupOnboardingMode == 2);  // 版本升级引导模式 2
+        CHECK(upgraded.desktopBoxes.size() == 1 && upgraded.desktopBoxes[0].sortMode == 2);
+
+        // 点击 Skip 或完成后写入当前版本号 -> 再次启动不再弹出（mode == 0）
+        upgraded.onboardingSeenVersion = kMacDockVersionStr;
+        CHECK(upgraded.Save());
+        DockConfig afterSkip = DockConfig::LoadOrCreateDefault();
+        CHECK(afterSkip.runtimeStartupOnboardingMode == 0);
+        CHECK(afterSkip.onboardingSeenVersion == kMacDockVersionStr);
+
+        // 脱敏导出/导入同步保留 dockPerMonitorApps 且不泄露 onboardingSeenVersion
+        const std::string exported = afterSkip.ExportSanitizedJson();
+        CHECK(exported.find("dockPerMonitorApps") != std::string::npos);
+        CHECK(exported.find("onboardingSeenVersion") == std::string::npos);
+        DockConfig dst = DockConfig::ResetToDefault();
+        dst.dockPerMonitorApps = false;
+        std::wstring err;
+        CHECK(DockConfig::ImportSanitizedJson(exported, dst, err));
+        CHECK(dst.dockPerMonitorApps == true);
+    }
+
+    // Item 9: 自定义图标托管拷贝（原图删除后仍可靠加载）
+    {
+        const std::wstring srcPng = Str::LocalDataDir() + L"\\temp_custom_icon_src.png";
+        {
+            std::ofstream ofs(std::filesystem::path(srcPng), std::ios::binary | std::ios::trunc);
+            ofs << "FAKE_PNG_BYTES_FOR_PERSIST_CHECK_12345";
+        }
+        const std::wstring persisted = IconExtractor::PersistCustomIconCopy(srcPng);
+        CHECK(!persisted.empty());
+        CHECK(persisted.find(L"custom_icons") != std::wstring::npos);
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(srcPng), ec);
+        CHECK(GetFileAttributesW(persisted.c_str()) != INVALID_FILE_ATTRIBUTES);
+        // 再次托管已托管路径应保持幂等不重复复制
+        CHECK(IconExtractor::PersistCustomIconCopy(persisted) == persisted);
+    }
+
+    // Item 11: Toast XML 大小写无关 + CDATA 剥离 + attribution 过滤
+    {
+        const std::wstring xml =
+            L"<toast><visual><binding template=\"ToastGeneric\">"
+            L"<TEXT id=\"1\"><![CDATA[张三]]></TEXT>"
+            L"<Text id=\"2\"><![CDATA[晚上七点一起吃饭吗？]]></Text>"
+            L"<text placement=\"attribution\">来自 微信</text>"
+            L"</binding></visual></toast>";
+        std::wstring title, body;
+        NotificationFeed::ParseToastXml(xml, title, body);
+        CHECK(title == L"张三");
+        CHECK(body == L"晚上七点一起吃饭吗？");
+        CHECK(body.find(L"来自 微信") == std::wstring::npos);
+    }
+
+    // Item 13 & 14: 实时可用内存 + GPU 采样（零异常）
+    {
+        // Only display formatting is automatic. Actual provider sampling needs a lab.
+        CHECK(SystemAudio::FormatStorageSizeCompact(16ULL << 30) == L"16.0 GB");
+    }
+
+    // Item 15: iOS 26 清透主题对比度解算（纯白/中等/暗黑壁纸下均确保 WCAG >= 4.5:1）
+    {
+        for (float bgLum : {0.04f, 0.45f, 0.80f, 1.00f}) {
+            const auto res = launchpad_logic::ResolveClearGlassSurface(
+                L"ios26_clear", false, 244, 249, 255, 0.06f, false, true, bgLum);
+            CHECK(res.dark == true);
+            const uint8_t bgGray = launchpad_logic::LinearLuminanceToSrgbByte(bgLum);
+            uint8_t cr = 0, cg = 0, cb = 0;
+            launchpad_logic::CompositeTintOverBackground(bgGray, bgGray, bgGray, res.tintR, res.tintG, res.tintB,
+                                                         res.effectiveAlpha, cr, cg, cb);
+            const float compLum = launchpad_logic::ComputeRelativeLuminance(cr, cg, cb);
+            const float ratio = launchpad_logic::ComputeWcagContrastRatio(compLum, 0.962f);
+            CHECK(ratio >= 4.5f);
+        }
+    }
+
+    // Item 17: 桌面收纳筐智能排序（高频中文软件置顶，未启动软件高于文档，中文软件绝不沉底）
+    {
+        std::vector<desktop_box_logic::BoxSortEntry> items = {
+            {L"001_Report.docx", L".docx", false, 0, 500},
+            {L"Archive", L"", true, 0, 400},
+            {L"腾讯会议", L".lnk", false, 0, 100},
+            {L"微信", L".lnk", false, 6, 50},
+            {L"QQ", L".lnk", false, 3, 20},
+            {L"Readme.txt", L".txt", false, 0, 900},
+        };
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+            return desktop_box_logic::CompareBoxSortEntries(a, b, 0);
+        });
+        CHECK(items[0].name == L"微信");          // 最高频常用置顶
+        CHECK(items[1].name == L"QQ");            // 次高频常用
+        CHECK(items[2].name == L"腾讯会议");      // 软件快捷方式排在目录与文档之前
+        CHECK(items[3].name == L"Archive");       // 文件夹其次
+        CHECK(items[4].name == L"Readme.txt");    // 文档按最新修改时间降序
+        CHECK(items[5].name == L"001_Report.docx");
+    }
+
+    // Item 18: 睡眠策略决策（Modern Standby S0 vs 传统 S3 vs 不支持）
+    {
+        CHECK(ResolveSleepStrategy(false, false, false, true) ==
+              SleepStrategy::ModernStandbyDisplayOff);
+        CHECK(ResolveSleepStrategy(false, false, true, false) ==
+              SleepStrategy::ClassicSuspend);
+        CHECK(ResolveSleepStrategy(false, false, false, false) ==
+              SleepStrategy::Unsupported);
+    }
+
+    // Item 19: Win10 DwmFlush 0ms 空转判定
+    {
+        CHECK(frame_clock_logic::IsCompositorClockFastSpin(0.05, 0.12));
+        CHECK(!frame_clock_logic::IsCompositorClockFastSpin(6.8, 6.9));
+        CHECK(frame_clock_logic::ShouldSwitchToTimerPacing(WAIT_OBJECT_0, 0, 4));
+    }
+}
+
+void TestTwentySixIssuesAndUxOptimizationsRegressions() {
+    // 1) Item 1: MathType 与 OLE 公式伴生进程/窗口规则识别（不得触发台前调度收起 Word）
+    {
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+        const auto mtMatch = CompatRules::Evaluate(L"mathtype.exe", L"EqnWinClass", L"");
+        CHECK(mtMatch.matched && mtMatch.stageCompanion);
+        const auto eqnMatch = CompatRules::Evaluate(L"eqnedt32.exe", L"OLEMainThreadWndClass", L"");
+        CHECK(eqnMatch.matched && eqnMatch.stageCompanion);
+
+        StageSelectionLogic stage;
+        stage.SyncRunningKeys({L"word", L"chrome"}, L"word", 1000, false);
+        CHECK(stage.IsActive(L"word") && !stage.IsActive(L"chrome"));
+        // 双击公式启动 MathType 成为前台伴生窗口：Word 必须保持在活跃舞台内不被最小化收起！
+        stage.SyncRunningKeys({L"word", L"chrome", L"mathtype"}, L"mathtype", 1200, true);
+        CHECK(stage.IsActive(L"word") && stage.IsActive(L"mathtype"));
+    }
+
+    // 2) Item 13: 台前调度多窗口组合点击桌面空白自动编组收纳，点击分组卡片一键整组恢复
+    {
+        StageSelectionLogic stage;
+        stage.SyncRunningKeys({L"word", L"chrome", L"vscode"}, L"word", 1000, false);
+        stage.ActivateGroup(L"chrome", /*merge=*/true);
+        CHECK(stage.IsActive(L"word") && stage.IsActive(L"chrome"));
+
+        // 点击桌面空白处：将同时可见的 {word, chrome} 编组收纳
+        CHECK(stage.StashVisibleToDesktopGroup({L"word", L"chrome"}));
+        CHECK(stage.activeKeys.empty() && stage.desktopRevealed);
+
+        const auto clusters = stage.InactiveGroupClusters(5);
+        CHECK(clusters.size() == 2);
+        CHECK(clusters[0].memberKeys.size() == 2);
+        CHECK(clusters[0].memberKeys[0] == L"word" && clusters[0].memberKeys[1] == L"chrome");
+
+        // 点击该分组卡片：原窗口组合 {word, chrome} 一并恢复到舞台！
+        stage.ActivateGroup(clusters[0].primaryKey, false);
+        CHECK(stage.IsActive(L"word") && stage.IsActive(L"chrome") && !stage.IsActive(L"vscode"));
+    }
+
+    // 3) Item 5: 程序坞图标「点击打开 / 再点收起」状态机（含多窗口仅 1 个未最小化前台窗场景）
+    {
+        std::vector<dock_sync::AppWindowCandidate> wins = {
+            {0x1001, L"文档1 - Word", L"OpusApp", false, true},
+            {0x1002, L"文档2 - Word", L"OpusApp", true, false},
+        };
+        const auto decCollapse =
+            dock_sync::SelectAppClickDecision(wins, false, false, 0, L"", 0x1001, false, true);
+        CHECK(decCollapse.action == dock_sync::AppClickAction::MinimizeHwnd);
+        CHECK(decCollapse.targetHwnd == 0x1001);
+
+        wins[0].isMinimized = true;
+        wins[0].isForeground = false;
+        const auto decOpen =
+            dock_sync::SelectAppClickDecision(wins, false, false, 0, L"", 0x2000, false, true);
+        CHECK(decOpen.action == dock_sync::AppClickAction::ActivateHwnd);
+        CHECK(decOpen.targetHwnd == 0x1001);
+    }
+
+    // 4) Items 3, 12, 20, 22, 24: 小组件三档尺寸、左侧负坐标副屏持久化、Finder 个性化配置与一键恢复默认
+    {
+        const auto dSmall = widget_layout::DimensionsForType(L"weather", L"small");
+        const auto dMed = widget_layout::DimensionsForType(L"weather", L"medium");
+        const auto dLarge = widget_layout::DimensionsForType(L"weather", L"large");
+        CHECK(dSmall.width < dMed.width && dMed.width < dLarge.width);
+        CHECK(dSmall.height <= dMed.height && dMed.height < dLarge.height);
+
+        DockConfig cfg = DockConfig::ResetToDefault();
+        CHECK(!cfg.widgets.empty());
+        cfg.widgets[0].size = L"large";
+        cfg.widgets[0].x = -1640.0f;
+        cfg.widgets[0].y = -120.0f;
+        cfg.widgets[0].monitorId = L"\\\\.\\DISPLAY2";
+        cfg.menuBarBlurRadius = 34.0f;
+        cfg.menuBarTextColorMode = L"dark";
+        cfg.menuBarCustomTextColor = L"#1D1D1F";
+        cfg.menuBarBorderOpacity = 0.72f;
+        cfg.launchAtLogin = true;
+        cfg.launchAtLoginConfigured = true;
+        DesktopBoxConfig box;
+        box.id = L"box_left_mon";
+        box.title = L"副屏收纳筐";
+        box.x = -1420.0f;
+        box.y = 64.0f;
+        box.monitorId = L"\\\\.\\DISPLAY2";
+        cfg.desktopBoxes.push_back(box);
+        CHECK(cfg.Save());
+
+        const DockConfig loaded = DockConfig::LoadOrCreateDefault();
+        CHECK(!loaded.widgets.empty());
+        CHECK(loaded.widgets[0].size == L"large");
+        CHECK(Near(loaded.widgets[0].x, -1640.0f) && Near(loaded.widgets[0].y, -120.0f));
+        CHECK(loaded.widgets[0].monitorId == L"\\\\.\\DISPLAY2");
+        CHECK(Near(loaded.menuBarBlurRadius, 34.0f));
+        CHECK(loaded.menuBarTextColorMode == L"dark");
+        CHECK(loaded.menuBarCustomTextColor == L"#1D1D1F");
+        CHECK(Near(loaded.menuBarBorderOpacity, 0.72f));
+        CHECK(loaded.launchAtLogin && loaded.launchAtLoginConfigured);
+        CHECK(!loaded.desktopBoxes.empty() && Near(loaded.desktopBoxes.back().x, -1420.0f));
+        CHECK(loaded.desktopBoxes.back().monitorId == L"\\\\.\\DISPLAY2");
+
+        const DockConfig resetCfg = DockConfig::ResetToDefault();
+        CHECK(resetCfg.menuBarTextColorMode == L"auto");
+        CHECK(!resetCfg.widgets.empty() && resetCfg.widgets[0].size == L"medium");
+    }
+
+    // 5) Item 21 (图8): 深色星空壁纸与亮白浅色壁纸下的收纳筐/小组件合成亮度对比度判定
+    {
+        // 图8 场景：深色星空壁纸 (lum=0.03) + 浅色系统低不透明度毛玻璃底卡 -> 合成后仍偏暗，必须使用亮白文字防发黑看不清！
+        const float darkWpComp =
+            wallpaper_contrast::ComputeCompositeCardLuminance(0.03f, RgbaColor{240, 245, 255, 255}, 0.18f);
+        CHECK(wallpaper_contrast::ShouldUseLightTextForLuminance(darkWpComp));
+        // 纯白明亮壁纸 (lum=0.92) + 浅色毛玻璃或无底色透明小组件 -> 必须切换高对比深炭灰文字！
+        const float lightWpComp =
+            wallpaper_contrast::ComputeCompositeCardLuminance(0.92f, RgbaColor{246, 249, 255, 255}, 0.42f);
+        CHECK(!wallpaper_contrast::ShouldUseLightTextForLuminance(lightWpComp));
+        const float transparentOnWhite =
+            wallpaper_contrast::ComputeCompositeCardLuminance(0.90f, RgbaColor{255, 255, 255, 0}, 0.0f);
+        CHECK(!wallpaper_contrast::ShouldUseLightTextForLuminance(transparentOnWhite));
+    }
+
+    // 6) Item 23 (图9/图10): QQ 群聊标题 "(8)" 严禁误判为 8 条未读消息
+    {
+        CHECK(notif_layout::ExtractUnreadCountFromText(L"技术研发交流群 (8)", false) == 0);
+        CHECK(notif_layout::ExtractUnreadCountFromText(L"QQ", false) == 0);
+        CHECK(notif_layout::ExtractUnreadCountFromText(L"[3条] 张三: 收到请回复", false) == 3);
+    }
+
+    // 7) 高 DPI 内置矢量图标 (启动台/iPhone镜像/托盘/电源/极简音乐) 图集非零 updateOffset 缩放防丢失回归校验
+    {
+        const auto atlasBase = D2D1::Matrix3x2F::Translation(512.0f, 256.0f);
+        const auto localScale = D2D1::Matrix3x2F::Scale(1.25f, 1.25f);
+        const auto combined = CompositionHost::ComposeLocalTransform(localScale, atlasBase);
+        const auto p0 = combined.TransformPoint(D2D1::Point2F(0.0f, 0.0f));
+        const auto p1 = combined.TransformPoint(D2D1::Point2F(160.0f, 160.0f));
+        CHECK(Near(p0.x, 512.0f) && Near(p0.y, 256.0f));
+        CHECK(Near(p1.x, 512.0f + 200.0f) && Near(p1.y, 256.0f + 200.0f));
+    }
+}
+
+void TestV406DeepAuditAndZeroBorderRegressions() {
+    // 1) Finder 顶部栏与胶囊描边对比度默认 0%，老用户从 v11(<=v4.0.5) 升级自动迁移至 0%，手动调整后持久保留
+    {
+        DockConfig defCfg;
+        CHECK(defCfg.configVersion == 12);
+        CHECK(Near(defCfg.menuBarBorderOpacity, 0.0f));
+
+        const std::wstring cfgPath = DockConfig::ConfigPath();
+        const std::wstring bakPath = cfgPath + L".bak";
+        const std::wstring shadowPath = DockConfig::ShadowBackupPath();
+        DeleteFileW(cfgPath.c_str());
+        DeleteFileW(bakPath.c_str());
+        DeleteFileW(shadowPath.c_str());
+
+        const std::string v11Legacy =
+            "{\n"
+            "  \"configVersion\": 11,\n"
+            "  \"menuBarBorderOpacity\": 0.45,\n"
+            "  \"quickNote\": \"BorderUpgradeCheck\"\n"
+            "}\n";
+        {
+            std::filesystem::create_directories(std::filesystem::path(cfgPath).parent_path());
+            std::ofstream ofs(std::filesystem::path(cfgPath), std::ios::binary | std::ios::trunc);
+            ofs.write(v11Legacy.data(), static_cast<std::streamsize>(v11Legacy.size()));
+        }
+        DockConfig upgraded = DockConfig::LoadOrCreateDefault();
+        CHECK(upgraded.configVersion == 12);
+        CHECK(Near(upgraded.menuBarBorderOpacity, 0.0f));
+        CHECK(upgraded.quickNote == L"BorderUpgradeCheck");
+
+        // 升级为 v12 后若用户主动将描边调回 65%，重载必须完整保留，不得再次强制清零
+        upgraded.menuBarBorderOpacity = 0.65f;
+        CHECK(upgraded.Save());
+        const DockConfig kept = DockConfig::LoadOrCreateDefault();
+        CHECK(kept.configVersion == 12);
+        CHECK(Near(kept.menuBarBorderOpacity, 0.65f));
+    }
+
+    // 2) P0-10: CompatRules 拼多多规则彻底剔除微信 4.x，不再误杀微信恢复动画
+    {
+        const std::wstring rulePath = CompatRules::RulesFilePath();
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(rulePath), ec);
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+
+        const auto wx = CompatRules::Evaluate(L"weixin.exe", L"Qt51514QWindowIcon", L"wechat");
+        CHECK(wx.matched);
+        CHECK(!wx.bypassGenieRestore);
+        CHECK(!wx.bypassGenieMinimize);
+
+        const auto pdd = CompatRules::Evaluate(L"pddworkbench.exe", L"Qt51514QWindowIcon", L"pddworkbench");
+        CHECK(pdd.matched);
+        CHECK(pdd.bypassGenieRestore);
+    }
+
+    // 3) P0-13: UpdateChecker 下载源白名单强校验 + CNG ECDSA P-256 验签拒绝篡改
+    {
+        CHECK(UpdateChecker::IsAllowedDownloadUrl(L"https://macdock-win.pages.dev/downloads/MacDock-Setup-4.0.6-x64.exe"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(L"http://macdock-win.pages.dev/downloads/MacDock-Setup.exe"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(L"https://evil.example.com/MacDock-Setup.exe"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(L"https://macdock-win.pages.dev.evil.com/MacDock-Setup.exe"));
+
+        const uint8_t zeroKey[32]{};
+        CHECK(!UpdateChecker::VerifyManifestSignatureP256("v=4.0.6", L"AAAA", zeroKey, zeroKey));
+        CHECK(!UpdateChecker::VerifyManifestSignatureP256("v=4.0.6", L"", zeroKey, zeroKey));
+    }
+
+    // 4) 模块1: AndroidMirrorLogic 过滤 VPN tap0/tun0/wg0 虚拟网卡，准确提取 wlan0 局域网 IP
+    {
+        const std::string routeOut =
+            "default via 10.0.0.1 dev tap0\n"
+            "10.8.0.0/24 dev tun0 proto kernel scope link src 10.8.0.2\n"
+            "172.16.0.0/24 dev wg0 proto kernel scope link src 172.16.0.5\n"
+            "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.88\n";
+        CHECK(android_mirror::ExtractAndroidIpv4FromRoute(routeOut) == L"192.168.1.88");
+    }
+
+    // 5) 模块7: 通知静默黑名单 token 边界防误杀 ("QQ" 不误杀 QQMusic / QQBrowser / 含 qq 路径) + 静默时段手动解除
+    {
+        const std::vector<std::wstring> muted = {L"QQ"};
+        CHECK(notif_layout::MatchesMutedNotificationApp(L"QQ", L"", L"", muted));
+        CHECK(notif_layout::MatchesMutedNotificationApp(L"腾讯QQ", L"qq", L"C:\\Program Files\\Tencent\\QQ\\QQ.exe",
+                                                        muted));
+        CHECK(!notif_layout::MatchesMutedNotificationApp(L"QQ音乐", L"qqmusic", L"D:\\QQMusic\\QQMusic.exe", muted));
+        CHECK(!notif_layout::MatchesMutedNotificationApp(L"QQ浏览器", L"qqbrowser", L"D:\\QQBrowser\\QQBrowser.exe",
+                                                         muted));
+        CHECK(!notif_layout::MatchesMutedNotificationApp(L"Notion", L"notion", L"C:\\Users\\qq\\Desktop\\Notion.exe",
+                                                         muted));
+
+        const auto quietOn = notif_layout::EvaluateNotificationSilence(
+            L"微信", L"wechat", L"", {}, false, true, 22 * 60, 8 * 60, 23 * 60, false);
+        CHECK(quietOn.quietHoursActive && quietOn.suppressBanner);
+
+        const auto quietOverridden = notif_layout::EvaluateNotificationSilence(
+            L"微信", L"wechat", L"", {}, false, true, 22 * 60, 8 * 60, 23 * 60, true);
+        CHECK(!quietOverridden.quietHoursActive && !quietOverridden.suppressBanner);
+    }
+
+    // 6) 模块6: WCAG 0.179f 亮度阈值 + 滞回防闪烁 + sRGB 合成精确校验
+    {
+        CHECK(wallpaper_contrast::ShouldUseLightTextForLuminance(0.10f));
+        CHECK(!wallpaper_contrast::ShouldUseLightTextForLuminance(0.30f));
+        // 滞回区间 [0.149, 0.209] 内维持上次极性防反复跳变
+        CHECK(wallpaper_contrast::ShouldUseLightTextForLuminanceWithHysteresis(0.195f, true));
+        CHECK(!wallpaper_contrast::ShouldUseLightTextForLuminanceWithHysteresis(0.165f, false));
+    }
+
+    // 7) 模块6: DesktopFileOps 路径拼接、递归自保护与安全移动校验
+    {
+        CHECK(desktop_file_ops::JoinPathSafe(L"C:\\", L"a.txt") == L"C:\\a.txt");
+        CHECK(desktop_file_ops::JoinPathSafe(L"D:\\Box", L"a.txt") == L"D:\\Box\\a.txt");
+        CHECK(desktop_file_ops::IsSameOrSubPath(L"D:\\Box", L"D:\\Box\\Sub\\file.txt"));
+        CHECK(!desktop_file_ops::IsSameOrSubPath(L"D:\\Box", L"D:\\Box2\\file.txt"));
+
+        const std::wstring tmpBase = g_sandboxDir + L"\\fileops_test";
+        const std::wstring srcDir = tmpBase + L"\\src";
+        const std::wstring dstDir = tmpBase + L"\\dst";
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(srcDir), ec);
+        std::filesystem::create_directories(std::filesystem::path(dstDir), ec);
+        const std::wstring srcFile = srcDir + L"\\sample.txt";
+        const std::wstring dstFile = dstDir + L"\\sample.txt";
+        {
+            std::ofstream ofs(std::filesystem::path(srcFile), std::ios::binary | std::ios::trunc);
+            ofs << "hello_macdock_safe_move";
+        }
+        CHECK(desktop_file_ops::MovePathSafe(srcFile, dstFile));
+        CHECK(!desktop_file_ops::PathExistsAny(srcFile));
+        CHECK(desktop_file_ops::PathExistsAny(dstFile));
+        CHECK(!desktop_file_ops::MovePathSafe(dstDir, dstDir + L"\\child"));
+    }
+
+    // 8) 模块8: IslandIpc 双向 NDJSON 帧构造与特殊字符转义校验
+    {
+        const std::string evt = island_ipc::BuildLiveEventFrame(
+            7, L"wechat", L"wechat", L"微信", L"C:\\Weixin\\Weixin.exe", L"张三 \"A\"", L"第一行\n第二行", 0x1234);
+        CHECK(!evt.empty() && evt.back() == '\n');
+        CHECK(evt.find("\"t\":\"evt\"") != std::string::npos);
+        CHECK(evt.find("\\\"A\\\"") != std::string::npos);
+        CHECK(evt.find("\\n") != std::string::npos);
+
+        const std::string gm = island_ipc::BuildGameModeFrame(true);
+        CHECK(gm == "{\"t\":\"game\",\"v\":true}\n");
+        const std::string cfgB = island_ipc::BuildConfigSetBoolFrame(L"islandAutoCollapse", false);
+        CHECK(cfgB == "{\"t\":\"cfg_b\",\"k\":\"islandAutoCollapse\",\"v\":false}\n");
+        const std::string cfgS = island_ipc::BuildConfigSetStrFrame(L"islandStyle", L"notch");
+        CHECK(cfgS == "{\"t\":\"cfg_s\",\"k\":\"islandStyle\",\"v\":\"notch\"}\n");
+    }
+
+    // 9) 模块8: WeatherService 独立城市义乌/昆山命中 + 朝阳区防漂移至辽宁朝阳
+    {
+        WeatherCityMatch m{};
+        CHECK(WeatherService::LookupBuiltInCity(L"义乌", m) && m.displayName == L"义乌");
+        CHECK(WeatherService::LookupBuiltInCity(L"昆山", m) && m.displayName == L"昆山");
+        CHECK(!WeatherService::LookupBuiltInCity(L"朝阳区", m) || m.province != L"辽宁");
+    }
+
+    // 10) 模块9: Log 5MB 轮转与启动归档 .1 + FileIndexEngine 墓碑压缩回收校验
+    {
+        const std::wstring logDir = g_sandboxDir + L"\\log_rot_test";
+        Log::Init(logDir);
+        Log::Write(L"first session log line");
+        Log::Shutdown();
+        CHECK(GetFileAttributesW((logDir + L"\\macdock.log").c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        // 再次初始化时旧非空日志自动轮转为 macdock.log.1
+        Log::Init(logDir);
+        Log::Write(L"second session log line");
+        Log::Shutdown();
+        CHECK(GetFileAttributesW((logDir + L"\\macdock.log.1").c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+    {
+        const std::wstring idxDir = g_sandboxDir + L"\\file_idx_compact_test";
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(idxDir), ec);
+        {
+            std::ofstream f1(std::filesystem::path(idxDir + L"\\keep_me_alpha.txt"));
+            f1 << "keep";
+            std::ofstream f2(std::filesystem::path(idxDir + L"\\drop_me_beta.txt"));
+            f2 << "drop";
+        }
+        FileIndexEngine eng;
+        eng.StartSingleDirectoryForTesting(idxDir);
+        for (int i = 0; i < 60 && !eng.Stats().ready; ++i) Sleep(25);
+        CHECK(eng.Stats().ready);
+        DeleteFileW((idxDir + L"\\drop_me_beta.txt").c_str());
+        for (int i = 0; i < 40; ++i) {
+            if (eng.SearchSync(L"drop_me_beta", file_search_logic::FileCategory::All, 10).empty()) break;
+            Sleep(30);
+        }
+        const size_t reclaimed = eng.CompactForTesting();
+        CHECK(reclaimed >= 1);
+        const auto aliveHits = eng.SearchSync(L"keep_me_alpha", file_search_logic::FileCategory::All, 10);
+        CHECK(!aliveHits.empty());
+        eng.Shutdown();
+    }
+}
+
+void TestDoubaoAntiFreezeRegressions() {
+    // 1) 豆包 / 豆包工作均强制走原生单实例重拉起，严禁掉入 Stage B2 跨进程强显隐藏 Chrome_WidgetWin_1 诱发白屏卡死
+    CHECK(tray_wake::IsElectronSingleInstanceRelaunchPreferred(L"Doubao.exe", L""));
+    CHECK(tray_wake::IsElectronSingleInstanceRelaunchPreferred(L"DoubaoWork.exe", L""));
+    CHECK(tray_wake::IsElectronSingleInstanceRelaunchPreferred(L"doubaolauncher.exe", L""));
+    CHECK(tray_wake::IsElectronSingleInstanceRelaunchPreferred(L"", L"doubao"));
+    CHECK(tray_wake::IsElectronSingleInstanceRelaunchPreferred(L"", L"doubaowork"));
+    CHECK(tray_wake::ShouldSkipDirectHiddenWindowShow(L"Doubao.exe", L"doubao",
+                                                      L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\app\\Doubao.exe"));
+    CHECK(tray_wake::ShouldSkipDirectHiddenWindowShow(L"DoubaoWork.exe", L"doubaowork",
+                                                      L"C:\\Users\\A\\AppData\\Local\\DoubaoWork\\Application\\app\\DoubaoWork.exe"));
+
+    // 2) 架构级封杀 Chromium 壳窗类名 & 现代 GPU 窗口跨进程 AttachThreadInput 死锁防线
+    CHECK(tray_wake::IsChromiumWidgetWindowClass(L"Chrome_WidgetWin_0"));
+    CHECK(tray_wake::IsChromiumWidgetWindowClass(L"Chrome_WidgetWin_1"));
+    CHECK(tray_wake::IsChromiumWidgetWindowClass(L"Chrome_WidgetWin_2"));
+    CHECK(!tray_wake::IsChromiumWidgetWindowClass(L"CabinetWClass"));
+
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"Chrome_WidgetWin_1"));
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"Chrome_WidgetWin_0"));
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"ApplicationFrameWindow"));
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"Qt51514QWindowIcon"));
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"mmui::MainWindow"));
+    CHECK(tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"OpusApp"));
+    CHECK(!tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"Notepad"));
+    CHECK(!tray_wake::IsUnsafeForCrossProcessAttachInputClass(L"CabinetWClass"));
+
+    // 3) 字节双层引导器路径规范化（内层 app/<ver> 子目录自动回指外层单实例启动器，外层自身幂等不变）
+    CHECK(tray_wake::NormalizeDoubaoLauncherExePath(
+              L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\app\\Doubao.exe") ==
+          L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe");
+    CHECK(tray_wake::NormalizeDoubaoLauncherExePath(
+              L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\1.48.2\\Doubao.exe") ==
+          L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe");
+    CHECK(tray_wake::NormalizeDoubaoLauncherExePath(
+              L"C:\\Users\\A\\AppData\\Local\\DoubaoWork\\Application\\app\\DoubaoWork.exe") ==
+          L"C:\\Users\\A\\AppData\\Local\\DoubaoWork\\Application\\DoubaoWork.exe");
+    CHECK(tray_wake::NormalizeDoubaoLauncherExePath(
+              L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe") ==
+          L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe");
+
+    // 4) AppResolver 规范键识别：外层/内层 Doubao 归并到同一图标，DoubaoWork 独立区分，不误吞 DoubaoLinkRouter
+    CHECK(AppResolver::CanonicalAppKey(L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe") == L"doubao");
+    CHECK(AppResolver::CanonicalAppKey(L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\app\\Doubao.exe") == L"doubao");
+    CHECK(AppResolver::CanonicalAppKey(L"豆包") == L"doubao");
+    CHECK(AppResolver::CanonicalAppKey(L"C:\\Users\\A\\AppData\\Local\\DoubaoWork\\Application\\app\\DoubaoWork.exe") == L"doubaowork");
+    CHECK(AppResolver::CanonicalAppKey(L"豆包工作") == L"doubaowork");
+    CHECK(AppResolver::CanonicalAppKey(L"C:\\Users\\A\\AppData\\Local\\DoubaoLinkRouter\\bin\\2.39.25\\DoubaoLinkRouter.exe").empty());
+
+    const auto pinnedDoubao = AppResolver::ResolveConfigTarget(
+        L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\Doubao.exe", L"豆包");
+    CHECK(AppResolver::Matches(pinnedDoubao,
+                               L"C:\\Users\\A\\AppData\\Local\\Doubao\\Application\\app\\Doubao.exe",
+                               L"", L"豆包"));
+    CHECK(!AppResolver::Matches(pinnedDoubao,
+                                L"C:\\Users\\A\\AppData\\Local\\DoubaoWork\\Application\\app\\DoubaoWork.exe",
+                                L"", L"豆包工作"));
+
+    // 5) CompatRules 内置 doubao_desktop 双绕过保护 + schemaVersion=4 -> 5 老配置无损迁移
+    {
+        const std::wstring rulePath = CompatRules::RulesFilePath();
+        {
+            std::ofstream ofs(std::filesystem::path(rulePath), std::ios::binary | std::ios::trunc);
+            ofs << R"({"schemaVersion":4,"rules":[{"id":"qq_tim","exeNames":["qq.exe"],"windowClasses":[],"appKeys":["qq"],"bypassGenieMinimize":true,"bypassGenieRestore":true}]})";
+        }
+        CompatRules::ResetForTesting();
+        CompatRules::EnsureLoaded(true);
+
+        const auto db = CompatRules::Evaluate(L"Doubao.exe", L"Chrome_WidgetWin_1", L"");
+        CHECK(db.matched);
+        CHECK(db.bypassGenieMinimize);
+        CHECK(db.bypassGenieRestore);
+
+        const auto dbw = CompatRules::Evaluate(L"DoubaoWork.exe", L"Chrome_WidgetWin_1", L"");
+        CHECK(dbw.matched);
+        CHECK(dbw.bypassGenieMinimize);
+        CHECK(dbw.bypassGenieRestore);
+
+        std::ifstream ifs(std::filesystem::path(rulePath), std::ios::binary);
+        const std::string migrated((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(migrated.find("\"schemaVersion\":7") != std::string::npos);
+        CHECK(migrated.find("\"doubao_desktop\"") != std::string::npos);
+        CHECK(migrated.find("\"lol_client\"") != std::string::npos);
+        CHECK(migrated.find("\"wegame_client\"") != std::string::npos);
+    }
+}
+
+void TestV407TwentyOneItemsAndProactiveAuditRegressions() {
+    // 1) 【4】【20】最大化浏览器进入 F11 / HTML5 视频全屏（保留 WS_MAXIMIZE 样式位）精准识别
+    {
+        const RECT monRc{0, 0, 2560, 1440};
+        const RECT reservedWorkRc{0, 28, 2560, 1368};  // 开启顶部 Finder 栏与底部 Dock 工作区预留
+
+        // 常态最大化浏览器（视觉边界贴合 reservedWorkRc，rawWinRc 外扩 8px）-> 非全屏
+        const RECT normalVisual{0, 28, 2560, 1368};
+        const RECT normalRaw{-8, 20, 2568, 1376};
+        CHECK(!workarea_logic::IsMaximizedWindowActuallyFullscreen(
+            true, true, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, normalVisual, normalRaw, monRc, reservedWorkRc));
+
+        // Edge 在最大化态按 F11 或点击 B 站网页全屏（WS_MAXIMIZE 未清除，但铺满整个物理显示器 monRc）-> 真全屏！
+        const RECT f11FullRc{0, 0, 2560, 1440};
+        CHECK(workarea_logic::IsMaximizedWindowActuallyFullscreen(
+            true, true, WS_POPUP | WS_VISIBLE | WS_MAXIMIZE, f11FullRc, f11FullRc, monRc, reservedWorkRc));
+
+        // 无工作区预留（rcWork == rcMonitor）时：浏览器剥离了 WS_CAPTION 且 rawWinRc 零外扩铺满 -> 真全屏；普通带边框最大化软件 -> 非全屏
+        CHECK(workarea_logic::IsMaximizedWindowActuallyFullscreen(
+            true, true, WS_POPUP | WS_VISIBLE | WS_MAXIMIZE, f11FullRc, f11FullRc, monRc, monRc));
+        CHECK(!workarea_logic::IsMaximizedWindowActuallyFullscreen(
+            true, true, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, f11FullRc, RECT{-8, -8, 2568, 1448}, monRc, monRc));
+        CHECK(!workarea_logic::IsMaximizedWindowActuallyFullscreen(
+            true, false, WS_POPUP | WS_VISIBLE | WS_MAXIMIZE, f11FullRc, f11FullRc, monRc, monRc));
+    }
+
+    // 2) 【5】临时显示原生任务栏时，裁剪程序坞输入窗重叠矩形，彻底放行鼠标穿透给原生任务栏
+    {
+        RECT dockBottom{680, 1004, 1240, 1080};
+        const RECT taskbarBottom{0, 1032, 1920, 1080};
+        CHECK(workarea_logic::ClipDockInputRectAgainstNativeTaskbar(dockBottom, taskbarBottom));
+        CHECK(dockBottom.left == 680 && dockBottom.right == 1240);
+        CHECK(dockBottom.top == 1004 && dockBottom.bottom == 1032);
+
+        // 完全被任务栏覆盖时返回 false（无剩余可交互区，隐藏输入窗防残留拦截）
+        RECT tinyDock{700, 1040, 1220, 1080};
+        CHECK(!workarea_logic::ClipDockInputRectAgainstNativeTaskbar(tinyDock, taskbarBottom));
+
+        // 左侧竖向任务栏裁剪左侧程序坞重叠区
+        RECT dockLeft{0, 300, 84, 780};
+        const RECT taskbarLeft{0, 0, 62, 1080};
+        CHECK(workarea_logic::ClipDockInputRectAgainstNativeTaskbar(dockLeft, taskbarLeft));
+        CHECK(dockLeft.left == 62 && dockLeft.right == 84);
+    }
+
+    // 3) 【19-B】内置截图遮罩的 IM / 截图进程识别
+    {
+        CHECK(workarea_logic::IsImWithBuiltinScreenshotProcessName(L"C:\\Program Files\\Tencent\\Weixin\\Weixin.exe"));
+        CHECK(workarea_logic::IsImWithBuiltinScreenshotProcessName(L"QQ.exe"));
+        CHECK(workarea_logic::IsImWithBuiltinScreenshotProcessName(L"DingTalk.exe"));
+        CHECK(!workarea_logic::IsImWithBuiltinScreenshotProcessName(L"notepad.exe"));
+    }
+
+    // 4) 【6】【7】【8】【16】【17】【19-A】现代 GPU 自绘隐藏窗禁裸 SW_SHOW、千牛双进程同账号去重、MuMu 多开器独立身份与规则校验
+    {
+        // v2rayN (Avalonia / WPF) / WeGame (CefTopWindow) / 千牛 (Chrome_WidgetWin_1 / TaoWindowClass) / MuMu (Qt) 严禁裸 SW_SHOW 黑屏
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"AvaloniaWindow"));
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"HwndWrapper[v2rayN;;12345]"));
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"Chrome_WidgetWin_1"));
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"CefTopWindow"));
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"Qt51514QWindowIcon"));
+        CHECK(tray_wake::IsModernGpuManagedHiddenWindowClass(L"TaoWindowClass"));
+        CHECK(!tray_wake::IsModernGpuManagedHiddenWindowClass(L"WeChatMainWndForPC"));
+
+        // H.NotifyIcon (v2rayN 7.x Avalonia) 精确命中 0x0401 托盘协议且允许双击 Phase 2 回退
+        const auto hSpec = tray_wake::ClassifyTrayCallbackWindow(L"H.NotifyIcon_1234", L"", false);
+        CHECK(hSpec.protocol == tray_wake::TrayWakeProtocol::HNotifyIconTray);
+        CHECK(hSpec.callbackMsg == 0x0401u);
+        CHECK(hSpec.allowPhase2Fallback);
+
+        // 千牛 2 个账号（每个账号同时运行 AliWorkbench.exe + AliIM.exe）必须归一化为相同 <店铺>:<子账号>，仅出 2 个图标而非 4 个！
+        const std::wstring qn1Wb = tray_wake::ExtractQianniuAccountKey(L"千牛工作台 - 运动户外旗舰店:客服小王");
+        const std::wstring qn1Im = tray_wake::ExtractQianniuAccountKey(L"阿里旺旺 - 运动户外旗舰店:客服小王");
+        const std::wstring qn2Wb = tray_wake::ExtractQianniuAccountKey(L"运动专营店:客服小李 - 千牛工作台");
+        CHECK(!qn1Wb.empty());
+        CHECK(qn1Wb == qn1Im);
+        CHECK(qn1Wb != qn2Wb);
+
+        // MuMuMultiPlayer.exe（多开器）与同目录 MuMuPlayer.exe（模拟器本体）互为独立主程序，绝不可误合并
+        CHECK(tray_wake::IsIndependentSiblingMainExeInSameDir(L"mumumultiplayer.exe", L"mumuplayer.exe"));
+        CHECK(!tray_wake::IsIndependentSiblingMainExeInSameDir(L"aliworkbench.exe", L"aliim.exe"));
+
+        // LOL 客户端双绕过 Genie 且优先 SC_RESTORE；WeGame 保持最小化 Genie 接管并绕过恢复 Genie + 优先 SC_RESTORE
+        const auto lolRule = CompatRules::Evaluate(L"LeagueClientUx.exe", L"RCLIENT", L"");
+        CHECK(lolRule.matched && lolRule.bypassGenieMinimize && lolRule.bypassGenieRestore && lolRule.preferScRestore);
+        const auto wgRule = CompatRules::Evaluate(L"wegame.exe", L"CefTopWindow", L"wegame");
+        CHECK(wgRule.matched && wgRule.bypassGenieMinimize && wgRule.bypassGenieRestore && wgRule.preferScRestore);
+    }
+
+    // 5) 【3】桌面文件收纳筐多显示器边缘 0px 贴边磁吸、16px 安全边距磁吸与相邻收纳筐等距吸附
+    {
+        // 副屏负坐标（-1920..0）：拖近左边缘 6px 时自动 0px 贴齐屏幕左边缘 -1920
+        float x1 = -1914.0f, y1 = 120.0f;
+        CHECK(desktop_box_logic::SnapBoxMovePositionInWorkArea(
+            x1, y1, 280.0f, 220.0f, -1920.0f, 0.0f, 0.0f, 1040.0f, {}));
+        CHECK(std::fabs(x1 - (-1920.0f)) < 0.5f);
+
+        // 主屏拖近顶部菜单栏下方 12px 安全边距（wkT=28 -> 目标 y=40）时自动吸附
+        float x2 = 200.0f, y2 = 45.0f;
+        CHECK(desktop_box_logic::SnapBoxMovePositionInWorkArea(
+            x2, y2, 280.0f, 220.0f, 0.0f, 28.0f, 1920.0f, 1080.0f, {}));
+        CHECK(std::fabs(y2 - 40.0f) < 0.5f);
+
+        // 靠近相邻收纳筐右侧 12px 间距（邻居 right=320 -> 目标 x=332）时自动等距对齐
+        std::vector<desktop_box_logic::BoxRectDip> others = {{40.0f, 60.0f, 280.0f, 220.0f}};
+        float x3 = 338.0f, y3 = 63.0f;
+        CHECK(desktop_box_logic::SnapBoxMovePositionInWorkArea(
+            x3, y3, 280.0f, 220.0f, 0.0f, 28.0f, 1920.0f, 1080.0f, others));
+        CHECK(std::fabs(x3 - 332.0f) < 0.5f);
+        CHECK(std::fabs(y3 - 60.0f) < 0.5f);
+    }
+
+    // 6) 【18】灵动岛音乐红心收藏：播放器识别与底栏红心按钮 vs 左侧歌单名称精准区分
+    {
+        CHECK(music_favorite::IdentifyMusicPlayerKind(L"cloudmusic.exe") ==
+              music_favorite::MusicPlayerKind::NetEaseCloudMusic);
+        CHECK(music_favorite::IdentifyMusicPlayerKind(L"QQMusic.exe") ==
+              music_favorite::MusicPlayerKind::QQMusic);
+        const RECT winRc{100, 100, 1180, 820};
+        const RECT bottomHeartRc{260, 760, 292, 792};
+        const RECT sidebarListRc{120, 320, 280, 356};
+        bool likedNow = false;
+        CHECK(music_favorite::IsMusicPlayerHeartControlCandidate(L"喜欢", L"btnLike", bottomHeartRc, winRc, &likedNow));
+        CHECK(!likedNow);
+        CHECK(music_favorite::IsMusicPlayerHeartControlCandidate(L"取消喜欢", L"", bottomHeartRc, winRc, &likedNow));
+        CHECK(likedNow);
+        CHECK(!music_favorite::IsMusicPlayerHeartControlCandidate(L"我喜欢的音乐", L"", bottomHeartRc, winRc));
+        CHECK(!music_favorite::IsMusicPlayerHeartControlCandidate(L"喜欢", L"", sidebarListRc, winRc));
+        CHECK(!music_favorite::IsMusicPlayerHeartControlCandidate(L"Liked Songs", L"", bottomHeartRc, winRc));
+    }
+
+    // 7) 【19-C】LRC 缓存时长回填提取与 AdaptiveTimelineTracker 外部位置无缝重锚定
+    {
+        std::vector<universal_lyrics::SyncedLyricLine> parsed;
+        const double dur = universal_lyrics::ExtractCachedDurationMetaFromLrc(
+            L"[macdock_duration:238.45]\n[00:01.00]第一句歌词\n", parsed);
+        CHECK(std::fabs(dur - 238.45) < 0.01);
+
+        universal_lyrics::AdaptiveTimelineTracker tracker;
+        const auto t0 = std::chrono::steady_clock::now();
+        tracker.SyncExternal(L"晴天|周杰伦", true, 12.0, 269.0, t0);
+        // 快进跳变 -> SyncExternal 立即重校准不滞后
+        tracker.SyncExternal(L"晴天|周杰伦", true, 48.5, 269.0, t0 + std::chrono::milliseconds(1000));
+        const double interp = tracker.InterpolateNow(true, 269.0, t0 + std::chrono::milliseconds(1500));
+        CHECK(std::fabs(interp - 49.0) < 0.08);
+    }
+
+    // 8) 【11】Finder 顶部菜单栏时间日期自定义格式与秒级轻量定时器判定
+    {
+        SYSTEMTIME st{};
+        st.wYear = 2026;
+        st.wMonth = 12;
+        st.wDay = 10;
+        st.wDayOfWeek = 4;  // 周四
+        st.wHour = 22;
+        st.wMinute = 5;
+        st.wSecond = 9;
+
+        menu_clock::MenuBarClockOptions defOpt;
+        CHECK(menu_clock::FormatMenuBarClock(st, defOpt, false) == L"12月10日 周四 22:05");
+        CHECK(menu_clock::FormatMenuBarClock(st, defOpt, true) == L"22:05");
+        CHECK(!menu_clock::NeedsFastSecondTimer(defOpt));
+
+        menu_clock::MenuBarClockOptions twelveSecOpt;
+        twelveSecOpt.dateStyle = L"ymd_cn";
+        twelveSecOpt.weekdayStyle = L"xingqi";
+        twelveSecOpt.use24Hour = false;
+        twelveSecOpt.amPmStyle = L"cn";
+        twelveSecOpt.showSeconds = true;
+        CHECK(menu_clock::FormatMenuBarClock(st, twelveSecOpt, false) == L"2026年12月10日 星期四 下午 10:05:09");
+        CHECK(menu_clock::FormatMenuBarClock(st, twelveSecOpt, true) == L"10:05");
+        CHECK(menu_clock::NeedsFastSecondTimer(twelveSecOpt));
+
+        menu_clock::MenuBarClockOptions enOpt;
+        enOpt.dateStyle = L"slash";
+        enOpt.weekdayStyle = L"en_short";
+        enOpt.use24Hour = false;
+        enOpt.amPmStyle = L"en";
+        CHECK(menu_clock::FormatMenuBarClock(st, enOpt, false) == L"12/10 Thu 10:05 PM");
+
+        menu_clock::MenuBarClockOptions customOpt;
+        customOpt.customFormat = L"yyyy-MM-dd HH:mm:ss ddd";
+        CHECK(menu_clock::FormatMenuBarClock(st, customOpt, false) == L"2026-12-10 22:05:09 周四");
+        CHECK(menu_clock::NeedsFastSecondTimer(customOpt));
+
+        // 单引号转义字面量 's' 不应误触发秒级定时器
+        customOpt.customFormat = L"HH:mm 'hrs'";
+        CHECK(menu_clock::FormatMenuBarClock(st, customOpt, false) == L"22:05 hrs");
+        CHECK(!menu_clock::NeedsFastSecondTimer(customOpt));
+    }
+
+    // 9) 【12】手机镜像电脑物理键盘 UHID / SDK 命令行生成与安全 ASCII 免剪贴板编码 + 配置持久化往返
+    {
+        CHECK(android_mirror::IsUhidProbeSupported("UHID_OK\r\n"));
+        CHECK(!android_mirror::IsUhidProbeSupported("Permission denied"));
+
+        const std::wstring uhidCmd = android_mirror::BuildScrcpyCommandLine(
+            L"D:\\MacDock\\tools\\AndroidMirror\\scrcpy.exe", L"ABC123", L"quality", false, false,
+            L"安卓手机镜像", L"uhid", true);
+        CHECK(uhidCmd.find(L"--keyboard=uhid --mouse=sdk") != std::wstring::npos);
+
+        const std::wstring fallbackCmd = android_mirror::BuildScrcpyCommandLine(
+            L"D:\\MacDock\\tools\\AndroidMirror\\scrcpy.exe", L"ABC123", L"quality", false, false,
+            L"安卓手机镜像", L"uhid", false);
+        CHECK(fallbackCmd.find(L"--keyboard=sdk") != std::wstring::npos);
+
+        std::wstring enc;
+        CHECK(android_mirror::TryEncodeSafeAdbAsciiText(L"Hello MacDock 2026", enc));
+        CHECK(enc == L"Hello%sMacDock%s2026");
+        CHECK(!android_mirror::TryEncodeSafeAdbAsciiText(L"你好世界", enc));
+        CHECK(!android_mirror::TryEncodeSafeAdbAsciiText(L"rm -rf; echo $PATH", enc));
+
+        DockConfig cfg = DockConfig::LoadOrCreateDefault();
+        cfg.menuBarClockDateStyle = L"iso";
+        cfg.menuBarClockWeekdayStyle = L"xingqi";
+        cfg.menuBarClockUse24Hour = false;
+        cfg.menuBarClockAmPmStyle = L"cn_period";
+        cfg.menuBarClockShowSeconds = true;
+        cfg.menuBarClockCustomFormat = L"yyyy/MM/dd HH:mm:ss";
+        cfg.androidKeyboardMode = L"sdk";
+        CHECK(cfg.Save());
+
+        const DockConfig loaded = DockConfig::LoadOrCreateDefault();
+        CHECK(loaded.menuBarClockDateStyle == L"iso");
+        CHECK(loaded.menuBarClockWeekdayStyle == L"xingqi");
+        CHECK(!loaded.menuBarClockUse24Hour);
+        CHECK(loaded.menuBarClockAmPmStyle == L"cn_period");
+        CHECK(loaded.menuBarClockShowSeconds);
+        CHECK(loaded.menuBarClockCustomFormat == L"yyyy/MM/dd HH:mm:ss");
+        CHECK(loaded.androidKeyboardMode == L"sdk");
+    }
+}
+
+void TestV407FreezeAndInstallerStuckHotfixRegressions() {
+    const RECT monRc{0, 0, 1920, 1080};
+    const RECT pinRc{200, 180, 640, 480};
+    const RECT fullRc{0, 0, 1920, 1080};
+    const RECT spanRc{0, 0, 3840, 1080};
+
+    // 1) Snipaste 贴图/截图工具小浮窗或非置顶窗绝不可误判为全屏截图遮罩锁定程序坞
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, true, false, false, WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        false, false, pinRc, monRc));
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, true, false, false, WS_POPUP, 0,
+        false, false, fullRc, monRc));
+
+    // 2) alpha=0 / 空区域(NULLREGION) / WS_EX_TRANSPARENT 隐藏辅助窗绝不可锁定程序坞
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        true, true, true, true, false, WS_POPUP, WS_EX_TOPMOST,
+        true, false, fullRc, monRc));
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        true, true, true, true, false, WS_POPUP, WS_EX_TOPMOST,
+        false, true, fullRc, monRc));
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        true, true, true, true, false, WS_POPUP, WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+        false, false, fullRc, monRc));
+
+    // 3) 未知非截图进程（如护眼滤镜/Xbox GameBar/Nvidia/Wallpaper 叠层）即使无边框置顶全屏也绝不冻结程序坞
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, false, false, false, WS_POPUP,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, false, false, fullRc, monRc));
+    CHECK(!workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, false, false, false, WS_POPUP,
+        WS_EX_TOPMOST, false, false, spanRc, monRc));
+
+    // 4) 真正的全屏截图遮罩（Snipaste / PixPin / 微信4.x / ScreenClippingHost）正常识别避让
+    CHECK(workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, true, false, false, WS_POPUP, WS_EX_TOPMOST, false, false, fullRc, monRc));
+    CHECK(workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, false, false, true, false, WS_POPUP, WS_EX_TOPMOST | WS_EX_NOACTIVATE, false, false, spanRc, monRc));
+    CHECK(workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        true, false, false, false, false, WS_POPUP, WS_EX_TOPMOST, false, false, fullRc, monRc));
+    CHECK(workarea_logic::ShouldTreatAsLiveScreenshotOverlay(
+        false, true, false, false, false, WS_POPUP, WS_EX_TOPMOST, false, false, fullRc, monRc));
+
+    // 5) 桌面层 Z 序扫描上限与 DWM IPC 预算有严格上界，防止多窗口桌面 UI 线程卡死
+    static_assert(desktop_zorder::kMaxZOrderWalkSteps <= 4096, "Z-order walk cap too high");
+    static_assert(desktop_zorder::kMaxDwmCloakChecksPerWalk <= 64, "DWM cloak budget too high");
+    CHECK(std::min(desktop_zorder::kMaxZOrderWalkSteps, 999999) <= 4096);
+    CHECK(std::min(desktop_zorder::kMaxDwmCloakChecksPerWalk, 999999) <= 64);
+}
+
+void TestV409TaskbarHideToggleRegressions() {
+    using workarea_logic::DecideTaskbarToggleAction;
+    using workarea_logic::TaskbarToggleAction;
+
+    // 1) 非 hide 模式（keep / appbar）点击「隐藏 Windows 原生任务栏」必须切回 hide 模式，绝不空操作
+    CHECK(DecideTaskbarToggleAction(false, false, false) == TaskbarToggleAction::SwitchToHideMode);
+    CHECK(DecideTaskbarToggleAction(false, false, true) == TaskbarToggleAction::SwitchToHideMode);
+
+    // 2) hide 模式且当前已隐藏 -> 临时显示原生任务栏
+    CHECK(DecideTaskbarToggleAction(true, true, false) == TaskbarToggleAction::ShowTemporarily);
+
+    // 3) hide 模式且当前临时显示中（或未隐藏） -> 立即恢复隐藏
+    CHECK(DecideTaskbarToggleAction(true, false, true) == TaskbarToggleAction::ResumeHidden);
+    CHECK(DecideTaskbarToggleAction(true, true, true) == TaskbarToggleAction::ResumeHidden);
+    CHECK(DecideTaskbarToggleAction(true, false, false) == TaskbarToggleAction::ResumeHidden);
+}
+
+void TestUserVideoFeedbackRegressions() {
+    // 1) Win10/11 高权任务栏按钮评分防跨应用误点（WeGame 绝不误命中 Steam，FlClash/Steam 精准匹配）
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\wegame\\wegame.exe", L"wegame.exe", L"wegame", L"wegame",
+              L"steam - 1 个运行中的窗口", L"") == 0);
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\wegame\\wegame.exe", L"wegame.exe", L"wegame", L"wegame",
+              L"wegame - 1 个运行中的窗口", L"") >= 170);
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\steam\\steamwebhelper.exe", L"steamwebhelper.exe", L"steamwebhelper", L"steam",
+              L"wegame - 1 个运行中的窗口", L"") == 0);
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\steam\\steamwebhelper.exe", L"steamwebhelper.exe", L"steamwebhelper", L"steam",
+              L"steam - 1 个运行中的窗口", L"") >= 170);
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\flclash\\flclash.exe", L"flclash.exe", L"flclash", L"flclash",
+              L"flclash", L"") >= 170);
+    CHECK(tray_wake::ScoreTaskbarButtonForElevatedWindow(
+              L"c:\\wegame\\wegame.exe", L"wegame.exe", L"wegame", L"the game awards",
+              L"game", L"") == 0);
+
+    // 2) FlClash 规范应用键归一
+    CHECK(AppResolver::CanonicalAppKey(L"C:\\Program Files\\FlClash\\FlClash.exe") == L"flclash");
+
+    // 3) QQ 音乐内部插件窗 QQMusic_MolePlugIn 与 UI 弹窗「播放队列」严格过滤，真歌名正常解析
+    CHECK(universal_lyrics::IsIdleOrSystemWindowTitle(L"QQMusic_MolePlugIn"));
+    CHECK(universal_lyrics::IsIdleOrSystemWindowTitle(L"QQMusic_DesktopLyric"));
+    CHECK(universal_lyrics::IsIdleOrSystemWindowTitle(L"播放队列"));
+    CHECK(universal_lyrics::IsIdleOrSystemWindowTitle(L"播放列表"));
+    CHECK(universal_lyrics::IsIdleOrSystemWindowTitle(L"WebView_Host"));
+    std::wstring t, a;
+    CHECK(!universal_lyrics::ParsePlayerWindowTitle(L"QQMusic_MolePlugIn", L"qqmusic.exe", t, a));
+    CHECK(!universal_lyrics::ParsePlayerWindowTitle(L"播放队列", L"qqmusic.exe", t, a));
+    CHECK(universal_lyrics::ParsePlayerWindowTitle(L"Wonderful Tonight - Eric Clapton - QQ音乐", L"qqmusic.exe", t, a));
+    CHECK(t == L"Wonderful Tonight" && a == L"Eric Clapton");
+
+    // 4) WeGame 最小化与恢复均绕过跨进程 Genie 动画防止残影冲突
+    const CompatDecision wg = CompatRules::Evaluate(L"wegame.exe", L"CefTopWindow", L"wegame");
+    CHECK(wg.matched && wg.bypassGenieMinimize && wg.bypassGenieRestore && wg.preferScRestore);
+}
+
+void TestV411PolishAndHardening() {
+    // 1) P1-2：Spring 非有限值自愈（NaN / +Inf / -Inf 必须立刻收敛并返回 false，杜绝主循环永久空转）
+    {
+        const SpringParams p = SpringParams::FromResponse(0.32f, 0.85f);
+        Spring s;
+        s.value = std::numeric_limits<float>::quiet_NaN();
+        s.velocity = 10.0f;
+        s.target = 1.5f;
+        CHECK(!s.Step(1.0f / 60.0f, p, 0.001f));
+        CHECK(std::isfinite(s.value) && std::fabs(s.value - 1.5f) < 1e-4f && s.velocity == 0.0f);
+
+        s.value = 0.0f;
+        s.velocity = std::numeric_limits<float>::infinity();
+        s.target = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!s.Step(1.0f / 60.0f, p, 0.001f));
+        CHECK(s.value == 0.0f && s.target == 0.0f && s.velocity == 0.0f);
+
+        s.Snap(std::numeric_limits<float>::quiet_NaN());
+        CHECK(s.value == 0.0f && s.target == 0.0f && s.velocity == 0.0f);
+    }
+
+    // 2) P1-4 + P2-6：macOS HIG 设计令牌、CubicBezier 曲线与「减弱动态效果」开关
+    {
+        static_assert(mac_hig::menu::textSize == 13.0f);
+        static_assert(mac_hig::menu::cornerRadius == 12.0f);
+        CHECK(mac_hig::motion::easeOutStandard.Evaluate(0.0f) == 0.0f);
+        CHECK(mac_hig::motion::easeOutStandard.Evaluate(1.0f) == 1.0f);
+        const float mid = mac_hig::motion::easeOutStandard.Evaluate(0.5f);
+        CHECK(mid > 0.5f && mid < 1.0f);
+
+        mac_hig::a11y::SetTestOverride(1);
+        CHECK(mac_hig::a11y::ReducedMotion());
+        CHECK(mac_hig::motion::TravelScale() == 0.0f);
+        CHECK(mac_hig::motion::ScaleDuration(0.52f, 0.20f) <= 0.20f);
+        mac_hig::a11y::SetTestOverride(0);
+        CHECK(!mac_hig::a11y::ReducedMotion());
+        CHECK(mac_hig::motion::TravelScale() == 1.0f);
+        mac_hig::a11y::SetTestOverride(-1);
+    }
+
+    // 3) P1-1 + P2-5：官方下载源与远程兼容规则路径前缀收紧（拦截任意第三方 GitHub 仓库投毒）
+    {
+        CHECK(UpdateChecker::IsAllowedDownloadUrl(
+            L"https://macdock-win.pages.dev/downloads/MacDock-Setup-4.1.1-x64.exe"));
+        CHECK(UpdateChecker::IsAllowedDownloadUrl(
+            L"https://github.com/wanghcongcong-lulu/MacDock/releases/download/v4.1.1/MacDock-Setup-4.1.1-x64.exe"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(
+            L"https://github.com/attacker/evil/releases/download/v1.0.0/malware.exe"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(
+            L"https://macdock-win.pages.dev/index.html"));
+        CHECK(!UpdateChecker::IsAllowedDownloadUrl(
+            L"https://github.com/wanghcongcong-lulu/MacDock/releases/download/../../evil/a.exe"));
+
+        CHECK(UpdateChecker::IsAllowedCompatRulesUrl(L"https://macdock-win.pages.dev/compat_rules.json"));
+        CHECK(UpdateChecker::IsAllowedCompatRulesUrl(
+            L"https://raw.githubusercontent.com/wanghcongcong-lulu/MacDock/main/website/compat_rules.json"));
+        CHECK(!UpdateChecker::IsAllowedCompatRulesUrl(
+            L"https://raw.githubusercontent.com/attacker/evil/main/compat_rules.json"));
+    }
+
+    // 4) P2-12：灵动岛命名管道入站键名白名单校验
+    {
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"islandAutoLineMode"));
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"islandAutoCollapse"));
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"islandWeChatAlert"));
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"dynamicIslandEnabled"));
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(false, L"islandStyle"));
+        CHECK(island_ipc::HostPipeServer::IsAllowedInboundConfigKey(false, L"wakeTrayApp"));
+        CHECK(!island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"enableGlobalHotkeys"));
+        CHECK(!island_ipc::HostPipeServer::IsAllowedInboundConfigKey(false, L"pinnedApps"));
+        CHECK(!island_ipc::HostPipeServer::IsAllowedInboundConfigKey(true, L"islandStyle"));
+    }
+
+    // 5) P2-11：壁纸 ZIP 解压配额与路径穿越预检
+    {
+        const std::filesystem::path base =
+            std::filesystem::path(g_sandboxDir) / L"zip_quota";
+        std::error_code ec;
+        std::filesystem::create_directories(base, ec);
+
+        auto writeZip = [](const std::filesystem::path& p,
+                           const std::vector<std::pair<std::string, std::string>>& entries) -> bool {
+            mz_zip_archive z{};
+            if (!mz_zip_writer_init_heap(&z, 0, 0)) return false;
+            for (const auto& [name, content] : entries) {
+                if (!mz_zip_writer_add_mem(&z, name.c_str(), content.data(), content.size(),
+                                           static_cast<mz_uint>(MZ_DEFAULT_COMPRESSION))) {
+                    mz_zip_writer_end(&z);
+                    return false;
+                }
+            }
+            void* buf = nullptr;
+            size_t sz = 0;
+            const bool ok = mz_zip_writer_finalize_heap_archive(&z, &buf, &sz) != 0;
+            mz_zip_writer_end(&z);
+            if (!ok || !buf) return false;
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(static_cast<const char*>(buf), static_cast<std::streamsize>(sz));
+            mz_free(buf);
+            return static_cast<bool>(ofs);
+        };
+
+        const auto goodZip = base / L"good.zip";
+        CHECK(writeZip(goodZip, {{"wp1.jpg", "hello"}, {"sub/wp2.png", "world"}}));
+        CHECK(WallpaperManager::ValidateZipQuota(goodZip.wstring(), 10, 1024));
+        // 超出条目上限或解压字节配额必须被拒绝
+        CHECK(!WallpaperManager::ValidateZipQuota(goodZip.wstring(), 1, 1024));
+        CHECK(!WallpaperManager::ValidateZipQuota(goodZip.wstring(), 10, 4));
+
+        const auto evilZip = base / L"evil.zip";
+        CHECK(writeZip(evilZip, {{"../escape.jpg", "bad"}}));
+        CHECK(!WallpaperManager::ValidateZipQuota(evilZip.wstring(), 10, 1024));
+
+        std::filesystem::remove_all(base, ec);
+    }
+}
+
+std::string ReadSandboxFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    CHECK(in.is_open());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void TestUpgradeRollbackAndPreservation() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::path(g_sandboxDir) / L"升级回滚";
+    const auto stage = dir / L"stage", backup = dir / L"rollback", live = dir / L"live";
+    fs::create_directories(live / L"tools");
+    fs::create_directories(stage / L"tools");
+    std::ofstream(live / "A.exe") << "old";
+    std::ofstream(live / "tools/B.dll") << "old-b";
+    std::ofstream(live / "tools/user.txt") << "custom";
+    auto prepare = [&] {
+        std::ofstream(stage / "A.exe") << "new";
+        std::ofstream(stage / "tools/B.dll") << "new-b";
+        std::ofstream(stage / "fresh.dat") << "added";
+    };
+    prepare();
+    std::wstring error;
+    auto read = [&](const wchar_t* name) { return ReadSandboxFile((live / name).wstring()); };
+    CHECK(!install_tx::Deploy(stage, live, backup, error, [] { return false; }));
+    CHECK(!error.empty() && read(L"A.exe") == "old" && read(L"tools/B.dll") == "old-b");
+    CHECK(!fs::exists(live / "fresh.dat") && read(L"tools/user.txt") == "custom");
+    prepare();
+    HANDLE lock = CreateFileW((live / "tools/B.dll").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    CHECK(!install_tx::Deploy(stage, live, backup, error, [] { return true; }));
+    CloseHandle(lock);
+    CHECK(read(L"A.exe") == "old" && read(L"tools/B.dll") == "old-b" && !fs::exists(live / "fresh.dat"));
+    prepare();
+    CHECK(install_tx::Deploy(stage, live, backup, error, [] { return true; }));
+    CHECK(read(L"A.exe") == "new" && read(L"tools/B.dll") == "new-b");
+    CHECK(read(L"fresh.dat") == "added" && read(L"tools/user.txt") == "custom");
+    CHECK(!fs::exists(backup));
+}
+
+void TestEverydayInteractions() {
+    CHECK(std::wstring(Launcher::FailureHint(ERROR_FILE_NOT_FOUND)).find(L"位置") != std::wstring::npos);
+    CHECK(std::wstring(Launcher::FailureHint(ERROR_NO_ASSOCIATION)).find(L"默认应用") != std::wstring::npos);
+    const result_row::Grid quick{12, 600, 116, 52, 48, 7};
+    CHECK(quick.Hit(20, 116) == 0 && quick.Hit(20, 475) == 6);
+    CHECK(quick.Hit(20, 484) == -1 && quick.Hit(20, 164) == -1);
+    CHECK(quick.Hit(610, 132) == -1 && quick.Hit(1, 132) == -1);
+    const result_row::Grid spot{10, 580, 64, 48, 44, 3};
+    CHECK(spot.Hit(20, 62) == -1 && spot.Hit(20, 110) == -1);
+    CHECK(spot.Hit(20, 112) == 1 && spot.Hit(20, 208) == -1);
+    struct Cell { size_t appIndex; bool isFrequentPane; };
+    const std::vector<Cell> page{{4, true}, {28, false}, {12, false}};
+    CHECK(launchpad_logic::EnterTarget(page, -1) == 28);
+    CHECK(launchpad_logic::EnterTarget(page, 0) == 4);
+    CHECK(launchpad_logic::EnterTarget(page, 2) == 12);
+    CHECK(launchpad_logic::EnterTarget(page, 99) == 28);
+    CHECK(launchpad_logic::EnterTarget(std::vector<Cell>{}, -1) == SIZE_MAX);
+    CHECK(launchpad_logic::EnterTarget(std::vector<Cell>{{2, true}}, -1) == SIZE_MAX);
+    std::wstring txt = L"AB";
+    text_edit::TextEditState st;
+    st.ResetToEnd(2);
+    text_edit::SelectAll(txt, st);
+    CHECK(!text_edit::InsertChar(txt, st, 0xD83D, 1) && txt == L"AB" && st.HasSelection());
+    CHECK(!text_edit::InsertChar(txt, st, 0xDE00, 1) && txt == L"AB" && st.HasSelection());
+    CHECK(!text_edit::InsertChar(txt, st, 0xDE00, 2) && txt == L"AB");
+    CHECK(!text_edit::InsertChar(txt, st, 0xD83D, 2));
+    CHECK(text_edit::InsertChar(txt, st, 0xDE00, 2) && txt == L"😀");
+    CHECK(text_edit::Backspace(txt, st) && txt.empty());
+    CHECK(!text_edit::InsertChar(txt, st, 0xD83D, 2));
+    st.ResetToEnd(0);
+    CHECK(!text_edit::InsertChar(txt, st, 0xDE00, 2) && txt.empty());
+    CHECK(text_edit::InsertChar(txt, st, L'中', 2) && txt == L"中");
+}
+
+void TestDamagedPinListRecovery() {
+    auto cfg = DockConfig::Defaults();
+    cfg.pinned = {{L"工作", LR"(C:\Demo\App.exe)", L"--work", L""}};
+    cfg.quickNote = L"保留设置";
+    CHECK(cfg.Save());
+    const auto path = DockConfig::ConfigPath();
+    // 拒绝读取但允许替换。默认配置写回会覆盖三份可恢复数据。
+    const auto original = ReadSandboxFile(path);
+    const std::array<std::wstring, 3> copies{path, path + L".bak", DockConfig::ShadowBackupPath()};
+    std::array<HANDLE, 3> locks{};
+    for (size_t i = 0; i < copies.size(); ++i) {
+        locks[i] = CreateFileW(copies[i].c_str(), GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(locks[i] != INVALID_HANDLE_VALUE);
+    }
+    const auto blocked = DockConfig::LoadOrCreateDefault();
+    CHECK(blocked.runtimeConfigUnavailable);
+    for (auto handle : locks) CloseHandle(handle);
+    CHECK(!blocked.Save());
+    for (const auto& copy : copies) CHECK(ReadSandboxFile(copy) == original);
+    CHECK(!DockConfig::LoadOrCreateDefault().runtimeConfigUnavailable);
+    // 当前格式缺键时从备份补齐图标，保留主文件里的新便签。再加载验证落盘内容。
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"lastAppliedAppVersion":"4.1.3","quickNote":"newer"})"));
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto recovered = DockConfig::LoadOrCreateDefault();
+        CHECK(recovered.quickNote == L"newer");
+        CHECK(recovered.pinned.size() == 1 && recovered.pinned[0].name == L"工作");
+        CHECK(recovered.pinned[0].args == L"--work");
+    }
+    CHECK(ReadSandboxFile(path) == ReadSandboxFile(path + L".bak"));
+    CHECK(ReadSandboxFile(path) == ReadSandboxFile(DockConfig::ShadowBackupPath()));
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"quickNote":"keep"})"));
+    CHECK(DockConfig::LoadOrCreateDefault().quickNote == L"keep");
+    CHECK(cfg.Save());
+    for (auto malformed : {R"({"configVersion":12,"pinned":"oops"})",
+                           R"({"configVersion":12,"pinned":[null,{"target":""}]})"}) {
+        CHECK(atomic_file::Write(path, malformed));
+        const auto loaded = DockConfig::LoadOrCreateDefault();
+        CHECK(loaded.pinned.size() == 1 && loaded.pinned.front().args == L"--work");
+        CHECK(loaded.quickNote == cfg.quickNote);
+    }
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"pinned":false,"quickNote":"newer","iconSize":63})"));
+    const auto healed = DockConfig::LoadOrCreateDefault();
+    CHECK(healed.pinned.size() == 1 && healed.quickNote == L"newer" && healed.iconSize == 63);
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"pinned":[null,{"target":"kept.exe"}]})"));
+    const auto partial = DockConfig::LoadOrCreateDefault();
+    CHECK(partial.pinned.size() == 1 && partial.pinned.front().target == L"kept.exe");
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"pinned":false,"quickNote":"keep this"})"));
+    CHECK(atomic_file::Write(path + L".bak", "broken"));
+    CHECK(atomic_file::Write(DockConfig::ShadowBackupPath(), R"({"pinned":[null]})"));
+    CHECK(DockConfig::LoadOrCreateDefault().quickNote == L"keep this");
+    CHECK(cfg.Save());
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"pinned":[]})"));
+    CHECK(DockConfig::LoadOrCreateDefault().pinned.empty());
+}
+
+// 较新的备份若拒绝读取但允许替换，不能把过期的固定项覆盖到它上面。
+void TestBusyNewestSnapshot() {
+    const auto primary = DockConfig::ConfigPath();
+    const std::array<std::wstring, 2> backups{primary + L".bak", DockConfig::ShadowBackupPath()};
+    for (int newer : {0, 1}) {
+        auto cfg = DockConfig::Defaults();
+        cfg.pinned = {{L"先开", LR"(C:\Test\A.exe)", L"--first", LR"(C:\Test\A.ico)"},
+                      {L"后开", LR"(D:\Test\B.exe)", L"--last", L""}};
+        CHECK(cfg.Save());
+        const auto wanted = ReadSandboxFile(primary);
+        CHECK(atomic_file::Write(backups[1 - newer], R"({"configVersion":12,"pinned":[]})"));
+        // 使用显式文件时间，避免依赖文件系统时间粒度。
+        HANDLE older = CreateFileW(backups[1 - newer].c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        FILETIME distantPast{0, 0x01c00000};
+        CHECK(older != INVALID_HANDLE_VALUE && SetFileTime(older, nullptr, nullptr, &distantPast));
+        CloseHandle(older);
+        // 主文件的前 16 KiB 已是可解析的 JSON，下一块读取失败时仍须放弃整个快照。
+        const std::string damaged = R"({"configVersion":12,"quickNote":"latest note"})" + std::string(20000, ' ');
+        CHECK(atomic_file::Write(primary, damaged));
+        HANDLE busy = CreateFileW(backups[newer].c_str(), GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(busy != INVALID_HANDLE_VALUE);
+        const auto blocked = DockConfig::LoadOrCreateDefault();
+        CloseHandle(busy);
+        CHECK(blocked.runtimeConfigUnavailable && !blocked.Save());
+        CHECK(ReadSandboxFile(primary) == damaged);
+        CHECK(ReadSandboxFile(backups[newer]) == wanted);
+        // 可打开但读不到字节时同样不能按损坏文件回退，也不能写回旧快照。
+        for (const auto& lockedPath : {primary, backups[newer]}) {
+            HANDLE file = CreateFileW(lockedPath.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(file != INVALID_HANDLE_VALUE);
+            OVERLAPPED range{};
+            range.Offset = lockedPath == primary ? 16396 : 12;
+            CHECK(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range));
+            HANDLE reader = CreateFileW(lockedPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(reader != INVALID_HANDLE_VALUE);
+            CHECK(SetFilePointer(reader, range.Offset, nullptr, FILE_BEGIN) == range.Offset);
+            char data[24]{};
+            DWORD count = 0;
+            CHECK(!ReadFile(reader, data, sizeof(data), &count, nullptr) && GetLastError() == ERROR_LOCK_VIOLATION);
+            CloseHandle(reader);
+            const auto rangeBlocked = DockConfig::LoadOrCreateDefault();
+            CHECK(UnlockFileEx(file, 0, 1, 0, &range));
+            CloseHandle(file);
+            CHECK(rangeBlocked.runtimeConfigUnavailable && !rangeBlocked.Save());
+            CHECK(ReadSandboxFile(primary) == damaged);
+            CHECK(ReadSandboxFile(backups[newer]) == wanted);
+            CHECK(ReadSandboxFile(backups[1 - newer]) == R"({"configVersion":12,"pinned":[]})");
+        }
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto recovered = DockConfig::LoadOrCreateDefault();
+            CHECK(!recovered.runtimeConfigUnavailable && recovered.quickNote == L"latest note");
+            CHECK(recovered.pinned.size() == 2 && recovered.pinned[0].args == L"--first");
+            CHECK(recovered.pinned[0].customIcon == cfg.pinned[0].customIcon);
+            CHECK(recovered.pinned[1].target == cfg.pinned[1].target && recovered.pinned[1].args == L"--last");
+            for (const auto& p : backups) CHECK(ReadSandboxFile(p) == ReadSandboxFile(primary));
+        }
+    }
+}
+
+// 用干净的子进程重新装载配置，避开进程内缓存。只接受父测试刚创建的沙箱。
+int RunRecoveryChild() {
+    const auto dir = std::filesystem::path(Str::EnvVar(L"MACDOCK_DATA_DIR"));
+    std::error_code ec;
+    if (dir.empty() || !std::filesystem::equivalent(dir.parent_path(), std::filesystem::temp_directory_path(), ec))
+        return 2;
+    if (dir.filename().wstring().rfind(L"MacDockLayoutTests_", 0) != 0 ||
+        !std::filesystem::exists(dir / L"child.ready")) return 3;
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return 4;
+    const auto cfg = DockConfig::LoadOrCreateDefault();
+    const bool ok = !cfg.runtimeConfigUnavailable && cfg.quickNote == L"latest note" &&
+        cfg.pinned.size() == 2 && cfg.pinned[0].args == L"--first" &&
+        cfg.pinned[0].customIcon == LR"(C:\Test\A.ico)" && cfg.pinned[1].args == L"--last";
+    CoUninitialize();
+    return ok && fixture_boundary::IsSealed() && fixture_boundary::Attempts()==0 ? 0 : 5;
+}
+
+void TestFreshProcessRecovery() {
+    auto seed = DockConfig::Defaults();
+    seed.pinned = {{L"A", LR"(C:\Test\A.exe)", L"--first", LR"(C:\Test\A.ico)"},
+                   {L"B", LR"(D:\Test\B.exe)", L"--last", L""}};
+    CHECK(seed.Save());
+    const auto path = DockConfig::ConfigPath();
+    CHECK(atomic_file::Write(g_sandboxDir + L"\\child.ready", "ready"));
+    CHECK(atomic_file::Write(path, R"({"configVersion":12,"quickNote":"latest note"})"));
+    wchar_t exe[1024]{};
+    const DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    CHECK(length && length < ARRAYSIZE(exe));
+    for (int start = 0; start < 2; ++start) {
+        std::wstring command = L"\"" + std::wstring(exe) + L"\" --sandbox-recovery";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        CHECK(CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                             g_sandboxDir.c_str(), &startup, &process));
+        CloseHandle(process.hThread);
+        const DWORD status = WaitForSingleObject(process.hProcess, 15000);
+        DWORD code = 99;
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hProcess);
+        CHECK(status == WAIT_OBJECT_0 && code == 0);
+        CHECK(ReadSandboxFile(path) == ReadSandboxFile(path + L".bak"));
+        CHECK(ReadSandboxFile(path) == ReadSandboxFile(DockConfig::ShadowBackupPath()));
+    }
+    std::puts("MD-02: two clean process starts, note, order, args, icon and three snapshots OK");
+}
+
+void TestPresetFieldValidation() {
+    DockConfig cfg;
+    cfg.iconSize = 62.0f;
+    cfg.quickNote = L"keep";
+    cfg.dockMonitorMode = L"primary";
+    cfg.pinned.push_back({L"saved", L"saved.exe", {}, {}});
+    cfg.menuBarHiddenItems = {L"clock"};
+    std::wstring err;
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"presetSchemaVersion":1})", cfg, err));
+    CHECK(!err.empty());
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"iconSize":"bad"})", cfg, err));
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"dockTheme":"invalid"})", cfg, err));
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"menuBarCustomTextColor":"#QQQQQQ"})", cfg, err));
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"dockMonitorMode":"invalid"})", cfg, err));
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"rightModules":[false,"bogus"]})", cfg, err));
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"menuBarHiddenItems":[42]})", cfg, err));
+    CHECK(Near(cfg.iconSize, 62.0f) && cfg.menuBarHiddenItems.size() == 1);
+    CHECK(DockConfig::ImportSanitizedJson(R"({"widgetOpacity":0.4})", cfg, err));
+    CHECK(Near(cfg.widgetOpacity, 0.4f) && err.empty());
+    CHECK(DockConfig::ImportSanitizedJson(R"({"iconSize":62})", cfg, err));
+    CHECK(DockConfig::ImportSanitizedJson(R"({"menuBarHiddenItems":[]})", cfg, err));
+    CHECK(cfg.menuBarHiddenItems.empty());
+    CHECK(DockConfig::ImportSanitizedJson(R"({"dockMonitorMode":"bogus","iconSize":70,"quickNote":"x","pinned":[]})", cfg, err));
+    CHECK(cfg.dockMonitorMode == L"primary" && Near(cfg.iconSize, 70.0f));
+    CHECK(cfg.quickNote == L"keep" && cfg.pinned.size() == 1 && cfg.pinned[0].name == L"saved");
+    CHECK(DockConfig::ImportSanitizedJson(R"({"widgetTransparent":true})", cfg, err));
+    CHECK(cfg.widgetTransparent);
+}
+
+void TestPresetStatistics() {
+    DockConfig cfg;
+    cfg.iconSize = 52.0f;
+    std::wstring err;
+    PresetImportStats stats;
+    CHECK(DockConfig::ImportSanitizedJson(R"({"presetSchemaVersion":1,"iconSize":52,"widgetOpacity":"x"})", cfg, err, &stats));
+    CHECK(stats.accepted == 1 && stats.changed == 0 && stats.ignored == 1);
+    CHECK(DockConfig::ImportSanitizedJson(R"({"iconSize":64,"badKey":3,"dockTheme":true})", cfg, err, &stats));
+    CHECK(stats.accepted == 1 && stats.changed == 1 && stats.ignored == 2);
+    CHECK(!DockConfig::ImportSanitizedJson(R"({"sanitized":true,"iconSize":"bad"})", cfg, err, &stats));
+    CHECK(stats.accepted == 0 && stats.changed == 0 && stats.ignored == 1);
+}
+
+void TestSettingsCommitFailure() {
+    DockConfig before = DockConfig::Defaults();
+    before.iconSize = 62.0f;
+    before.quickNote = L"保留原便签";
+    CHECK(before.Save());
+    const auto path = DockConfig::ConfigPath();
+    const auto original = ReadSandboxFile(path);
+    const auto untouched = DockConfig::Defaults();
+    CHECK(ReadSandboxFile(path) == original);
+    CHECK(untouched.iconSize != before.iconSize);
+
+    // 允许直接写文件，但模拟另一程序禁止替换。即使旧版 fallback 能写入也必须保留旧数据。
+    HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    DockConfig changed = before;
+    changed.iconSize = 84.0f;
+    CHECK(!changed.Save());
+    std::wstring error;
+    CHECK(!changed.ExportSanitizedToFile(path, error));
+    CHECK(!error.empty());
+    CloseHandle(lock);
+    CHECK(ReadSandboxFile(path) == original);
+    CHECK(ReadSandboxFile(path + L".bak") == original);
+    CHECK(ReadSandboxFile(DockConfig::ShadowBackupPath()) == original);
+    // 同目录备份仍被占用时，应从更新的影子备份恢复。
+    HANDLE backupLock = CreateFileW((path + L".bak").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(backupLock != INVALID_HANDLE_VALUE);
+    Sleep(20);
+    CHECK(changed.Save());
+    CHECK(ReadSandboxFile(path + L".bak") == original);
+    CloseHandle(backupLock);
+    CHECK(atomic_file::Write(path, "truncated"));
+    CHECK(Near(DockConfig::LoadOrCreateDefault().iconSize, 84.0f));
+    CHECK(DockConfig::LoadOrCreateDefault().quickNote == before.quickNote);
+    const auto preset = g_sandboxDir + L"\\预设.macdock.json";
+    CHECK(changed.ExportSanitizedToFile(preset, error));
+    CHECK(DockConfig::ImportSanitizedFromFile(preset, before, error));
+    CHECK(Near(before.iconSize, 84.0f));
+    CHECK(before.quickNote == L"保留原便签");
+    // 导入后同步保存受阻，再重试并从磁盘读取，不能污染预设范围外的固定项和便签。
+    before.pinned = {{L"测试", LR"(D:\Custom\Editor.exe)", L"--project", LR"(D:\Custom\Icon.ico)"}};
+    before.iconSize = 60;
+    CHECK(before.Save());
+    const auto prior = ReadSandboxFile(path);
+    PresetImportStats stats;
+    CHECK(DockConfig::ImportSanitizedFromFile(preset, before, error, &stats));
+    CHECK(stats.changed >= 1 && Near(before.iconSize, 84.0f));
+    HANDLE preventReplace = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(preventReplace != INVALID_HANDLE_VALUE);
+    CHECK(!before.Save());
+    CloseHandle(preventReplace);
+    CHECK(ReadSandboxFile(path) == prior);
+    CHECK(before.Save());
+    const auto persisted = DockConfig::LoadOrCreateDefault();
+    CHECK(Near(persisted.iconSize, 84.0f) && persisted.quickNote == before.quickNote);
+    CHECK(persisted.pinned.size() == 1 && persisted.pinned[0].args == L"--project");
+    CHECK(persisted.pinned[0].customIcon == before.pinned[0].customIcon);
+    std::puts("MD-14: preset import, blocked save, retry, readback OK");
+    for (const auto& file : std::filesystem::directory_iterator(g_sandboxDir)) {
+        CHECK(file.path().filename().wstring().find(L"config.json.") != 0 || file.path().extension() != L".tmp");
+    }
+}
+
+void TestSafeDirectoryMoves() {
+    namespace fs = std::filesystem;
+    using namespace desktop_file_ops;
+    CHECK(IsSameOrSubPath(L"C:\\", L"c:\\test\\child"));
+    const auto root = fs::path(g_sandboxDir) / L"move_cases";
+    const auto src = root / L"source";
+    const auto dst = root / L"destination";
+    fs::create_directories(src / L"sub");
+    CHECK(atomic_file::Write((src / L"sub" / L"报告.txt").wstring(), "nested"));
+    CHECK(atomic_file::Write((src / L"one.txt").wstring(), "first"));
+    CHECK(atomic_file::Write((src / L"locked.txt").wstring(), "held"));
+    HANDLE lock = CreateFileW((src / L"locked.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    // 直接调用跨卷回退逻辑，不依赖机器是否有第二个分区，也不依赖目录枚举顺序。
+    CHECK(!MoveDirectoryEntries(src.wstring(), dst.wstring()));
+    CloseHandle(lock);
+    CHECK(ReadSandboxFile(src / L"locked.txt") == "held");
+    for (const auto& rel : {fs::path(L"one.txt"), fs::path(L"sub") / L"报告.txt"}) {
+        CHECK(fs::exists(src / rel) || fs::exists(dst / rel));
+        CHECK(ReadSandboxFile(fs::exists(src / rel) ? src / rel : dst / rel) ==
+              (rel == L"one.txt" ? "first" : "nested"));
+    }
+    const auto reserved = root / L"occupied";
+    fs::create_directory(reserved);
+    CHECK(atomic_file::Write((reserved / L"locked.txt").wstring(), "original"));
+    CHECK(!MoveDirectoryEntries(src.wstring(), reserved.wstring()));
+    CHECK(ReadSandboxFile(reserved / L"locked.txt") == "original");
+    const auto retry = root / L"retry";
+    CHECK(MoveDirectoryEntries(src.wstring(), retry.wstring()));
+    CHECK(!fs::exists(src));
+    CHECK(ReadSandboxFile(retry / L"locked.txt") == "held");
+}
+
+void TestClipboardShutdownAndReload() {
+    using clipboard_logic::ClipboardCategory;
+    ClipboardService history;
+    history.SetCaptureEnabled(false);
+    const auto start = [&] { history.Initialize(GetModuleHandleW(nullptr), nullptr); };
+    start();
+    const auto t0 = std::chrono::system_clock::now();
+    for (int n = 0; n < 24; ++n) {
+        history.AddDroppedFiles({g_sandboxDir + L"\\item_" + std::to_wstring(n) + L".txt"});
+    }
+    const auto items = history.Items();
+    CHECK(items.size() == 24);
+    const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(t0.time_since_epoch()).count();
+    CHECK(items.back().timestampMs >= static_cast<uint64_t>(epochMs));
+    for (size_t i = 1; i < items.size(); ++i) {
+        CHECK(items[i - 1].id != items[i].id);
+        CHECK(items[i - 1].timestampMs > items[i].timestampMs);
+    }
+    history.TogglePin(items.back().id);
+    history.ClearCategory(ClipboardCategory::All);
+    history.AddDroppedFiles({g_sandboxDir + L"\\last.png"});
+    history.Shutdown();
+    history.Shutdown();
+    start();
+    const auto restored = history.Items();
+    CHECK(restored.size() == 2);
+    CHECK(restored.front().pinned && restored.front().id == items.back().id);
+    CHECK(restored.back().category == ClipboardCategory::Image);
+    history.RemoveItem(restored.front().id);
+    history.Shutdown();
+    start();
+    CHECK(history.TotalCount() == 1);
+    CHECK(history.Items().front().id == restored.back().id);
+    const auto partialPath = g_sandboxDir + L"\\partial.txt";
+    history.AddDroppedFiles({partialPath}, 33);
+    history.Shutdown();
+    start();
+    const auto withPartial = history.Items();
+    const auto partial = std::find_if(withPartial.begin(), withPartial.end(), [](const auto& item) {
+        return item.originalFileCount == 33;
+    });
+    CHECK(partial != withPartial.end());
+    CHECK(partial->filePaths.size() == 1 && partial->filePaths.front() == partialPath);
+    CHECK(partial->title.find(L"1/33") != std::wstring::npos);
+    history.Shutdown();
+
+    // 共享截图只在最后一条引用删除后回收。用户拖入的原图不能随历史清理而删除。
+    namespace json = winrt::Windows::Data::Json;
+    const auto cache = g_sandboxDir + L"\\clipboard\\clip_shared.png";
+    const auto userFile = g_sandboxDir + L"\\original.png";
+    CHECK(atomic_file::Write(cache, "cache"));
+    CHECK(atomic_file::Write(userFile, "original"));
+    json::JsonArray entries;
+    for (const auto* id : {L"a", L"b"}) {
+        json::JsonObject entry;
+        entry.SetNamedValue(L"id", json::JsonValue::CreateStringValue(id));
+        entry.SetNamedValue(L"category", json::JsonValue::CreateStringValue(L"image"));
+        entry.SetNamedValue(L"imageCachePath", json::JsonValue::CreateStringValue(cache));
+        entries.Append(entry);
+    }
+    json::JsonObject root;
+    root.SetNamedValue(L"items", entries);
+    CHECK(atomic_file::Write(g_sandboxDir + L"\\clipboard\\history.json", Str::ToUtf8(root.Stringify())));
+    start();
+    history.RemoveItem(L"a");
+    CHECK(ReadSandboxFile(cache) == "cache");
+    history.AddDroppedFiles({userFile});
+    history.ClearCategory(ClipboardCategory::All);
+    history.Shutdown();
+    CHECK(!std::filesystem::exists(cache));
+    CHECK(ReadSandboxFile(userFile) == "original");
+}
+
+void TestNativeFileDrops() {
+    // 构造真实的宽字符 DROPFILES 内存块，不接触当前用户的剪贴板或文件。
+    for (size_t total : {31u, 32u, 33u, 100u}) {
+        std::vector<std::wstring> paths;
+        for (size_t i = 0; i < total; ++i)
+            paths.push_back(g_sandboxDir + L"\\文件 " + std::to_wstring(i) + L".txt");
+        auto block = clipboard_io::MakeFileDrop(paths);
+        CHECK(block);
+        UINT count = 0;
+        auto selected = clipboard_io::ReadDroppedFiles(static_cast<HDROP>(block), count);
+        CHECK(!GlobalFree(block));
+        CHECK(count == total && selected.size() == std::min<size_t>(32, total));
+        CHECK(std::equal(selected.begin(), selected.end(), paths.begin()));
+        ClipboardService service;
+        service.SetCaptureEnabled(false);
+        service.Initialize(GetModuleHandleW(nullptr), nullptr);
+        service.AddDroppedFiles(selected, count);
+        const auto id = service.Items().front().id;
+        service.Shutdown();
+        service.Initialize(GetModuleHandleW(nullptr), nullptr);
+        const auto saved = service.Items();
+        const auto match = std::find_if(saved.begin(), saved.end(), [&](const auto& item) { return item.id == id; });
+        CHECK(match != saved.end() && match->filePaths == selected);
+        if (total > 32) {
+            CHECK(match->originalFileCount == total);
+            CHECK(match->title.find(L"32/" + std::to_wstring(total)) != std::wstring::npos);
+        }
+        service.Shutdown();
+    }
+    std::puts("MD-07: native DROPFILES 31/32/33/100 and persisted order OK");
+}
+
+void TestSearchCancellationAndRestart() {
+    using file_search_logic::FileCategory;
+    const auto dir = std::filesystem::path(g_sandboxDir) / L"query_cancel";
+    std::filesystem::create_directories(dir);
+    CHECK(atomic_file::Write((dir / L"final_document.txt").wstring(), "ok"));
+    FileIndexEngine engine;
+    for (int n = 0; n < 12; ++n) {
+        engine.StartSingleDirectoryForTesting(dir.wstring());
+        CHECK(engine.IsStarted());
+        if (n % 2 == 0) {
+            engine.Shutdown();
+            CHECK(!engine.IsStarted());
+            continue;
+        }
+        for (int i = 0; i < 200 && !engine.Stats().ready; ++i) Sleep(10);
+        CHECK(engine.Stats().ready);
+        const auto abandoned = engine.SearchAsync(L"final", FileCategory::All, 5, nullptr);
+        engine.CancelSearch();
+        CHECK(engine.SearchSync(L"final", FileCategory::All, 5, abandoned).empty());
+        auto ready = std::make_shared<std::promise<size_t>>();
+        auto result = ready->get_future();
+        const auto current = engine.SearchAsync(L"final_document", FileCategory::All, 5,
+            [ready](uint64_t, std::vector<FileSearchHit> hits) { ready->set_value(hits.size()); });
+        CHECK(current > abandoned);
+        CHECK(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(result.get() == 1);
+        engine.Shutdown();
+        CHECK(!engine.Stats().ready && !engine.IsStarted());
+    }
+}
+
+void TestNativeGlassOptics() {
+    using namespace LiquidGlass::optics;
+    CHECK(Travel(0) == 0 && Travel(0.46f) == 1);
+    CHECK(Travel(0.2f) > 0.85f && Travel(0.3f) < 1.06f);
+    CHECK(Travel(0.1f, 15, 1) > 0 && Travel(0.1f, 15, 1) < 1);
+    Transition t;
+    t.Begin(3, 0, 1, 100);
+    const float mid = t.At(190);
+    CHECK(mid > 0.0f && mid < 1.0f);
+    t.Begin(3, 1, 0, 190);
+    CHECK(Near(t.At(190), mid));
+    CHECK(!t.Running(650) && t.At(650) == 0.0f);
+    CHECK(Bend(0) == 1 && Bend(1) == 0);
+    for (int i = 0; i < 100; ++i) {
+        const float f = i / 100.0f;
+        CHECK(Height(f) <= Height(f + 0.01f));
+        CHECK(Bend(f) >= Bend(f + 0.01f));
+    }
+    CHECK(RoundBox(0, 0, 50, 20, 12).depth == 20);
+    CHECK(RoundBox(50, 20, 50, 20, 12).depth < 0);
+    for (bool dark : {true, false}) {
+        CHECK(RimPixel(RoundBox(0, 0, 50, 20, 12), 8, 1, dark) == 0);
+        CHECK(RimPixel(RoundBox(-50, -20, 50, 20, 12), 8, 1, dark) == 0);
+        for (int j = 0; j < 24; ++j) {
+            const auto pixel = RimPixel(RoundBox(-49.5f, j - 12.0f, 50, 20, 12), 8, 1, dark);
+            const auto alpha = pixel >> 24;
+            CHECK(alpha > 0);
+            CHECK((pixel & 255) <= alpha && ((pixel >> 8) & 255) <= alpha && ((pixel >> 16) & 255) <= alpha);
+        }
+    }
+}
+
+void TestCalculatorAndSelectionEdges() {
+    using math_eval::EvaluateExpression;
+    CHECK(EvaluateExpression(L"1,000,000,000+0.25").copyValue == L"1000000000.25");
+    CHECK(EvaluateExpression(L"10000000000000+0.25").copyValue == L"10000000000000.25");
+    CHECK(EvaluateExpression(L"1/10000000000000").copyValue != L"0");
+    CHECK(EvaluateExpression(L"1/0.0000000000000001").valid);
+    CHECK(EvaluateExpression(L"1,000.25+0.5").displayValue == L"1,000.75");
+    CHECK(!EvaluateExpression(L"12,34+1").valid);
+    CHECK(!EvaluateExpression(L"1,,000+2").valid);
+    CHECK(!EvaluateExpression(L"1,+2").valid);
+    CHECK(!EvaluateExpression(L"10/0").valid);
+    CHECK(!EvaluateExpression(L"(10^500)^0").valid);
+    CHECK(EvaluateExpression(L"2^-3").expressionPretty == L"2^-3");
+    CHECK(EvaluateExpression(L".5+.25").copyValue == L"0.75");
+    std::wstring text = L"AB";
+    text_edit::TextEditState selection;
+    selection.anchor = 1;
+    selection.caret = 2;
+    CHECK(!text_edit::InsertText(text, selection, L"", 2));
+    CHECK(!text_edit::InsertText(text, selection, L"\U0001F600", 2));
+    CHECK(text == L"AB" && selection.HasSelection());
+    CHECK(text_edit::InsertText(text, selection, L"\U0001F600", 3));
+    CHECK(text == L"A\U0001F600" && selection.caret == 3);
+}
+
 }  // namespace
 
-int main() {
+void TestReviewedDesktopRules() {
+    using namespace file_search_logic;
+    auto hit = [](const std::string& query, const std::string& name) {
+        const auto q = ParseFileQuery(query);
+        int score = 0;
+        return MatchesExtFilter(name, false, q) && MatchesNameOnlyTerms(name, q, score);
+    };
+    CHECK(hit("合同?.pdf", "合同甲.pdf"));
+    CHECK(hit("合同?.pdf", "合同1.PDF"));
+    CHECK(hit("?.txt", "😀.txt"));
+    CHECK(!hit("???.txt", "中.txt"));
+    CHECK(!hit("?.txt", "中文.txt"));
+    CHECK(hit("*?文.???", "说明中文.TXT"));
+    CHECK(!hit("!?.txt", "中.txt"));
+    CHECK(!hit("?.txt", ".txt"));
+    for (size_t len : {12u, 13u, 16u}) {
+        const std::string ext(len, 'x');
+        CHECK(hit("ext:" + ext, "a." + ext));
+        CHECK(!hit("!ext:" + ext, "a." + ext));
+    }
+    CHECK(!hit("ext:txt", ".txt"));
+    CHECK(hit("ext:pdf;docx 合同", "合同.PDF"));
+
+    using namespace clipboard_logic;
+    ClipboardItem first{L"old", ClipboardCategory::Text, L"    return 1;\n", {}, L"", L"", L"", L"same", true, 1};
+    ClipboardItem next{L"new", ClipboardCategory::Text, L"return 1;", {}, L"", L"", L"", L"same", false, 2};
+    std::vector<ClipboardItem> history{first};
+    UpsertClipboardItem(history, next, 80);
+    CHECK(history.size() == 2 && history.front().text == first.text && history.front().pinned);
+    UpsertClipboardItem(history, next, 80);
+    CHECK(history.size() == 2 && history.front().id == L"old");
+    CHECK(FileSelectionTitle(L"a.txt", 32, 33).find(L"32/33") != std::wstring::npos);
+    CHECK(FileSelectionTitle(L"a.txt", 1, 2).find(L"1/2") != std::wstring::npos);
+    CHECK(FileSelectionTitle(L"a.txt", 1, 1) == L"a.txt");
+    CHECK(FileSelectionTitle(L"a.txt", 32, 32).find(L"32/32") == std::wstring::npos);
+
+    using namespace launchpad_logic;
+    CHECK(ClassifyAppCategory(L"qqmusic", L"qqmusic.exe") == kCatMedia);
+    CHECK(ClassifyAppCategory(L"QQ音乐", LR"(d:\qq\qqmusic.exe)") == kCatMedia);
+    CHECK(ClassifyAppCategory(L"obsidian", L"obsidian.exe") == kCatOffice);
+    CHECK(ClassifyAppCategory(L"qq", L"qq.exe") == kCatSocial);
+    CHECK(ClassifyAppCategory(L"obs", L"obs.exe") == kCatMedia);
+    CHECK(ClassifyAppCategory(L"obsidian", L"obsidian.exe", {{L"obsidian.exe", kCatDev}}) == kCatDev);
+
+    auto eval = [](const wchar_t* expr) { return math_eval::EvaluateExpression(expr).copyValue; };
+    CHECK(eval(L"100+10%") == L"110");
+    CHECK(eval(L"100%+3") == L"4");
+    CHECK(eval(L"5%2") == L"1");
+    CHECK(eval(L"5 % 2 * 3") == L"3");
+    CHECK(eval(L"5%(1+1)") == L"1");
+    CHECK(eval(L"5%0").empty());
+    CHECK(eval(L"200-15%") == L"170");
+    CHECK(eval(L"50%*8") == L"4");
+    CHECK(eval(L"2^10") == L"1024");
+
+    for (int rotations : {0, 1, -1, 5}) {
+        island_inbox::Inbox inbox;
+        for (int i = 1; i <= 8; ++i)
+            inbox.Push({std::to_wstring(i), L"app", L"", L"message", 0, static_cast<uint64_t>(i), true});
+        for (int i = 0; i < std::abs(rotations); ++i) inbox.Rotate(rotations > 0);
+        inbox.Push({L"9", L"app", L"", L"message", 0, 9, true});
+        CHECK(inbox.Count() == 8 && inbox.Top().key == L"9");
+        for (int i = 9; i >= 2; --i) {
+            CHECK(inbox.Top().key == std::to_wstring(i));
+            inbox.Rotate(true);
+        }
+        CHECK(!inbox.Push({L"0", L"app", L"", L"late", 0, 0, true}));
+        CHECK(inbox.Count() == 8 && inbox.Top().key == L"9");
+    }
+}
+
+void TestReviewedLayouts() {
+    auto ws = DockConfig::DefaultWidgets();
+    for (auto& w : ws) w.enabled = true;
+    const auto before = ws;
+    for (const auto right : {1024.0f, 1280.0f}) {
+        widget_layout::AutoArrangeWidgets(ws, 0, 28, right, 680);
+        for (size_t i = 0; i < ws.size(); ++i)
+            CHECK(ws[i].x == before[i].x && ws[i].y == before[i].y);
+    }
+    widget_layout::AutoArrangeWidgets(ws, 0, 28, 1920, 1000);
+    CHECK(ws.front().x > 1200 && ws.front().y == 48);
+    for (bool right : {false, true}) {
+        for (float height : {680.0f, 840.0f, 1000.0f}) {
+            widget_layout::AutoArrangeWidgets(ws, 0, 28, 3000, height, right);
+            const auto arranged = ws;
+            widget_layout::AutoArrangeWidgets(ws, 0, 28, 3000, height, right);
+            CHECK(std::equal(ws.begin(), ws.end(), arranged.begin(), [](const auto& a, const auto& b) {
+                return a.x == b.x && a.y == b.y;
+            }));
+        }
+    }
+    // 同级且跨行的三个位置，输入顺序不能影响整理结果。
+    const auto all = DockConfig::DefaultWidgets();
+    std::vector<WidgetConfig> group{all[2], all[6], all[7]};
+    for (size_t i = 0; i < group.size(); ++i) {
+        group[i].x = 30.0f - static_cast<float>(i) * 10;
+        group[i].y = static_cast<float>(i) * 20;
+    }
+    for (float dy : {23.0f, 24.0f, 25.0f}) {
+        std::vector<WidgetConfig> pair{group[0], group[1]};
+        pair[1].y = dy;
+        widget_layout::AutoArrangeWidgets(pair, 0, 0, 1920, 1000);
+        CHECK((pair[1].y < pair[0].y) == (dy < 24.0f));
+    }
+    std::array<size_t, 3> order{0, 1, 2};
+    do {
+        std::vector<WidgetConfig> items{group[order[0]], group[order[1]], group[order[2]]};
+        widget_layout::AutoArrangeWidgets(items, 0, 0, 1920, 1000);
+        CHECK(items[static_cast<size_t>(std::find(order.begin(), order.end(), 1u) - order.begin())].y == 20);
+        CHECK(items[static_cast<size_t>(std::find(order.begin(), order.end(), 2u) - order.begin())].y > 300);
+    } while (std::next_permutation(order.begin(), order.end()));
+
+    for (const auto width : {640.0f, 768.0f, 960.0f, 1280.0f, 1920.0f}) {
+        const float height = width * 9.0f / 16.0f;
+        const auto cap = MissionControlLayout::PageCapacity(width, height);
+        CHECK(cap > 0 && cap <= 18);
+        const auto tiles = MissionControlLayout::ComputeGrid(cap, 56, 78, width - 112, height - 170, 22);
+        CHECK(tiles.size() == cap);
+        for (const auto& tile : tiles)
+            CHECK(tile.x >= 56 && tile.y >= 78 && tile.x + tile.w <= width - 56.0f + 0.01f &&
+                  tile.y + tile.h <= height - 92.0f + 0.01f);
+    }
+    CHECK(MissionControlLayout::PageCapacity(1920, 1080) == 18);
+    for (const float panel : {320.0f, 400.0f, 476.0f, 504.0f, 512.0f, 528.0f, 575.0f, 640.0f}) {
+        const float noteTop = notif_layout::NoteCardTop(panel);
+        CHECK(noteTop >= 132 && panel - 22 - (noteTop + 34) >= 36);
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--sandbox-recovery") return RunRecoveryChild();
     SandboxGuard sandboxGuard;
+    std::printf("MacDock.Layout.Offline/1\n"
+                "manual-only: account DPAPI; tray discovery; volume/network/GPU telemetry; shell catalog/PWA icon;\n"
+                "ADB/scrcpy execution, admin credential round-trip, compositor boost, live notifications,\n"
+                "clipboard, media and wallpaper changes/downloads are NOT verified here.\n");
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     TestSpringRefreshIndependence();
     TestDockLayoutV31SlotsAndDrag();
@@ -4565,6 +6833,7 @@ int main() {
     TestAppResolverMatching();
     TestSyncedLyricsParser();
     TestToastXmlParser();
+    TestIslandReminderSwitching();
     TestMacAppIconsAndV31Features();
     TestV34ConfigAndFeatures();
     TestFourReportedBugRegressions();
@@ -4604,7 +6873,39 @@ int main() {
     TestV402SuperGrillSlice1DragPinAndCompatRules();
     TestV402SuperGrillSlice2WatchdogAndCrashLogTail();
     TestV402SuperGrillSlice3PowerTierAndDgpuSleep();
+    TestV403RoadmapUpgradesAndRegressions();
+    TestV404TwentyItemsComprehensiveRegressions();
+    TestTwentySixIssuesAndUxOptimizationsRegressions();
+    TestV406DeepAuditAndZeroBorderRegressions();
+    TestDoubaoAntiFreezeRegressions();
+    TestV407TwentyOneItemsAndProactiveAuditRegressions();
+    TestV407FreezeAndInstallerStuckHotfixRegressions();
+    TestV409TaskbarHideToggleRegressions();
+    TestUserVideoFeedbackRegressions();
+    TestV411PolishAndHardening();
+    TestDamagedPinListRecovery();
+    TestBusyNewestSnapshot();
+    TestFreshProcessRecovery();
+    TestEverydayInteractions();
+    TestUpgradeRollbackAndPreservation();
+    TestPresetFieldValidation();
+    TestPresetStatistics();
+    TestSettingsCommitFailure();
+    TestSafeDirectoryMoves();
+    TestClipboardShutdownAndReload();
+    TestNativeFileDrops();
+    TestSearchCancellationAndRestart();
+    TestCalculatorAndSelectionEdges();
+    TestNativeGlassOptics();
+    TestReviewedDesktopRules();
+    TestReviewedLayouts();
+    NotificationFeed::FlushPendingPersistenceForTests();
     if (SUCCEEDED(hr)) CoUninitialize();
+    std::printf("MacDock.Layout.Seal/1 attempts=%u rotation=%u applied_stub=%u requested_stub=%u\n",
+                fixture_boundary::Attempts(), offline_test::RotationCount(),
+                offline_test::applied.load(), offline_test::requested.load());
+    CHECK(fixture_boundary::IsSealed() && fixture_boundary::Attempts() == 0);
+    CHECK(offline_test::RotationCount() >= 2);
     std::printf("All LayoutTests passed.\n");
     return 0;
 }

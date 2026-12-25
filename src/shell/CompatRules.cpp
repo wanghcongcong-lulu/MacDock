@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "core/AtomicFile.h"
 
 #include "shell/CompatRules.h"
 
@@ -73,12 +74,12 @@ std::vector<CompatRuleEntry> BuiltinDefaultRules() {
          {L"wechatmainwndforpc"},
          {L"wechat"},
          /*bypassGenieMin=*/false,
-         /*bypassGenieRestore=*/true,
+         /*bypassGenieRestore=*/false,
          /*preferScRestore=*/true,
          /*ignoreFloating=*/false},
         {L"pdd_merchant",
          {L"pddworkbench.exe", L"pddim.exe"},
-         {L"mmui::mainwindow"},
+         {},
          {L"pddworkbench"},
          /*bypassGenieMin=*/false,
          /*bypassGenieRestore=*/true,
@@ -108,6 +109,30 @@ std::vector<CompatRuleEntry> BuiltinDefaultRules() {
          /*bypassGenieRestore=*/true,
          /*preferScRestore=*/false,
          /*ignoreFloating=*/false},
+        {L"doubao_desktop",
+         {L"doubao.exe", L"doubaowork.exe"},
+         {},
+         {L"doubao", L"doubaowork"},
+         /*bypassGenieMin=*/true,
+         /*bypassGenieRestore=*/true,
+         /*preferScRestore=*/false,
+         /*ignoreFloating=*/false},
+        {L"lol_client",
+         {L"leagueclientux.exe", L"leagueclient.exe"},
+         {L"rclient"},
+         {L"leagueoflegends_client"},
+         /*bypassGenieMin=*/true,
+         /*bypassGenieRestore=*/true,
+         /*preferScRestore=*/true,
+         /*ignoreFloating=*/false},
+        {L"wegame_client",
+         {L"wegame.exe"},
+         {L"ceftopwindow"},
+         {L"wegame"},
+         /*bypassGenieMin=*/true,
+         /*bypassGenieRestore=*/true,
+         /*preferScRestore=*/true,
+         /*ignoreFloating=*/false},
         {L"tray_helper_ghosts",
          {},
          {L"*wxtrayiconmessagewindowclass*", L"orpheus_trayicon_window"},
@@ -115,13 +140,23 @@ std::vector<CompatRuleEntry> BuiltinDefaultRules() {
          /*bypassGenieMin=*/true,
          /*bypassGenieRestore=*/true,
          /*preferScRestore=*/false,
-         /*ignoreFloating=*/true},
+         /*ignoreFloating=*/true,
+         /*stageCompanion=*/true},
+        {L"ole_equation_companions",
+         {L"mathtype.exe", L"eqnedt32.exe", L"splwow64.exe", L"prevhost.exe", L"msoadfsb.exe"},
+         {L"eqnwinclass*", L"*mathtype*", L"olemainthreadwndclass*", L"bosa_sdm_*", L"nuidialog"},
+         {L"mathtype"},
+         /*bypassGenieMin=*/true,
+         /*bypassGenieRestore=*/true,
+         /*preferScRestore=*/false,
+         /*ignoreFloating=*/false,
+         /*stageCompanion=*/true},
     };
 }
 
 std::string SerializeRulesJson(const std::vector<CompatRuleEntry>& rules) {
     JsonObject root;
-    root.Insert(L"schemaVersion", JsonValue::CreateNumberValue(1));
+    root.Insert(L"schemaVersion", JsonValue::CreateNumberValue(7));
     JsonArray arr;
     for (const auto& r : rules) {
         JsonObject item;
@@ -138,14 +173,17 @@ std::string SerializeRulesJson(const std::vector<CompatRuleEntry>& rules) {
         item.Insert(L"bypassGenieRestore", JsonValue::CreateBooleanValue(r.bypassGenieRestore));
         item.Insert(L"preferScRestore", JsonValue::CreateBooleanValue(r.preferScRestore));
         item.Insert(L"ignoreFloatingWindow", JsonValue::CreateBooleanValue(r.ignoreFloatingWindow));
+        item.Insert(L"stageCompanion", JsonValue::CreateBooleanValue(r.stageCompanion));
         arr.Append(item);
     }
     root.Insert(L"rules", arr);
     return Str::ToUtf8(std::wstring(root.Stringify()));
 }
 
-bool ParseRulesJson(const std::string& rawUtf8, std::vector<CompatRuleEntry>& outOverlay) {
+bool ParseRulesJson(const std::string& rawUtf8, std::vector<CompatRuleEntry>& outOverlay,
+                    int* outSchemaVersion = nullptr) {
     outOverlay.clear();
+    if (outSchemaVersion) *outSchemaVersion = 1;
     std::string clean = rawUtf8;
     if (clean.size() >= 3 && static_cast<uint8_t>(clean[0]) == 0xEF &&
         static_cast<uint8_t>(clean[1]) == 0xBB && static_cast<uint8_t>(clean[2]) == 0xBF) {
@@ -155,6 +193,12 @@ bool ParseRulesJson(const std::string& rawUtf8, std::vector<CompatRuleEntry>& ou
 
     JsonObject root{nullptr};
     if (!JsonObject::TryParse(Str::FromUtf8(clean), root) || root == nullptr) return false;
+    if (outSchemaVersion && root.HasKey(L"schemaVersion")) {
+        const auto sv = root.Lookup(L"schemaVersion");
+        if (sv.ValueType() == JsonValueType::Number) {
+            *outSchemaVersion = static_cast<int>(sv.GetNumber());
+        }
+    }
     if (!root.HasKey(L"rules")) return false;
     const auto rulesVal = root.Lookup(L"rules");
     if (rulesVal.ValueType() != JsonValueType::Array) return false;
@@ -193,6 +237,7 @@ bool ParseRulesJson(const std::string& rawUtf8, std::vector<CompatRuleEntry>& ou
         e.bypassGenieRestore = readBool(item, L"bypassGenieRestore", false);
         e.preferScRestore = readBool(item, L"preferScRestore", false);
         e.ignoreFloatingWindow = readBool(item, L"ignoreFloatingWindow", false);
+        e.stageCompanion = readBool(item, L"stageCompanion", false);
         outOverlay.push_back(std::move(e));
     }
     return true;
@@ -219,28 +264,49 @@ State& GetState() {
     return s;
 }
 
-void ReloadUnderLock(State& st, const std::wstring& filePath) {
+// Item 19 修复：将所有磁盘读写与 JSON 解析移出 st.mu 锁外执行，避免后台热更线程与 UI 线程持锁争抢卡顿！
+void LoadRulesFromDiskUnlocked(const std::wstring& filePath, std::vector<CompatRuleEntry>& outMerged,
+                               uint64_t& outMtime) {
     std::vector<CompatRuleEntry> merged = BuiltinDefaultRules();
 
     uint64_t mtime = QueryFileMtimeTicks(filePath);
     if (mtime == 0) {
-        // 首次启动落盘一份可读默认规则表，方便用户直接本地热改覆盖
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(filePath).parent_path(), ec);
         const std::string defaultJson = SerializeRulesJson(merged);
-        std::ofstream ofs(std::filesystem::path(filePath), std::ios::binary | std::ios::trunc);
-        if (ofs.is_open()) {
-            ofs.write(defaultJson.data(), static_cast<std::streamsize>(defaultJson.size()));
-            ofs.close();
+        if (atomic_file::Write(filePath, defaultJson)) {
             mtime = QueryFileMtimeTicks(filePath);
         }
     } else {
         std::ifstream ifs(std::filesystem::path(filePath), std::ios::binary);
         if (ifs.is_open()) {
             const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            ifs.close();  // 迁移时替换同一文件，先释放读取句柄。
             std::vector<CompatRuleEntry> overlay;
-            if (ParseRulesJson(raw, overlay)) {
+            int schemaVer = 1;
+            if (ParseRulesJson(raw, overlay, &schemaVer)) {
+                bool migratedWechat = false;
                 for (auto& ov : overlay) {
+                    // Item 2 无损升级迁移：将旧版 schemaVersion=1 默认生成的 wechat_pc.bypassGenieRestore=true 迁为 false
+                    if (schemaVer < 2 && ov.id == L"wechat_pc" && ov.bypassGenieRestore) {
+                        ov.bypassGenieRestore = false;
+                        migratedWechat = true;
+                    }
+                    // P0-14 无损升级迁移：从旧版 pdd_merchant 移除误加的微信 4.x 主窗类名 mmui::mainwindow
+                    if (schemaVer < 4 && ov.id == L"pdd_merchant") {
+                        auto itRm = std::remove_if(ov.windowClasses.begin(), ov.windowClasses.end(),
+                                                   [](const std::wstring& c) {
+                                                       return Str::ToLower(c) == L"mmui::mainwindow";
+                                                   });
+                        if (itRm != ov.windowClasses.end()) {
+                            ov.windowClasses.erase(itRm, ov.windowClasses.end());
+                            migratedWechat = true;
+                        }
+                    }
+                    if (schemaVer < 7 && ov.id == L"wegame_client" && !ov.bypassGenieMinimize) {
+                        ov.bypassGenieMinimize = true;
+                        migratedWechat = true;
+                    }
                     bool replaced = false;
                     if (!ov.id.empty()) {
                         for (auto& base : merged) {
@@ -255,15 +321,18 @@ void ReloadUnderLock(State& st, const std::wstring& filePath) {
                         merged.push_back(std::move(ov));
                     }
                 }
+                if (migratedWechat || schemaVer < 7) {
+                    const std::string updatedJson = SerializeRulesJson(merged);
+                    if (atomic_file::Write(filePath, updatedJson)) {
+                        mtime = QueryFileMtimeTicks(filePath);
+                    }
+                }
             }
         }
     }
 
-    st.initialized = true;
-    st.loadedPath = filePath;
-    st.lastMtime = mtime;
-    st.lastStatTickMs = GetTickCount64();
-    st.mergedRules = std::move(merged);
+    outMerged = std::move(merged);
+    outMtime = mtime;
 }
 
 }  // namespace
@@ -274,16 +343,33 @@ std::wstring CompatRules::RulesFilePath() {
 
 void CompatRules::EnsureLoaded(bool forceReload) {
     auto& st = GetState();
-    std::lock_guard<std::mutex> lk(st.mu);
     const std::wstring path = RulesFilePath();
     const ULONGLONG now = GetTickCount64();
-    if (!forceReload && st.initialized && st.loadedPath == path) {
-        if ((now - st.lastStatTickMs) < 3000ULL) return;
-        st.lastStatTickMs = now;
-        const uint64_t curMtime = QueryFileMtimeTicks(path);
-        if (curMtime == st.lastMtime && curMtime != 0) return;
+    uint64_t prevMtime = 0;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!forceReload && st.initialized && st.loadedPath == path) {
+            // Item 19 修复：将磁盘 stat 节流从 3 秒放宽至 30 秒，降低 UI 线程同步 GetFileAttributesExW 频率
+            if ((now - st.lastStatTickMs) < 30000ULL) return;
+            st.lastStatTickMs = now;
+            prevMtime = st.lastMtime;
+        }
     }
-    ReloadUnderLock(st, path);
+    if (!forceReload && prevMtime != 0) {
+        const uint64_t curMtime = QueryFileMtimeTicks(path);
+        if (curMtime == prevMtime) return;
+    }
+
+    std::vector<CompatRuleEntry> merged;
+    uint64_t newMtime = 0;
+    LoadRulesFromDiskUnlocked(path, merged, newMtime);
+
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.initialized = true;
+    st.loadedPath = path;
+    st.lastMtime = newMtime;
+    st.lastStatTickMs = GetTickCount64();
+    st.mergedRules = std::move(merged);
 }
 
 bool CompatRules::ApplyRemoteJson(const std::string& utf8Json) {
@@ -291,19 +377,9 @@ bool CompatRules::ApplyRemoteJson(const std::string& utf8Json) {
     if (!ParseRulesJson(utf8Json, parsed)) return false;
 
     const std::wstring path = RulesFilePath();
-    const std::wstring tmpPath = path + L".tmp";
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    {
-        std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) return false;
-        ofs.write(utf8Json.data(), static_cast<std::streamsize>(utf8Json.size()));
-        if (!ofs.good()) return false;
-    }
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
+    if (ec || !atomic_file::Write(path, utf8Json)) return false;
     EnsureLoaded(true);
     return true;
 }
@@ -353,6 +429,7 @@ CompatDecision CompatRules::Evaluate(const std::wstring& exeNameOrPath,
             out.bypassGenieRestore = out.bypassGenieRestore || r.bypassGenieRestore;
             out.preferScRestore = out.preferScRestore || r.preferScRestore;
             out.ignoreFloatingWindow = out.ignoreFloatingWindow || r.ignoreFloatingWindow;
+            out.stageCompanion = out.stageCompanion || r.stageCompanion;
         }
     }
     return out;

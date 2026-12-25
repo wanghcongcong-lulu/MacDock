@@ -1,4 +1,8 @@
 #include "pch.h"
+#include "ui/QueryIme.h"
+#include "ui/PanelFit.h"
+#include "core/VeyrellCommands.h"
+#include "shell/ClipboardIO.h"
 
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
@@ -9,6 +13,7 @@
 #include "shell/Launcher.h"
 #include "ui/ContextMenuWindow.h"
 #include "ui/LaunchpadLogic.h"
+#include "core/SpotlightCatalog.h"
 #include "ui/LaunchpadWindow.h"
 #include "ui/MacAppIcons.h"
 #include "ui/MacIcons.h"
@@ -62,6 +67,16 @@ std::wstring MakeAppIconKey(const std::wstring& targetLower, const std::wstring&
     key.append(targetLower);
     key.push_back(L'|');
     key.append(nameLower);
+    return key;
+}
+
+std::wstring MakeDecodeCacheKey(const std::wstring& iconKey, int iconPx, bool useMac) {
+    std::wstring key;
+    key.reserve(iconKey.size() + 12);
+    key.append(iconKey);
+    key.push_back(L'|');
+    key.append(std::to_wstring(iconPx));
+    key.push_back(useMac ? L'M' : L'W');
     return key;
 }
 
@@ -140,10 +155,23 @@ size_t LaunchpadWindow::AppCount() const {
 }
 
 void LaunchpadWindow::RebuildAppIndexMap() {
+    // This cache describes the old index (target + display name), not the
+    // per-command preference key. A re-added variant may share an icon with
+    // a surviving one. Retain ready bitmaps and requeue only missing entries.
+    if (m_bgState) {
+        std::lock_guard<std::mutex> lock(m_bgState->mutex);
+        m_bgState->decodedTargets.clear();
+    }
     m_appIndexByTarget.clear();
     m_appIndexByTarget.reserve(m_allApps.size());
+    std::unordered_map<std::wstring,size_t> counts,ordinal;
+    for (const auto& app:m_allApps) ++counts[app.nameLower];
     for (size_t i = 0; i < m_allApps.size(); ++i) {
-        m_appIndexByTarget[MakeAppIconKey(m_allApps[i].targetLower, m_allApps[i].nameLower)].push_back(i);
+        auto& app=m_allApps[i];
+        app.stateKey=spotlight_catalog::PreferenceKey(app.targetLower,app.args);
+        app.displayLabel=app.name;
+        if (counts[app.nameLower]>1) app.displayLabel+=L" · "+std::to_wstring(++ordinal[app.nameLower]);
+        m_appIndexByTarget[MakeAppIconKey(app.targetLower,app.nameLower)].push_back(i);
     }
     m_appCount.store(m_allApps.size());
 }
@@ -152,12 +180,12 @@ size_t LaunchpadWindow::CountExistingHiddenApps() const {
     if (m_hiddenTargets.empty() || m_allApps.empty()) return 0;
     size_t count = 0;
     for (const auto& a : m_allApps) {
-        if (m_hiddenTargets.count(a.targetLower) > 0) ++count;
+        if (m_hiddenTargets.count(a.stateKey) > 0) ++count;
     }
     return count;
 }
 
-void LaunchpadWindow::InvalidateGpuIcons() {
+void LaunchpadWindow::ReleaseIconAndGridSurfaces() {
     for (auto& a : m_allApps) {
         a.gpuBitmap = nullptr;
         a.gpuIconBrush = nullptr;
@@ -182,8 +210,16 @@ void LaunchpadWindow::InvalidateGpuIcons() {
         sl.labelSurfW = 0;
         sl.labelSurfH = 0;
     }
-    if (m_hoverPillVisual) m_hoverPillVisual.Brush(nullptr);
-    if (m_focusRingVisual) m_focusRingVisual.Brush(nullptr);
+    if (m_hoverPillVisual) {
+        m_hoverPillVisual.Brush(nullptr);
+        m_hoverPillVisual.IsVisible(false);
+    }
+    if (m_focusRingVisual) {
+        m_focusRingVisual.Brush(nullptr);
+        m_focusRingVisual.IsVisible(false);
+    }
+    m_lastHoverPillVis = false;
+    m_lastFocusRingVis = false;
     m_hoverPillBrush = nullptr;
     m_focusRingBrush = nullptr;
     m_selBatchBrush = nullptr;
@@ -198,7 +234,18 @@ void LaunchpadWindow::InvalidateGpuIcons() {
     m_gridSurface = nullptr;
     m_gridSurfW = 0;
     m_gridSurfH = 0;
+}
+
+void LaunchpadWindow::InvalidateGpuIcons() {
+    ReleaseIconAndGridSurfaces();
     m_glass.ReleaseSurfaces();
+    if (m_visible && m_hwnd && m_host && m_gfx) {
+        const RECT rc = PrepareWindowModeSurface();
+        RebuildPageSlots();
+        Redraw();
+        ApplyVisualTransforms();
+        CommitWindowGeometry(rc, false);
+    }
 }
 
 void LaunchpadWindow::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx,
@@ -249,7 +296,7 @@ void LaunchpadWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graphic
 
 bool LaunchpadWindow::IsCustomAppTarget(const std::wstring& targetLower) const {
     for (const auto& ca : m_customApps) {
-        if (AppResolver::NormalizeLower(ca.target) == targetLower) return true;
+        if (spotlight_catalog::PreferenceKey(AppResolver::NormalizeLower(ca.target),ca.args)==targetLower) return true;
     }
     return false;
 }
@@ -257,7 +304,7 @@ bool LaunchpadWindow::IsCustomAppTarget(const std::wstring& targetLower) const {
 void LaunchpadWindow::RemoveCustomAppByTarget(const std::wstring& targetLower) {
     bool removed = false;
     for (auto it = m_customApps.begin(); it != m_customApps.end();) {
-        if (AppResolver::NormalizeLower(it->target) == targetLower) {
+        if (spotlight_catalog::PreferenceKey(AppResolver::NormalizeLower(it->target),it->args)==targetLower) {
             it = m_customApps.erase(it);
             removed = true;
         } else {
@@ -266,7 +313,7 @@ void LaunchpadWindow::RemoveCustomAppByTarget(const std::wstring& targetLower) {
     }
     if (removed) {
         for (auto it = m_allApps.begin(); it != m_allApps.end();) {
-            if (it->targetLower == targetLower) {
+            if (it->stateKey == targetLower) {
                 it = m_allApps.erase(it);
             } else {
                 ++it;
@@ -291,7 +338,7 @@ void LaunchpadWindow::MergeCustomAppsIntoScanned() {
         const std::wstring nLow = AppResolver::NormalizeLower(dispName);
         bool exists = false;
         for (const auto& ex : m_allApps) {
-            if (ex.targetLower == tLow || ex.nameLower == nLow) {
+            if (ex.targetLower == tLow && ex.args==ca.args) {
                 exists = true;
                 break;
             }
@@ -301,6 +348,7 @@ void LaunchpadWindow::MergeCustomAppsIntoScanned() {
             e.name = dispName;
             e.nameLower = nLow;
             e.pinyinInitials = ExtractPinyinInitials(dispName);
+            e.pinyinFull = ExtractPinyinFull(dispName);
             e.target = ca.target;
             e.targetLower = tLow;
             e.args = ca.args;
@@ -312,7 +360,7 @@ void LaunchpadWindow::MergeCustomAppsIntoScanned() {
         }
     }
     if (addedAny) {
-        std::sort(m_allApps.begin(), m_allApps.end(),
+        std::stable_sort(m_allApps.begin(), m_allApps.end(),
                   [](const AppEntry& a, const AppEntry& b) { return a.nameLower < b.nameLower; });
         RebuildAppIndexMap();
         SyncIconLoadQueue();
@@ -350,7 +398,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
 
         bool inCustom = false;
         for (const auto& ex : m_customApps) {
-            if (AppResolver::NormalizeLower(ex.target) == tLow) {
+            if (ex.args.empty() && AppResolver::NormalizeLower(ex.target) == tLow) {
                 inCustom = true;
                 break;
             }
@@ -364,7 +412,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
             std::wstring matchedTargetLow = tLow;
             bool existsInAll = false;
             for (const auto& ex : m_allApps) {
-                if (ex.targetLower == tLow || ex.nameLower == nLow) {
+                if (ex.targetLower == tLow && ex.args.empty()) {
                     existsInAll = true;
                     matchedTargetLow = ex.targetLower;
                     break;
@@ -378,6 +426,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
                 e.name = friendly;
                 e.nameLower = nLow;
                 e.pinyinInitials = ExtractPinyinInitials(friendly);
+                e.pinyinFull = ExtractPinyinFull(friendly);
                 e.target = expanded;
                 e.targetLower = tLow;
                 const std::filesystem::path tp(expanded);
@@ -392,7 +441,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
                         e.icon = IconExtractor::Extract(expanded, iconPx);
                     }
                     e.needsSquirclePlate = !e.isMacReplaced && NeedsMacSquircleBacking(e.icon);
-                    e.iconReady = true;
+                    e.iconReady = !e.icon.Empty();
                 }
                 m_allApps.push_back(std::move(e));
                 allAppsMutated = true;
@@ -407,7 +456,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
     }
 
     if (allAppsMutated) {
-        std::sort(m_allApps.begin(), m_allApps.end(),
+        std::stable_sort(m_allApps.begin(), m_allApps.end(),
                   [](const AppEntry& a, const AppEntry& b) { return a.nameLower < b.nameLower; });
         RebuildAppIndexMap();
     }
@@ -432,7 +481,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
         if (!lastTargetLower.empty()) {
             for (size_t fi = 0; fi < m_filtered.size(); ++fi) {
                 const size_t appIdx = m_filtered[fi];
-                if (appIdx < m_allApps.size() && m_allApps[appIdx].targetLower == lastTargetLower) {
+                if (appIdx < m_allApps.size() && m_allApps[appIdx].stateKey == lastTargetLower) {
                     const int perPage = std::max(1, ItemsPerPage());
                     m_page = static_cast<int>(fi) / perPage;
                     break;
@@ -445,7 +494,7 @@ size_t LaunchpadWindow::AddCustomAppPaths(const std::vector<std::wstring>& paths
         if (!lastTargetLower.empty()) {
             for (size_t si = 0; si < m_pageSlots.size(); ++si) {
                 const size_t appIdx = m_pageSlots[si].appIndex;
-                if (appIdx < m_allApps.size() && m_allApps[appIdx].targetLower == lastTargetLower) {
+                if (appIdx < m_allApps.size() && m_allApps[appIdx].stateKey == lastTargetLower) {
                     m_focusCell = static_cast<int>(si);
                     break;
                 }
@@ -512,7 +561,7 @@ void LaunchpadWindow::PromptAndAddCustomApps() {
 }
 
 std::wstring LaunchpadWindow::EffectiveCategoryFor(const AppEntry& a) const {
-    auto it = m_customCategories.find(a.targetLower);
+    auto it = m_customCategories.find(a.stateKey);
     if (it != m_customCategories.end() && !it->second.empty()) return it->second;
     return a.autoCategory;
 }
@@ -538,19 +587,37 @@ void LaunchpadWindow::PrewarmAsync(const DockConfig& config, float dpiScale) {
         const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
         std::vector<ScannedAppData> scannedApps;
-        std::unordered_set<std::wstring> seenNames;
-        auto addApp = [&](const std::wstring& name, const std::wstring& target, const std::wstring& args) {
+        std::unordered_map<std::wstring, std::vector<std::wstring>> seenNames;
+        std::unordered_set<std::wstring> seenTargets;
+        auto addApp = [&](const std::wstring& name, const std::wstring& target, const std::wstring& args,
+                          bool allowDuplicateName = false) {
             if (name.empty() || target.empty()) return;
             const std::wstring lower = AppResolver::NormalizeLower(name);
+            const std::wstring tLow = AppResolver::NormalizeLower(target);
             if (IsNoiseAppName(lower)) return;
-            if (!seenNames.insert(lower).second) return;
+            if (!seenTargets.insert(spotlight_catalog::Key({name,Str::ExpandEnv(target),args,L""})).second) return;
+            auto& sameName = seenNames[lower];
+            auto resolveExe = [](const std::wstring& value) {
+                if (value.rfind(L"shell:appsfolder\\", 0) == 0)
+                    return AppResolver::NormalizeLower(AppResolver::ResolveAppsFolderExePath(value.substr(17)));
+                return std::filesystem::path(value).extension() == L".lnk"
+                    ? AppResolver::NormalizeLower(AppResolver::ResolveShortcutTarget(value)) : value;
+            };
+            if (!allowDuplicateName && !sameName.empty()) {
+                const auto exe = resolveExe(tLow);
+                for (const auto& other : sameName) {
+                    if (!AppResolver::DifferentInstallations(exe, resolveExe(other))) return;
+                }
+            }
+            sameName.push_back(tLow);
 
             ScannedAppData e;
             e.name = name;
             e.nameLower = lower;
             e.pinyinInitials = ExtractPinyinInitials(name);
+            e.pinyinFull = ExtractPinyinFull(name);
             e.target = target;
-            e.targetLower = AppResolver::NormalizeLower(target);
+            e.targetLower = tLow;
             e.args = args;
             const std::filesystem::path tp(Str::ExpandEnv(target));
             e.targetStemLower = AppResolver::NormalizeLower(tp.stem().wstring());
@@ -560,10 +627,10 @@ void LaunchpadWindow::PrewarmAsync(const DockConfig& config, float dpiScale) {
 
         for (const auto& ca : customCopy) {
             const std::wstring disp = ca.name.empty() ? AppResolver::FriendlyNameForPath(ca.target) : ca.name;
-            addApp(disp, ca.target, ca.args);
+            addApp(disp, ca.target, ca.args, true);
         }
         for (const auto& p : pinnedCopy) {
-            addApp(p.name, p.target, p.args);
+            addApp(p.name, p.target, p.args,true);
         }
 
         if (!state->shuttingDown.load()) {
@@ -593,8 +660,8 @@ void LaunchpadWindow::PrewarmAsync(const DockConfig& config, float dpiScale) {
                         winrt::com_ptr<IShellItem2> item2;
                         if (SUCCEEDED(child->QueryInterface(IID_PPV_ARGS(item2.put()))) && item2) {
                             PWSTR aumid = nullptr;
-                            if (SUCCEEDED(item2->GetString(pkAumid, &aumid)) && aumid && *aumid) {
-                                target = std::wstring(L"shell:AppsFolder\\") + aumid;
+                            if (SUCCEEDED(item2->GetString(pkAumid, &aumid)) && aumid) {
+                                if (*aumid) target = std::wstring(L"shell:AppsFolder\\") + aumid;
                                 CoTaskMemFree(aumid);
                             }
                         }
@@ -633,7 +700,7 @@ void LaunchpadWindow::PrewarmAsync(const DockConfig& config, float dpiScale) {
         scanFolder(FOLDERID_CommonPrograms);
         scanFolder(FOLDERID_Programs);
 
-        std::sort(scannedApps.begin(), scannedApps.end(),
+        std::stable_sort(scannedApps.begin(), scannedApps.end(),
                   [](const ScannedAppData& a, const ScannedAppData& b) { return a.nameLower < b.nameLower; });
 
         if (!state->shuttingDown.load()) {
@@ -675,10 +742,11 @@ bool LaunchpadWindow::ApplyPendingScannedApps() {
     // 先合并已在途解码完成的图标，再在主 UI 线程无损保留全部已有 GPU Surface / Brush
     DrainCompletedIcons();
 
-    std::unordered_map<std::wstring, AppEntry> prevByTarget;
-    prevByTarget.reserve(m_allApps.size());
+    std::unordered_map<std::wstring, AppEntry> prevByKey;
+    prevByKey.reserve(m_allApps.size());
     for (auto& oldApp : m_allApps) {
-        prevByTarget.emplace(oldApp.targetLower, std::move(oldApp));
+        const std::wstring key = MakeAppIconKey(oldApp.targetLower, oldApp.nameLower);
+        prevByKey.emplace(key, std::move(oldApp));
     }
 
     std::vector<AppEntry> merged;
@@ -688,14 +756,16 @@ bool LaunchpadWindow::ApplyPendingScannedApps() {
         app.name = std::move(sd.name);
         app.nameLower = std::move(sd.nameLower);
         app.pinyinInitials = std::move(sd.pinyinInitials);
+        app.pinyinFull = std::move(sd.pinyinFull);
         app.targetStemLower = std::move(sd.targetStemLower);
         app.targetLower = std::move(sd.targetLower);
         app.target = std::move(sd.target);
         app.args = std::move(sd.args);
         app.autoCategory = std::move(sd.autoCategory);
 
-        auto it = prevByTarget.find(app.targetLower);
-        if (it != prevByTarget.end()) {
+        const std::wstring iconKey = MakeAppIconKey(app.targetLower, app.nameLower);
+        auto it = prevByKey.find(iconKey);
+        if (it != prevByKey.end()) {
             if (it->second.iconReady) {
                 app.icon = std::move(it->second.icon);
                 app.isMacReplaced = it->second.isMacReplaced;
@@ -708,6 +778,7 @@ bool LaunchpadWindow::ApplyPendingScannedApps() {
                 app.gpuIconHadPlate = it->second.gpuIconHadPlate;
             }
             if (it->second.labelSurface) {
+                app.bakedLabel=std::move(it->second.bakedLabel);
                 app.labelSurface = std::move(it->second.labelSurface);
                 app.labelBrush = std::move(it->second.labelBrush);
                 app.labelSurfW = it->second.labelSurfW;
@@ -722,7 +793,7 @@ bool LaunchpadWindow::ApplyPendingScannedApps() {
     m_allApps = std::move(merged);
     RebuildAppIndexMap();
     if (!m_visible) {
-        m_dpiScale = std::max(m_dpiScale, scanDpi);
+        m_dpiScale = std::max(1.0f, scanDpi);
         m_useMacIcons = scanUseMac;
     }
     m_scanned.store(true);
@@ -758,7 +829,7 @@ bool LaunchpadWindow::DrainCompletedIcons() {
                 app.icon = (k + 1 == indices.size()) ? std::move(res.icon) : res.icon;
                 app.isMacReplaced = res.isMacReplaced;
                 app.needsSquirclePlate = res.needsSquirclePlate;
-                app.iconReady = true;
+                app.iconReady = !app.icon.Empty();
                 applied = true;
             }
         }
@@ -791,7 +862,7 @@ void LaunchpadWindow::SyncIconLoadQueue() {
         for (const auto& app : m_allApps) {
             if (prioJobs.size() >= 42) break;
             const std::wstring iconKey = MakeAppIconKey(app.targetLower, app.nameLower);
-            if (!app.iconReady && m_hiddenTargets.count(app.targetLower) == 0 &&
+            if (!app.iconReady && m_hiddenTargets.count(app.stateKey) == 0 &&
                 prioSet.insert(iconKey).second) {
                 prioJobs.push_back({iconKey, app.target, app.name, true});
             }
@@ -825,15 +896,16 @@ void LaunchpadWindow::EnsureAppsScanned(const std::vector<DockItemConfig>& pinne
     // 冷启动极速抢先打开时，绝不在主 UI 线程阻塞扫 AppsFolder / 开始菜单磁盘！
     // 立即先用内存里的自定义应用 + 固定栏应用 <1ms 上屏，并确保后台预扫描线程正在运行，扫完后无感补齐。
     if (m_allApps.empty()) {
-        std::unordered_set<std::wstring> seenNames;
+        std::unordered_set<std::wstring> seenTargets;
         auto addSeed = [&](const std::wstring& name, const std::wstring& target, const std::wstring& args) {
             if (name.empty() || target.empty()) return;
             const std::wstring lower = AppResolver::NormalizeLower(name);
-            if (IsNoiseAppName(lower) || !seenNames.insert(lower).second) return;
+            if (IsNoiseAppName(lower) || !seenTargets.insert(spotlight_catalog::Key({name,Str::ExpandEnv(target),args,L""})).second) return;
             AppEntry e;
             e.name = name;
             e.nameLower = lower;
             e.pinyinInitials = ExtractPinyinInitials(name);
+            e.pinyinFull = ExtractPinyinFull(name);
             e.target = target;
             e.targetLower = AppResolver::NormalizeLower(target);
             e.args = args;
@@ -849,7 +921,7 @@ void LaunchpadWindow::EnsureAppsScanned(const std::vector<DockItemConfig>& pinne
         for (const auto& p : pinned) {
             addSeed(p.name, p.target, p.args);
         }
-        std::sort(m_allApps.begin(), m_allApps.end(),
+        std::stable_sort(m_allApps.begin(), m_allApps.end(),
                   [](const AppEntry& a, const AppEntry& b) { return a.nameLower < b.nameLower; });
         RebuildAppIndexMap();
     }
@@ -903,7 +975,8 @@ void LaunchpadWindow::StartBackgroundIconLoader() {
                 while (!state->priorityQueue.empty()) {
                     IconLoadJob cand = std::move(state->priorityQueue.back());
                     state->priorityQueue.pop_back();
-                    if (state->decodedTargets.count(cand.iconKey) == 0) {
+                    const std::wstring cacheKey = MakeDecodeCacheKey(cand.iconKey, iconPx, useMac);
+                    if (state->decodedTargets.count(cacheKey) == 0) {
                         job = std::move(cand);
                         gotJob = true;
                         break;
@@ -912,7 +985,8 @@ void LaunchpadWindow::StartBackgroundIconLoader() {
                 while (!gotJob && !state->normalQueue.empty()) {
                     IconLoadJob cand = std::move(state->normalQueue.back());
                     state->normalQueue.pop_back();
-                    if (state->decodedTargets.count(cand.iconKey) == 0) {
+                    const std::wstring cacheKey = MakeDecodeCacheKey(cand.iconKey, iconPx, useMac);
+                    if (state->decodedTargets.count(cacheKey) == 0) {
                         job = std::move(cand);
                         gotJob = true;
                         break;
@@ -946,7 +1020,10 @@ void LaunchpadWindow::StartBackgroundIconLoader() {
                     state->completedIcons.clear();
                     state->completedGeneration = gen;
                 }
-                state->decodedTargets.insert(job.iconKey);
+                // 仅当成功提取出有效位图时写入 decodedTargets（含 iconPx/useMac），失败空图不永久封禁重试
+                if (!bmp.Empty()) {
+                    state->decodedTargets.insert(MakeDecodeCacheKey(job.iconKey, iconPx, useMac));
+                }
                 state->completedIcons.push_back(
                     {std::move(job.iconKey), std::move(bmp), macRep, needPlate, job.priority});
             }
@@ -981,65 +1058,103 @@ RECT LaunchpadWindow::PrepareWindowModeSurface() {
     m_monTopPx = mi.rcMonitor.top;
     const int monW = std::max(480, static_cast<int>(mi.rcMonitor.right - mi.rcMonitor.left));
     const int monH = std::max(360, static_cast<int>(mi.rcMonitor.bottom - mi.rcMonitor.top));
-    const float maxWDip = std::max(760.0f, static_cast<float>(monW) / m_dpiScale - 36.0f);
-    const float maxHDip = std::max(480.0f, static_cast<float>(monH) / m_dpiScale - 56.0f);
+    const float nativeScale=panel_fit::Dpi(mon,m_dpiScale);
+    m_dpiScale=m_windowed ? panel_fit::Scale(mi.rcWork,nativeScale,{760.f,480.f,18.f}) : nativeScale;
+    const float roomW=static_cast<float>(mi.rcWork.right-mi.rcWork.left-2);
+    const float roomH=static_cast<float>(mi.rcWork.bottom-mi.rcWork.top-2);
+    const float maxWDip = std::max(760.f,std::floor(roomW/m_dpiScale-36.f));
+    const float maxHDip = std::max(480.f,std::floor(roomH/m_dpiScale-36.f));
+
+    // 轻量采样目标屏幕中心区 16x9 缩略亮度（使用 COLORONCOLOR 消除 HALFTONE 40-120ms GPU 同步回读滤波卡顿，并按显示器缓存 15s）
+    const ULONGLONG nowLumMs = GetTickCount64();
+    if (!m_visible && (!m_hasBgLumSample || m_sampledBgMonitor != mon || (nowLumMs - m_lastBgLumSampleMs) >= 15000ULL)) {
+        if (HDC screenDc = GetDC(nullptr)) {
+            HDC memDc = CreateCompatibleDC(screenDc);
+            if (memDc) {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = 16;
+                bmi.bmiHeader.biHeight = -9;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                void* bits = nullptr;
+                HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (dib && bits) {
+                    HGDIOBJ old = SelectObject(memDc, dib);
+                    SetStretchBltMode(memDc, COLORONCOLOR);
+                    const int sx = mi.rcMonitor.left + monW / 6;
+                    const int sy = mi.rcMonitor.top + monH / 6;
+                    const int sw = std::max(16, (monW * 2) / 3);
+                    const int sh = std::max(9, (monH * 2) / 3);
+                    if (StretchBlt(memDc, 0, 0, 16, 9, screenDc, sx, sy, sw, sh, SRCCOPY)) {
+                        const auto* px = static_cast<const uint8_t*>(bits);
+                        double lumSum = 0.0;
+                        constexpr int kTotal = 16 * 9;
+                        for (int i = 0; i < kTotal; ++i) {
+                            const uint8_t b = px[i * 4 + 0];
+                            const uint8_t g = px[i * 4 + 1];
+                            const uint8_t r = px[i * 4 + 2];
+                            lumSum += static_cast<double>(launchpad_logic::ComputeRelativeLuminance(r, g, b));
+                        }
+                        m_sampledBgLum = static_cast<float>(lumSum / static_cast<double>(kTotal));
+                        m_hasBgLumSample = true;
+                        m_sampledBgMonitor = mon;
+                        m_lastBgLumSampleMs = nowLumMs;
+                    }
+                    SelectObject(memDc, old);
+                    DeleteObject(dib);
+                }
+                DeleteDC(memDc);
+            }
+            ReleaseDC(nullptr, screenDc);
+        }
+    }
 
     // 统一程序坞 (Dock) 与启动台 (Launchpad) 的液态毛玻璃光学底座公式，同时严格保留启动台独立透明度滑块控制！
-    // 关键修复：0% 全透明或全透无雾（effAlpha < 1.5%）时关闭 HostBackdrop 采样，杜绝 Win11 DWM 大窗口 HostBackdrop 退化纯黑；
-    // 模糊半径钳制上限对齐外观菜单全部档位（0px / 10px / 16px / 30px）。
+    // Item 15：经 ResolveClearGlassSurface 闭环解算「iOS 26 清透」底色与白字对比度，彻底根治亮壁纸/浅色主题白底白字。
     float effAlpha = mathx::Clamp(m_glassOpacity, 0.0f, 0.92f);
     float effBlur = mathx::Clamp(m_blurRadius, 0.0f, 30.0f);
     m_theme = m_sysTheme.ResolveDockStyle(m_dockTheme, m_dockTintStyle, effAlpha);
-    // 严格保留系统透明/节能状态：Win11 节能模式下关闭 HostBackdrop 杜绝纯黑，同时维持清透半透明底衬！
     m_theme.transparency = m_sysTheme.transparency;
 
+    const bool preferLightFrost = (m_dockTintStyle == L"frost_white" || m_dockTheme == L"pearl_frost");
+    const auto resolved = launchpad_logic::ResolveClearGlassSurface(
+        m_glassStyle, m_theme.dark, m_theme.tint.r, m_theme.tint.g, m_theme.tint.b, effAlpha,
+        preferLightFrost, m_hasBgLumSample, m_sampledBgLum);
+    m_theme.dark = resolved.dark;
+    m_theme.tint = RgbaColor{resolved.tintR, resolved.tintG, resolved.tintB, resolved.tintA};
+    effAlpha = resolved.effectiveAlpha;
+
     if (m_glassStyle == L"zero_pure") {
-        m_theme.dark = true;
-        effBlur = (effAlpha < 0.02f) ? 0.0f : std::min(effBlur, 6.0f);
-        m_theme.tint = RgbaColor{225, 240, 255, static_cast<uint8_t>(std::clamp(effAlpha * 255.0f, 0.0f, 220.0f))};
+        effBlur = (m_glassOpacity < 0.02f) ? 0.0f : std::min(effBlur, 6.0f);
     } else if (m_glassStyle == L"aurora_prism") {
-        m_theme.dark = true;
-        effBlur = (effAlpha < 0.015f || m_blurRadius <= 0.5f) ? 0.0f : std::clamp(effBlur, 8.0f, 30.0f);
-        m_theme.tint = RgbaColor{156, 210, 255, static_cast<uint8_t>(std::clamp(effAlpha * 255.0f, 0.0f, 235.0f))};
+        effBlur = (m_blurRadius <= 0.5f) ? 0.0f : std::clamp(effBlur, 8.0f, 30.0f);
     } else if (m_glassStyle == L"frosted_silk") {
-        effBlur = (effAlpha < 0.015f || m_blurRadius <= 0.5f) ? 0.0f : std::clamp(effBlur, 10.0f, 30.0f);
-        if (effAlpha < 0.44f) m_theme.dark = true;
-        m_theme.tint.a = static_cast<uint8_t>(std::clamp(effAlpha * 255.0f, 0.0f, 235.0f));
+        effBlur = (m_blurRadius <= 0.5f) ? 0.0f : std::clamp(effBlur, 10.0f, 30.0f);
     } else {
-        // 默认 "ios26_clear" 与 "sync_dock"：与程序坞共享一致的光学质感，0% 全透明时直接透出桌面壁纸
-        if (effAlpha < 0.015f) {
+        if (m_blurRadius <= 0.5f) {
             effBlur = 0.0f;
-        } else if (m_blurRadius > 0.5f) {
+        } else {
             effBlur = std::clamp(effBlur, 8.0f, 30.0f);
         }
-        if (effAlpha < 0.42f && m_dockTintStyle != L"frost_white" && m_dockTheme != L"pearl_frost") {
-            m_theme.dark = true;
-        }
-        m_theme.tint.a = static_cast<uint8_t>(std::clamp(effAlpha * 255.0f, 0.0f, 235.0f));
     }
     m_theme.tooltipText = m_theme.dark ? RgbaColor{248, 250, 255, 255} : RgbaColor{20, 22, 28, 255};
-    m_theme.separator = m_theme.dark ? RgbaColor{255, 255, 255, 76} : RgbaColor{18, 24, 38, 52};
+    m_theme.separator = m_theme.dark ? RgbaColor{255, 255, 255, 86} : RgbaColor{18, 24, 38, 52};
 
     RECT targetRc{};
     if (m_windowed) {
         m_widthDip = mathx::Clamp(m_customWidthDip, 760.0f, maxWDip);
         m_heightDip = mathx::Clamp(m_customHeightDip, 480.0f, maxHDip);
-        m_glass.ConfigureCard(m_widthDip, m_heightDip, 18.0f, 32.0f, m_dpiScale, m_theme, effBlur,
+        m_glass.ConfigureCard(m_widthDip, m_heightDip, 18.0f, 22.0f, m_dpiScale, m_theme, effBlur,
                               effAlpha, true);
         const int winW = m_glass.WindowWidthPx();
         const int winH = m_glass.WindowHeightPx();
-        int x = static_cast<int>(mi.rcWork.left) +
-                (static_cast<int>(mi.rcWork.right - mi.rcWork.left) - winW) / 2;
-        int y = static_cast<int>(mi.rcWork.top) +
-                std::max<int>(10, (static_cast<int>(mi.rcWork.bottom - mi.rcWork.top) - winH) / 2);
-        if (m_hasCustomPos && m_customPosMonitor == m_monitor) {
-            const int minX = static_cast<int>(mi.rcMonitor.left) - 40;
-            const int maxX = std::max(minX, static_cast<int>(mi.rcMonitor.right) - winW + 40);
-            const int minY = static_cast<int>(mi.rcMonitor.top) - 10;
-            const int maxY = std::max(minY, static_cast<int>(mi.rcMonitor.bottom) - winH + 40);
-            x = std::clamp(m_winLeftPx, minX, maxX);
-            y = std::clamp(m_winTopPx, minY, maxY);
-        }
+        const bool custom=m_hasCustomPos && m_customPosMonitor==m_monitor;
+        const auto origin=panel_fit::Place(mi.rcWork,winW,winH,
+            custom ? m_winLeftPx : mi.rcWork.left+(mi.rcWork.right-mi.rcWork.left-winW)/2,
+            custom ? m_winTopPx : mi.rcWork.top+(mi.rcWork.bottom-mi.rcWork.top-winH)/2);
+        const int x=origin.x, y=origin.y;
         m_winLeftPx = x;
         m_winTopPx = y;
         targetRc = {x, y, x + winW, y + winH};
@@ -1224,6 +1339,16 @@ bool LaunchpadWindow::VisiblePageHasPendingIcons() const {
 }
 
 void LaunchpadWindow::SyncConfig(const DockConfig& config, const Theme& sysTheme) {
+    const bool useMacChanged = (config.useMacSystemIcons != m_useMacIcons);
+    std::unordered_set<std::wstring> prevCustomTargets;
+    for (const auto& ca : m_customApps) {
+        if (!ca.target.empty()) prevCustomTargets.insert(spotlight_catalog::PreferenceKey(AppResolver::NormalizeLower(ca.target),ca.args));
+    }
+    std::unordered_set<std::wstring> nextCustomTargets;
+    for (const auto& ca : config.launchpadCustomApps) {
+        if (!ca.target.empty()) nextCustomTargets.insert(spotlight_catalog::PreferenceKey(AppResolver::NormalizeLower(ca.target),ca.args));
+    }
+
     m_sysTheme = sysTheme;
     m_dockTheme = config.dockTheme;
     m_dockTintStyle = config.dockTintStyle;
@@ -1243,8 +1368,47 @@ void LaunchpadWindow::SyncConfig(const DockConfig& config, const Theme& sysTheme
     }
     m_customCategories = config.launchpadAppCategories;
     m_useCounts = config.launchpadUseCounts;
+
+    // 同步移除已在设置中删除的自定义应用，避免幽灵残留
+    bool removedCustom = false;
+    for (const auto& oldT : prevCustomTargets) {
+        if (nextCustomTargets.count(oldT) == 0) {
+            for (auto it = m_allApps.begin(); it != m_allApps.end();) {
+                if (it->stateKey == oldT) {
+                    it = m_allApps.erase(it);
+                    removedCustom = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    if (removedCustom) RebuildAppIndexMap();
+
+    if (useMacChanged) {
+        m_useMacIcons = config.useMacSystemIcons;
+        if (m_bgState) {
+            std::lock_guard<std::mutex> lock(m_bgState->mutex);
+            m_bgState->iconGeneration.fetch_add(1);
+            m_bgState->priorityQueue.clear();
+            m_bgState->normalQueue.clear();
+            m_bgState->decodedTargets.clear();
+            m_bgState->completedIcons.clear();
+        }
+        for (auto& a : m_allApps) {
+            a.iconReady = false;
+            a.gpuBitmap = nullptr;
+            a.gpuIconBrush = nullptr;
+            a.gpuIconSurface = nullptr;
+            a.gpuIconSurfacePx = 0;
+        }
+    }
+
     ApplyPendingScannedApps();
     MergeCustomAppsIntoScanned();
+    if (useMacChanged) {
+        SyncIconLoadQueue();
+    }
 
     if (m_visible && m_hwnd) {
         const RECT rc = PrepareWindowModeSurface();
@@ -1366,7 +1530,25 @@ void LaunchpadWindow::Toggle(const DockConfig& config, HMONITOR monitor, float d
     m_dockTheme = config.dockTheme;
     m_dockTintStyle = config.dockTintStyle;
     m_dockGlassOpacity = config.glassOpacity;
+    const float prevDpiScale = m_dpiScale;
     m_dpiScale = std::max(1.0f, dpiScale);
+    if (std::fabs(m_dpiScale - prevDpiScale) > 0.01f) {
+        const int wantPx = mathx::Clamp(static_cast<int>(std::lround(76.0f * m_dpiScale)), 96, 144);
+        for (auto& a : m_allApps) {
+            if (a.iconReady && !a.icon.Empty() && std::max(a.icon.width, a.icon.height) + 8 < wantPx) {
+                a.iconReady = false;
+                a.gpuBitmap = nullptr;
+                a.gpuIconBrush = nullptr;
+                a.gpuIconSurface = nullptr;
+                a.gpuIconSurfacePx = 0;
+            }
+        }
+    }
+    m_pressedAction.clear();
+    m_rightAction.clear();
+    m_pressedCell = -1;
+    m_rightPressedCell = -2;
+    m_glassMenuOpen = false;
     m_hiddenTargets.clear();
     for (const auto& h : config.launchpadHiddenApps) {
         m_hiddenTargets.insert(AppResolver::NormalizeLower(h));
@@ -1463,7 +1645,12 @@ void LaunchpadWindow::Hide() {
     m_batchSelected.clear();
     m_recycleSelected.clear();
     m_hoverCell = -1;
+    m_pressedAction.clear();
+    m_rightAction.clear();
+    m_pressedCell = -1;
+    m_rightPressedCell = -2;
     m_focusCell = -1;
+    m_glassMenuOpen = false;
     m_transitioningMode = false;
     m_suppressDeactivateHide = false;
     m_suppressFocusRedraw = false;
@@ -1479,17 +1666,19 @@ void LaunchpadWindow::Hide() {
 }
 
 void LaunchpadWindow::ApplyVisualTransforms() {
+    const float op = mathx::Clamp(m_openOpacity.value, 0.0f, 1.0f);
     if (m_glass.Root()) {
-        m_glass.Root().Opacity(mathx::Clamp(m_openOpacity.value, 0.0f, 1.0f));
+        m_glass.Root().Opacity(op);
     }
     if (m_gridContainer) {
         const float padPx = m_glass.ShadowPadPx();
         const float wPx = static_cast<float>(m_gridSurfW);
         const float hPx = static_cast<float>(m_gridSurfH);
-        const float sc = m_openScale.value;
+        // Item 9：保持预光栅化文字容器 1.0 原生缩放 + 整数像素滑入，彻底消除启动动画期间文字模糊与终帧清晰度跳变
+        const float liftPx = std::round((1.0f - op) * 14.0f * m_dpiScale);
         m_gridContainer.CenterPoint({wPx * 0.5f, hPx * 0.5f, 0.0f});
-        m_gridContainer.Scale({sc, sc, 1.0f});
-        m_gridContainer.Offset({padPx + m_pageOffsetDip.value * m_dpiScale, padPx, 0.0f});
+        m_gridContainer.Scale({1.0f, 1.0f, 1.0f});
+        m_gridContainer.Offset({std::round(padPx + m_pageOffsetDip.value * m_dpiScale), std::round(padPx + liftPx), 0.0f});
     }
 }
 
@@ -1567,37 +1756,54 @@ int LaunchpadWindow::TotalPages() const {
 void LaunchpadWindow::RebuildFiltered() {
     m_filtered.clear();
     m_frequentIndices.clear();
-    const std::wstring qLower = AppResolver::NormalizeLower(m_query);
+    const std::wstring qLower = AppResolver::NormalizeLower(veyrell::FoldWidth(m_query));
     const bool filterCat =
         !m_recycleMode && (!m_activeCategory.empty() && m_activeCategory != launchpad_logic::kCatAll);
 
+    std::vector<std::pair<int, size_t>> scoredMatches;
+    scoredMatches.reserve(m_allApps.size());
     std::vector<launchpad_logic::FrequentCandidate> freqCands;
     freqCands.reserve(m_allApps.size());
     for (size_t i = 0; i < m_allApps.size(); ++i) {
         const auto& a = m_allApps[i];
-        const bool isHidden = (m_hiddenTargets.count(a.targetLower) > 0);
+        const bool isHidden = (m_hiddenTargets.count(a.stateKey) > 0);
         if (m_recycleMode) {
             if (!isHidden) continue;
         } else {
             if (isHidden) continue;
         }
 
-        if (m_dualPane && !m_recycleMode) {
+        const int queryScore =
+            qLower.empty()
+                ? 1
+                : search_match::ScoreAppMatchPrecomputed(a.nameLower, a.pinyinInitials, a.pinyinFull,
+                                                         a.targetStemLower, qLower);
+
+        // 双栏模式搜索时左侧「常用应用」同步过滤匹配项，不再堆满无关应用
+        if (m_dualPane && !m_recycleMode && (qLower.empty() || queryScore > 0)) {
             int cnt = 0;
-            auto itCnt = m_useCounts.find(a.targetLower);
+            auto itCnt = m_useCounts.find(a.stateKey);
             if (itCnt != m_useCounts.end()) cnt = itCnt->second;
-            const bool pinned = m_callbacks.isPinned && m_callbacks.isPinned(a.target);
+            const bool pinned = m_callbacks.isPinned && m_callbacks.isPinned(a.target,a.args);
             freqCands.push_back({i, cnt, pinned});
         }
 
         if (filterCat && EffectiveCategoryFor(a) != m_activeCategory) continue;
 
-        if (qLower.empty() || a.nameLower.find(qLower) != std::wstring::npos ||
-            a.targetStemLower.find(qLower) != std::wstring::npos ||
-            (!a.pinyinInitials.empty() && a.pinyinInitials.find(qLower) != std::wstring::npos) ||
-            ExtractPinyinFull(a.name).find(qLower) != std::wstring::npos) {
-            m_filtered.push_back(i);
+        if (queryScore > 0) {
+            if (qLower.empty()) {
+                m_filtered.push_back(i);
+            } else {
+                scoredMatches.push_back({queryScore, i});
+            }
         }
+    }
+
+    if (!qLower.empty()) {
+        std::stable_sort(scoredMatches.begin(), scoredMatches.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        m_filtered.reserve(scoredMatches.size());
+        for (const auto& sm : scoredMatches) m_filtered.push_back(sm.second);
     }
 
     if (m_dualPane && !m_recycleMode) {
@@ -1609,7 +1815,21 @@ void LaunchpadWindow::RebuildFiltered() {
     RebuildTopActionPills();
 }
 
+void LaunchpadWindow::LaunchEntry(const std::wstring& target, const std::wstring& args,
+                                  const std::wstring& key) {
+    if (!Launcher::Launch(target, args)) {
+        m_toastText = L"未能打开应用，请检查快捷方式或重新添加应用";
+        Redraw();
+        return;
+    }
+    spotlight_catalog::RecordUse(m_useCounts,key);
+    if (m_callbacks.onRecordAppLaunch) m_callbacks.onRecordAppLaunch(key);
+    Hide();
+}
+
 void LaunchpadWindow::RebuildPageSlots() {
+    // 扫描结果可能在按下与松开之间重排，避免启动原位置上的另一项。
+    m_pressedCell = -1;
     m_pageSlots.clear();
     const int cols = ColsPerPage();
     const int rows = RowsPerPage();
@@ -1737,46 +1957,64 @@ void LaunchpadWindow::RedrawChromeOnly() {
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        winrt::com_ptr<ID2D1SolidColorBrush> priTxtB, dimB, whiteB, searchBg, searchBorder, focusBorder,
-            caretB, dotB, dotActiveB, greenB, paneCardB, paneRimB;
+        winrt::com_ptr<ID2D1SolidColorBrush> priTxtB, dimB, whiteB, shadowTxtB, darkPillScrimB, darkPillHovScrimB,
+            searchBg, searchBorder, focusBorder, caretB, dotB, dotActiveB, greenB;
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.98f)
-                      : D2D1::ColorF(0.10f, 0.12f, 0.18f, 0.96f),
+            darkTheme ? D2D1::ColorF(0.99f, 0.995f, 1.0f, 0.99f)
+                      : D2D1::ColorF(0.08f, 0.10f, 0.16f, 0.97f),
             priTxtB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(0.86f, 0.90f, 0.96f, 0.78f)
-                      : D2D1::ColorF(0.20f, 0.24f, 0.32f, 0.74f),
+            darkTheme ? D2D1::ColorF(0.92f, 0.95f, 1.0f, 0.90f)
+                      : D2D1::ColorF(0.18f, 0.22f, 0.30f, 0.80f),
             dimB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f), whiteB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(0.08f, 0.10f, 0.16f, m_searchFocused ? 0.66f : 0.46f)
-                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, m_searchFocused ? 0.76f : 0.52f),
+            darkTheme ? D2D1::ColorF(0.0f, 0.0f, 0.03f, 0.62f)
+                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f),
+            shadowTxtB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.08f, 0.14f, 0.38f), darkPillScrimB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.12f, 0.20f, 0.50f), darkPillHovScrimB.put());
+        ctx->CreateSolidColorBrush(
+            darkTheme ? D2D1::ColorF(0.06f, 0.09f, 0.15f, m_searchFocused ? 0.68f : 0.50f)
+                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, m_searchFocused ? 0.78f : 0.56f),
             searchBg.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f) : D2D1::ColorF(0.15f, 0.20f, 0.30f, 0.20f),
+            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f) : D2D1::ColorF(0.15f, 0.20f, 0.30f, 0.22f),
             searchBorder.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.64f, 1.0f, 0.98f), focusBorder.put());
         ctx->CreateSolidColorBrush(
             darkTheme ? D2D1::ColorF(0.32f, 0.80f, 1.0f, 1.0f) : D2D1::ColorF(0.0f, 0.44f, 1.0f, 1.0f),
             caretB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1, 1, 1, 0.34f) : D2D1::ColorF(0.12f, 0.16f, 0.24f, 0.28f), dotB.put());
+            darkTheme ? D2D1::ColorF(1, 1, 1, 0.50f) : D2D1::ColorF(0.12f, 0.16f, 0.24f, 0.30f), dotB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1, 1, 1, 0.98f) : D2D1::ColorF(0.08f, 0.48f, 0.98f, 0.98f),
+            darkTheme ? D2D1::ColorF(1, 1, 1, 0.99f) : D2D1::ColorF(0.08f, 0.48f, 0.98f, 0.98f),
             dotActiveB.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(36 / 255.0f, 186 / 255.0f, 76 / 255.0f, 0.96f), greenB.put());
-        ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(0.06f, 0.08f, 0.14f, 0.34f)
-                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f),
-            paneCardB.put());
-        ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f)
-                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.64f),
-            paneRimB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(52 / 255.0f, 211 / 255.0f, 102 / 255.0f, 0.98f), greenB.put());
+
+        auto drawLaunchpadPill = [&](const D2D1_RECT_F& pr, float radius, bool hov, bool active,
+                                     D2D1_COLOR_F col) {
+            if (darkTheme && !active) {
+                const float r = std::min(radius, std::min(pr.right - pr.left, pr.bottom - pr.top) * 0.5f);
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(pr, r, r),
+                                          hov ? darkPillHovScrimB.get() : darkPillScrimB.get());
+            }
+            LiquidGlass::DrawGlassPill(ctx, pr, radius, hov, active, col, darkTheme, s);
+        };
+        auto drawCrispText = [&](const wchar_t* str, UINT32 len, IDWriteTextFormat* fmt, const D2D1_RECT_F& rc,
+                                 ID2D1Brush* br) {
+            if (!fmt || !br) return;
+            if (darkTheme && shadowTxtB) {
+                const D2D1_RECT_F sh =
+                    D2D1::RectF(rc.left, rc.top + 1.0f * s, rc.right, rc.bottom + 1.0f * s);
+                ctx->DrawTextW(str, len, fmt, sh, shadowTxtB.get());
+            }
+            ctx->DrawTextW(str, len, fmt, rc, br);
+        };
 
         if (m_windowed) {
-            LiquidGlass::DrawIos26LiquidGlassFrame(
-                ctx, D2D1::RectF(0.0f, 0.0f, m_widthDip * s, m_heightDip * s), 32.0f * s, darkTheme, s,
+            LiquidGlass::DrawWindowGlass(
+                ctx, D2D1::RectF(0.0f, 0.0f, m_widthDip * s, m_heightDip * s), 22.0f * s, darkTheme, s,
                 m_cursorDipX * s, m_cursorDipY * s, m_glassStyle == L"aurora_prism");
             LiquidGlass::DrawMacTrafficLights(ctx, 22.0f * s, 33.5f * s, 18.0f * s, 6.2f * s,
                                               m_hoverTrafficIdx >= 0, m_hoverTrafficIdx, s);
@@ -1815,10 +2053,10 @@ void LaunchpadWindow::RedrawChromeOnly() {
             else if (tp.accentKind == 3) pillCol = emeraldCol;
             const D2D1_RECT_F pr =
                 D2D1::RectF(tp.xDip * s, tp.yDip * s, (tp.xDip + tp.wDip) * s, (tp.yDip + tp.hDip) * s);
-            LiquidGlass::DrawGlassPill(ctx, pr, 10.5f * s, hov, active, pillCol, darkTheme, s);
+            drawLaunchpadPill(pr, 10.5f * s, hov, active, pillCol);
             if (m_hintFmt) {
-                ctx->DrawTextW(tp.label.c_str(), static_cast<UINT32>(tp.label.size()), m_hintFmt.get(), pr,
-                               active ? whiteB.get() : priTxtB.get());
+                drawCrispText(tp.label.c_str(), static_cast<UINT32>(tp.label.size()), m_hintFmt.get(), pr,
+                              active ? whiteB.get() : priTxtB.get());
             }
         }
 
@@ -1829,32 +2067,33 @@ void LaunchpadWindow::RedrawChromeOnly() {
             const float mbW = 74.0f * s;
             const float mbX = (m_widthDip - 18.0f) * s - mbW;
             const D2D1_RECT_F mbRc = D2D1::RectF(mbX, topBtnY, mbX + mbW, topBtnY + btnH);
-            LiquidGlass::DrawGlassPill(ctx, mbRc, 10.5f * s, m_hoverRightBtn == 3, false, accentCol, darkTheme, s);
+            drawLaunchpadPill(mbRc, 10.5f * s, m_hoverRightBtn == 3, false, accentCol);
             if (m_hintFmt) {
                 const wchar_t* modeLbl = m_windowed ? L"⛶ 全屏" : L"❐ 悬浮框";
-                ctx->DrawTextW(modeLbl, static_cast<UINT32>(wcslen(modeLbl)), m_hintFmt.get(), mbRc,
-                               priTxtB.get());
+                drawCrispText(modeLbl, static_cast<UINT32>(wcslen(modeLbl)), m_hintFmt.get(), mbRc,
+                              priTxtB.get());
             }
 
             const float dpW = 74.0f * s;
             const float dpX = mbX - 6.0f * s - dpW;
             const D2D1_RECT_F dpRc = D2D1::RectF(dpX, topBtnY, dpX + dpW, topBtnY + btnH);
-            LiquidGlass::DrawGlassPill(ctx, dpRc, 10.5f * s, m_hoverRightBtn == 2, m_dualPane, accentCol, darkTheme, s);
+            drawLaunchpadPill(dpRc, 10.5f * s, m_hoverRightBtn == 2, m_dualPane, accentCol);
             if (m_hintFmt) {
                 const wchar_t* dpLbl = m_dualPane ? L"◫ 双栏开" : L"◫ 双栏";
-                ctx->DrawTextW(dpLbl, static_cast<UINT32>(wcslen(dpLbl)), m_hintFmt.get(), dpRc,
-                               m_dualPane ? whiteB.get() : priTxtB.get());
+                drawCrispText(dpLbl, static_cast<UINT32>(wcslen(dpLbl)), m_hintFmt.get(), dpRc,
+                              m_dualPane ? whiteB.get() : priTxtB.get());
             }
 
             const float gsW = 76.0f * s;
             const float gsX = dpX - 6.0f * s - gsW;
             const D2D1_RECT_F gsRc = D2D1::RectF(gsX, topBtnY, gsX + gsW, topBtnY + btnH);
-            const bool gsActive = (m_hoverRightBtn == 1) || (m_contextMenu && m_contextMenu->IsVisible());
-            LiquidGlass::DrawGlassPill(ctx, gsRc, 10.5f * s, m_hoverRightBtn == 1, gsActive, accentCol, darkTheme, s);
+            const bool gsActive =
+                m_glassMenuOpen && m_contextMenu && m_contextMenu->IsVisibleFor(ContextMenuSource::Launchpad);
+            drawLaunchpadPill(gsRc, 10.5f * s, m_hoverRightBtn == 1, gsActive, accentCol);
             if (m_hintFmt) {
                 const wchar_t* gsLbl = L"✦ 外观";
-                ctx->DrawTextW(gsLbl, static_cast<UINT32>(wcslen(gsLbl)), m_hintFmt.get(), gsRc,
-                               gsActive ? whiteB.get() : priTxtB.get());
+                drawCrispText(gsLbl, static_cast<UINT32>(wcslen(gsLbl)), m_hintFmt.get(), gsRc,
+                              gsActive ? whiteB.get() : priTxtB.get());
             }
         }
 
@@ -1868,8 +2107,7 @@ void LaunchpadWindow::RedrawChromeOnly() {
         const D2D1_RECT_F sbRectPx = D2D1::RectF(sbX, sbY, sbX + sbW, sbY + sbH);
         const D2D1_ROUNDED_RECT sbRR = D2D1::RoundedRect(sbRectPx, 11.0f * s, 11.0f * s);
         ctx->FillRoundedRectangle(sbRR, searchBg.get());
-        ctx->DrawRoundedRectangle(sbRR, m_searchFocused ? focusBorder.get() : searchBorder.get(),
-                                  (m_searchFocused ? 1.6f : 1.0f) * s);
+        if (m_searchFocused) ctx->DrawRoundedRectangle(sbRR, focusBorder.get(), 1.5f * s);
         MacIcons::DrawSearch(ctx, sbX + 17.0f * s, sbY + sbH * 0.5f, 14.0f * s,
                              m_searchFocused ? focusBorder.get() : dimB.get());
 
@@ -1877,7 +2115,7 @@ void LaunchpadWindow::RedrawChromeOnly() {
         if (editFmt && m_gfx && m_gfx->DWriteFactory()) {
             const std::wstring placeholder =
                 m_recycleMode ? L"搜索回收站图标…"
-                              : (effSbWDip < 240.0f ? L"搜索应用 / 拼音" : L"搜索应用（中英 / 拼音首字母）");
+                              : (effSbWDip < 240.0f ? L"搜索应用或拼音" : L"搜索应用（中英 / 拼音首字母）");
             const D2D1_RECT_F txtRc = D2D1::RectF(sbX + 33.0f * s, sbY, sbX + sbW - 28.0f * s, sbY + sbH);
             m_searchCaretRes = text_edit::DrawEditableText(
                 ctx, m_gfx->DWriteFactory(), editFmt, txtRc, m_query, placeholder, m_searchEdit,
@@ -1904,20 +2142,14 @@ void LaunchpadWindow::RedrawChromeOnly() {
                                greenB.get());
             }
         } else {
-            if (!m_catPills.empty()) {
-                const float trL = (m_catPills.front().xDip - 4.0f) * s;
-                const float trR = (m_catPills.back().xDip + m_catPills.back().wDip + 4.0f) * s;
-                const float trT = (m_catPills.front().yDip - 3.0f) * s;
-                const float trB = (m_catPills.front().yDip + m_catPills.front().hDip + 3.0f) * s;
-                LiquidGlass::DrawSegmentedTrack(ctx, D2D1::RectF(trL, trT, trR, trB), 13.5f * s, darkTheme, s);
-            }
             for (size_t i = 0; i < m_catPills.size(); ++i) {
                 const auto& cp = m_catPills[i];
                 const bool active = (cp.id == m_activeCategory);
                 const bool hov = (static_cast<int>(i) == m_hoverCatPill);
                 const D2D1_RECT_F pr =
                     D2D1::RectF(cp.xDip * s, cp.yDip * s, (cp.xDip + cp.wDip) * s, (cp.yDip + cp.hDip) * s);
-                LiquidGlass::DrawGlassPill(ctx, pr, 11.0f * s, hov, active, accentCol, darkTheme, s);
+                if (active) LiquidGlass::DrawVibrantSelectionRow(ctx,pr,13.f*s,false,s);
+                else if (hov) LiquidGlass::DrawGlassPill(ctx,pr,13.f*s,true,false,accentCol,darkTheme,s);
                 if (m_hintFmt) {
                     ctx->DrawTextW(cp.label.c_str(), static_cast<UINT32>(cp.label.size()), m_hintFmt.get(), pr,
                                    active ? whiteB.get() : priTxtB.get());
@@ -1936,10 +2168,10 @@ void LaunchpadWindow::RedrawChromeOnly() {
         const auto pag = launchpad_logic::ComputePaginationLayout(m_widthDip, m_heightDip, m_windowed, m_page, pages);
         winrt::com_ptr<ID2D1SolidColorBrush> navDisabledB, navEnabledB;
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f) : D2D1::ColorF(0.15f, 0.20f, 0.30f, 0.22f),
+            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.38f) : D2D1::ColorF(0.15f, 0.20f, 0.30f, 0.26f),
             navDisabledB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f) : D2D1::ColorF(0.10f, 0.14f, 0.22f, 0.92f),
+            darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f) : D2D1::ColorF(0.10f, 0.14f, 0.22f, 0.94f),
             navEnabledB.put());
 
         auto drawChevron = [&](float cxPx, float cyPx, float armPx, bool isLeft, ID2D1Brush* br, float strokePx) {
@@ -1950,14 +2182,14 @@ void LaunchpadWindow::RedrawChromeOnly() {
                           D2D1::Point2F(cxPx - dir * armPx * 0.45f, cyPx + armPx), br, strokePx);
         };
 
-        // 1) 左右两侧大号“<”“>”翻页按钮
-        {
+        // 仅有一页时不显示失效的翻页控件。
+        if (pages>1) {
             const D2D1_RECT_F lRc = D2D1::RectF(pag.sidePrevX * s, pag.sidePrevY * s,
                                                 (pag.sidePrevX + pag.sidePrevW) * s,
                                                 (pag.sidePrevY + pag.sidePrevH) * s);
             const bool lHov =
                 pag.canPrev && (m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::SidePrev));
-            LiquidGlass::DrawGlassPill(ctx, lRc, 14.0f * s, lHov, false, accentCol, darkTheme, s);
+            drawLaunchpadPill(lRc, 14.0f * s, lHov, false, accentCol);
             drawChevron((pag.sidePrevX + pag.sidePrevW * 0.5f) * s, (pag.sidePrevY + pag.sidePrevH * 0.5f) * s,
                         6.2f * s, true, pag.canPrev ? (lHov ? whiteB.get() : navEnabledB.get()) : navDisabledB.get(),
                         2.1f * s);
@@ -1967,20 +2199,20 @@ void LaunchpadWindow::RedrawChromeOnly() {
                                                 (pag.sideNextY + pag.sideNextH) * s);
             const bool rHov =
                 pag.canNext && (m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::SideNext));
-            LiquidGlass::DrawGlassPill(ctx, rRc, 14.0f * s, rHov, false, accentCol, darkTheme, s);
+            drawLaunchpadPill(rRc, 14.0f * s, rHov, false, accentCol);
             drawChevron((pag.sideNextX + pag.sideNextW * 0.5f) * s, (pag.sideNextY + pag.sideNextH * 0.5f) * s,
                         6.2f * s, false, pag.canNext ? (rHov ? whiteB.get() : navEnabledB.get()) : navDisabledB.get(),
                         2.1f * s);
         }
 
         // 2) 底部页码指示与翻页胶囊条（< + 页码点/当前页胶囊 + >）
-        {
+        if (pages>1) {
             const D2D1_RECT_F barRc = D2D1::RectF(pag.barX * s, pag.barY * s,
                                                   (pag.barX + pag.barW) * s, (pag.barY + pag.barH) * s);
             const bool barHov = (m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::BottomPrev) ||
                                  m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::BottomNext) ||
                                  m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::PageDot));
-            LiquidGlass::DrawGlassPill(ctx, barRc, 12.0f * s, barHov, false, accentCol, darkTheme, s);
+            drawLaunchpadPill(barRc, 12.0f * s, barHov, false, accentCol);
 
             const bool bPrevHov =
                 pag.canPrev && (m_hoverPaginationKind == static_cast<int>(launchpad_logic::PaginationHitKind::BottomPrev));
@@ -1991,8 +2223,9 @@ void LaunchpadWindow::RedrawChromeOnly() {
             drawChevron((pag.botNextX + pag.botNextW * 0.5f) * s, pag.dotCenterY * s, 4.2f * s, false,
                         pag.canNext ? (bNextHov ? whiteB.get() : navEnabledB.get()) : navDisabledB.get(), 1.8f * s);
 
-            for (int p = 0; p < pag.totalPages; ++p) {
-                const float cxPx = (pag.dotsStartX + (static_cast<float>(p) + 0.5f) * pag.dotSlotW) * s;
+            for (int i = 0; i < pag.dotVisibleCount; ++i) {
+                const int p = pag.dotFirstPage + i;
+                const float cxPx = (pag.dotsStartX + (static_cast<float>(i) + 0.5f) * pag.dotSlotW) * s;
                 const float cyPx = pag.dotCenterY * s;
                 if (p == pag.currentPage) {
                     const float hw = 6.4f * s;
@@ -2011,24 +2244,24 @@ void LaunchpadWindow::RedrawChromeOnly() {
                     std::to_wstring(pag.currentPage + 1) + L" / " + std::to_wstring(pag.totalPages);
                 const D2D1_RECT_F badgeRc = D2D1::RectF((pag.barX + pag.barW + 8.0f) * s, pag.barY * s,
                                                         (pag.barX + pag.barW + 62.0f) * s, (pag.barY + pag.barH) * s);
-                ctx->DrawTextW(pageBadge.c_str(), static_cast<UINT32>(pageBadge.size()), m_hintFmt.get(), badgeRc,
-                               dimB.get());
+                drawCrispText(pageBadge.c_str(), static_cast<UINT32>(pageBadge.size()), m_hintFmt.get(), badgeRc,
+                              dimB.get());
             }
         }
 
         if (m_hintFmt) {
             std::wstring hint;
             if (m_recycleMode) {
-                hint = L"左键单击可多选勾选图标，点击左上角「♻️ 恢复」一键还原  ·  双击或右键任意图标可单独立即恢复";
+                hint = L"选择后点“恢复”，或双击单个应用恢复";
             } else if (m_batchMode) {
-                hint = L"批量移除模式：左键点击勾选要隐藏的图标，点击左上角「🗑️ 移除」批量送入回收站（绝不卸载原软件）";
+                hint = L"选择要隐藏的应用，再点“移除”。可随时从启动台回收站恢复。";
             } else {
-                hint = L"左键启动应用  ·  左上角「＋ 添加应用」或拖入 .exe/.lnk 即可添加软件  ·  点击外部区域自动收起";
+                hint = L"拖入应用或快捷方式即可添加　·　右键整理应用　·　Esc 返回";
             }
-            ctx->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()), m_hintFmt.get(),
-                           D2D1::RectF(12.0f * s, (m_heightDip - (m_windowed ? 28.0f : 36.0f)) * s,
-                                       (m_widthDip - 12.0f) * s, (m_heightDip - 8.0f) * s),
-                           dimB.get());
+            drawCrispText(hint.c_str(), static_cast<UINT32>(hint.size()), m_hintFmt.get(),
+                          D2D1::RectF(12.0f * s, (m_heightDip - (m_windowed ? 28.0f : 36.0f)) * s,
+                                      (m_widthDip - 12.0f) * s, (m_heightDip - 8.0f) * s),
+                          dimB.get());
         }
     });
 }
@@ -2192,28 +2425,44 @@ void LaunchpadWindow::EnsureAppIconSurface(AppEntry& app, int targetPx) {
 
 void LaunchpadWindow::EnsureAppLabelSurface(AppEntry& app, int lw, int lh, bool darkTheme, float dpiScale) {
     if (!m_host || !m_labelFmt) return;
-    if (app.labelSurface && app.labelBrush && app.labelSurfW == lw && app.labelSurfH == lh &&
-        app.labelDark == darkTheme && std::fabs(app.labelDpi - dpiScale) < 0.01f) {
+    // 拖拽缩放窗口期间优先复用已有标签表面，并将宽度按 8px 步进量化以杜绝每 2 DIP 重烤 4 遍 DirectWrite 文字
+    const int quantW = std::max(16, ((lw + 7) / 8) * 8);
+    if (app.labelSurface && app.labelBrush && app.bakedLabel==app.displayLabel && app.labelDark == darkTheme &&
+        std::fabs(app.labelDpi - dpiScale) < 0.01f &&
+        (m_resizing || (app.labelSurfW == quantW && app.labelSurfH == lh))) {
         return;
     }
-    auto surf = m_host->CreateDrawingSurface(lw, lh);
-    const std::wstring& nameRef = app.name;
-    m_host->Draw(surf, lw, lh, [&](ID2D1DeviceContext* ctx) {
+    const int drawW = quantW;
+    auto surf = m_host->CreateDrawingSurface(drawW, lh);
+    const std::wstring& nameRef = app.displayLabel;
+    m_host->Draw(surf, drawW, lh, [&](ID2D1DeviceContext* ctx) {
         ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        winrt::com_ptr<ID2D1SolidColorBrush> lblTxtB, shadowPrimaryB;
+        winrt::com_ptr<ID2D1SolidColorBrush> lblTxtB, shadowPrimaryB, shadowHaloB;
         ctx->CreateSolidColorBrush(
             darkTheme ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f)
                       : D2D1::ColorF(0.08f, 0.11f, 0.16f, 0.98f),
             lblTxtB.put());
         ctx->CreateSolidColorBrush(
-            darkTheme ? D2D1::ColorF(0.0f, 0.0f, 0.02f, 0.68f)
-                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.72f),
+            darkTheme ? D2D1::ColorF(0.0f, 0.0f, 0.03f, 0.84f)
+                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.78f),
             shadowPrimaryB.put());
-        const D2D1_RECT_F shRc =
-            D2D1::RectF(0.0f, 1.0f * dpiScale, static_cast<float>(lw), static_cast<float>(lh));
-        const D2D1_RECT_F txtRc =
-            D2D1::RectF(0.0f, 0.0f, static_cast<float>(lw), static_cast<float>(lh) - 1.0f * dpiScale);
+        ctx->CreateSolidColorBrush(
+            darkTheme ? D2D1::ColorF(0.0f, 0.0f, 0.03f, 0.44f)
+                      : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.36f),
+            shadowHaloB.put());
+        const float wF = static_cast<float>(drawW);
+        const float hF = static_cast<float>(lh);
+        const D2D1_RECT_F shRc = D2D1::RectF(0.0f, 1.15f * dpiScale, wF, hF);
+        const D2D1_RECT_F txtRc = D2D1::RectF(0.0f, 0.0f, wF, hF - 1.0f * dpiScale);
+        if (darkTheme && shadowHaloB) {
+            const float dx = 0.65f * dpiScale;
+            const float dy = 0.65f * dpiScale;
+            ctx->DrawTextW(nameRef.c_str(), static_cast<UINT32>(nameRef.size()), m_labelFmt.get(),
+                           D2D1::RectF(-dx, dy, wF - dx, hF), shadowHaloB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            ctx->DrawTextW(nameRef.c_str(), static_cast<UINT32>(nameRef.size()), m_labelFmt.get(),
+                           D2D1::RectF(dx, dy, wF + dx, hF), shadowHaloB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
         if (shadowPrimaryB) {
             ctx->DrawTextW(nameRef.c_str(), static_cast<UINT32>(nameRef.size()), m_labelFmt.get(),
                            shRc, shadowPrimaryB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -2225,9 +2474,10 @@ void LaunchpadWindow::EnsureAppLabelSurface(AppEntry& app, int lw, int lh, bool 
     });
     auto brush = m_host->GetCompositor().CreateSurfaceBrush(surf);
     brush.Stretch(wuc::CompositionStretch::Fill);
+    app.bakedLabel=app.displayLabel;
     app.labelSurface = std::move(surf);
     app.labelBrush = std::move(brush);
-    app.labelSurfW = lw;
+    app.labelSurfW = drawW;
     app.labelSurfH = lh;
     app.labelDark = darkTheme;
     app.labelDpi = dpiScale;
@@ -2276,7 +2526,8 @@ void LaunchpadWindow::SyncSlotVisualTree() {
     const float s = m_dpiScale;
     const bool darkTheme = m_theme.dark;
     const int iconTexPx = EffectiveIconTexPx();
-    const int iconUploadBudget = m_animating ? 6 : 48;
+    // 12s 回收后重开首帧同步上传当前可见页全部已就绪图标（消除 29 个图标空壳分 10 帧蹦出的闪烁）
+    const int iconUploadBudget = std::max<int>(48, static_cast<int>(m_pageSlots.size()));
     int uploadedNow = 0;
     bool moreIconsPending = false;
 
@@ -2289,10 +2540,10 @@ void LaunchpadWindow::SyncSlotVisualTree() {
         const int lw = std::max(16, static_cast<int>(std::ceil((slot.wDip - 8.0f) * s)));
         const int lh = std::max(14, static_cast<int>(std::ceil(20.0f * s)));
 
-        slot.pinned = !m_recycleMode && m_callbacks.isPinned && m_callbacks.isPinned(app.target);
+        slot.pinned = !m_recycleMode && m_callbacks.isPinned && m_callbacks.isPinned(app.target,app.args);
         slot.selectedInMode =
-            m_recycleMode ? (m_recycleSelected.count(app.targetLower) > 0)
-                          : (m_batchMode && m_batchSelected.count(app.targetLower) > 0);
+            m_recycleMode ? (m_recycleSelected.count(app.stateKey) > 0)
+                          : (m_batchMode && m_batchSelected.count(app.stateKey) > 0);
 
         // 1. 选中底衬层
         if (!slot.selectVisual) slot.selectVisual = c.CreateSpriteVisual();
@@ -2341,8 +2592,10 @@ void LaunchpadWindow::SyncSlotVisualTree() {
         slot.cachedBaseIconPx = -1.0f;
         m_slotsLayer.Children().InsertAtTop(slot.badgeVisual);
 
-        // 4. 独立 GPU 标签文字层（永久缓存于 AppEntry，重开/翻页/勾选 0 次重绘、0 次 CreateDrawingSurface！）
-        EnsureAppLabelSurface(app, lw, lh, darkTheme, s);
+        // 4. 独立 GPU 标签文字层（隐藏名称模式跳过绘制；拖拽缩放时复用已有表面，避免高频 DirectWrite 抖动）
+        if (!m_hideAppNames) {
+            EnsureAppLabelSurface(app, lw, lh, darkTheme, s);
+        }
         wuc::CompositionSurfaceBrush cachedLabelBrush = app.labelBrush;
         if (!slot.labelVisual) slot.labelVisual = c.CreateSpriteVisual();
         slot.labelSurfW = lw;
@@ -2350,7 +2603,7 @@ void LaunchpadWindow::SyncSlotVisualTree() {
         slot.labelBrush = cachedLabelBrush;
         slot.labelVisual.Brush(cachedLabelBrush);
         slot.labelVisual.Size({static_cast<float>(lw), static_cast<float>(lh)});
-        slot.labelVisual.IsVisible(!m_hideAppNames);
+        slot.labelVisual.IsVisible(!m_hideAppNames && cachedLabelBrush != nullptr);
         m_slotsLayer.Children().InsertAtTop(slot.labelVisual);
     }
 
@@ -2479,8 +2732,9 @@ void LaunchpadWindow::RedrawGridOnly() {
                 m_leftPaneRectX * s, m_leftPaneRectY * s,
                 (m_leftPaneRectX + m_leftPaneRectW) * s,
                 (m_leftPaneRectY + m_leftPaneRectH) * s);
-            LiquidGlass::DrawIos26LiquidGlassFrame(ctx, lpRc, 22.0f * s, darkTheme, s, -1.0f, -1.0f,
-                                                   m_glassStyle == L"aurora_prism");
+            const float divider = std::round(lpRc.right + 5.0f * s) + 0.5f;
+            LiquidGlass::lens::Fill(ctx, D2D1::RectF(divider - 0.5f, lpRc.top, divider + 0.5f, lpRc.bottom), 0,
+                darkTheme ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0.04f, 0.11f, 0.21f, 0.12f));
             if (m_secTitleFmt && secHdrB) {
                 const wchar_t* fHdr = L"🔥 常用应用";
                 ctx->DrawTextW(fHdr, static_cast<UINT32>(wcslen(fHdr)), m_secTitleFmt.get(),
@@ -2504,7 +2758,7 @@ void LaunchpadWindow::RedrawGridOnly() {
                 emptyTxt = m_query.empty() ? L"♻️ 启动台回收站为空（移除的图标将显示在此处，支持多选或单选恢复）"
                                            : (L"回收站中未找到匹配「" + m_query + L"」的图标");
             } else {
-                emptyTxt = m_query.empty() ? L"该分类下暂无应用（可右键其他分类图标移入）"
+                emptyTxt = m_query.empty() ? L"这个分类里还没有应用。右键其他应用即可更改分类。"
                                            : (L"未找到匹配「" + m_query + L"」的应用");
             }
             ctx->DrawTextW(emptyTxt.c_str(), static_cast<UINT32>(emptyTxt.size()), m_hintFmt.get(),
@@ -2516,6 +2770,34 @@ void LaunchpadWindow::RedrawGridOnly() {
 
     SyncSlotVisualTree();
     ApplySlotVisualTransforms();
+}
+
+std::wstring LaunchpadWindow::ActionAt(float x, float y) const {
+    if (IsPointInGlassStyleButton(x,y)) return L"appearance";
+    const auto traffic=HitTestTrafficLight(x,y);
+    if (traffic>=0) return L"light:"+std::to_wstring(traffic);
+    const auto layout=launchpad_logic::ComputePaginationLayout(m_widthDip,m_heightDip,m_windowed,m_page,TotalPages());
+    const auto page=launchpad_logic::HitTestPagination(layout,x,y);
+    if (page.kind!=launchpad_logic::PaginationHitKind::None)
+        return L"page:"+std::to_wstring(static_cast<int>(page.kind))+L":"+std::to_wstring(page.targetPage);
+    const int pill=HitTestTopPill(x,y);
+    if (pill>=0 && static_cast<size_t>(pill)<m_topPills.size()) return L"tool:"+std::to_wstring(m_topPills[pill].id);
+    if (IsPointInModeButton(x,y)) return L"mode";
+    if (IsPointInDualPaneButton(x,y)) return L"pane";
+    const int category=HitTestCategoryPill(x,y);
+    if (category>=0 && static_cast<size_t>(category)<m_catPills.size()) return L"category:"+m_catPills[category].id;
+    bool clear=false;
+    if (IsPointInSearchBox(x,y,clear)) return clear ? L"clear:"+m_query : L"search";
+    const int cell=HitTestCell(x,y);
+    if (cell>=0 && static_cast<size_t>(cell)<m_pageSlots.size()) {
+        const auto index=m_pageSlots[cell].appIndex;
+        if (index<m_allApps.size()) {
+            const auto& app=m_allApps[index];
+            return (m_batchMode ? L"select:" : m_recycleMode ? L"restore:" : L"launch:")+
+                app.target+L'\0'+app.args;
+        }
+    }
+    return L"background";
 }
 
 int LaunchpadWindow::HitTestCell(float dipX, float dipY) const {
@@ -2621,7 +2903,12 @@ void LaunchpadWindow::FlipToPage(int targetPage) {
     const bool forward = (next > m_page);
     m_page = next;
     m_hoverCell = -1;
+    m_pressedAction.clear();
+    m_rightAction.clear();
+    m_pressedCell = -1;
+    m_rightPressedCell = -2;
     m_focusCell = -1;
+    m_glassMenuOpen = false;
     const float amp = (m_dualPane && !m_recycleMode) ? 42.0f : 84.0f;
     m_pageOffsetDip.Snap(forward ? amp : -amp);
     m_pageOffsetDip.target = 0.0f;
@@ -2659,8 +2946,10 @@ void LaunchpadWindow::ShowGlassStyleMenu(int screenX, int screenY) {
     };
 
     m_suppressDeactivateHide = true;
+    m_glassMenuOpen = true;
     m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale, [this](int id) {
         m_suppressDeactivateHide = false;
+        m_glassMenuOpen = false;
         if (id == 101) {
             m_glassStyle = L"ios26_clear"; m_blurRadius = 24.0f;
             m_toastText = L"✦ 已切换外观：iOS 26 清透液态玻璃框（保留当前自定义透明度）";
@@ -2819,8 +3108,9 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
 
     if (appIdx >= m_allApps.size()) return;
     const std::wstring name = m_allApps[appIdx].name;
+    const std::wstring displayLabel=m_allApps[appIdx].displayLabel;
     const std::wstring target = m_allApps[appIdx].target;
-    const std::wstring targetLower = m_allApps[appIdx].targetLower;
+    const std::wstring targetLower = m_allApps[appIdx].stateKey;
     const std::wstring args = m_allApps[appIdx].args;
     const std::wstring curCat = EffectiveCategoryFor(m_allApps[appIdx]);
 
@@ -2833,7 +3123,7 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
                              true, false, false, false});
         }
         rMenu.push_back(ContextMenuItem::Separator());
-        rMenu.push_back({1, L"打开「" + name + L"」", true, false, false, false});
+        rMenu.push_back({1, L"打开“" + displayLabel + L"”", true, false, false, false});
         rMenu.push_back({2, L"打开文件所在位置", true, false, false, false});
 
         m_suppressDeactivateHide = true;
@@ -2870,8 +3160,7 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
                                     RebuildPageSlots();
                                     if (m_visible) Redraw();
                                 } else if (id == 1) {
-                                    Hide();
-                                    Launcher::Launch(target, args);
+                                    LaunchEntry(target, args, targetLower);
                                 } else if (id == 2) {
                                     Hide();
                                     Launcher::OpenFileLocation(target);
@@ -2880,11 +3169,11 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
         return;
     }
 
-    const bool pinned = m_callbacks.isPinned && m_callbacks.isPinned(target);
+    const bool pinned = m_callbacks.isPinned && m_callbacks.isPinned(target,args);
     std::vector<ContextMenuItem> menu = {
-        {1, L"打开「" + name + L"」", true, false, false, false},
+        {1, L"打开“" + displayLabel + L"”", true, false, false, false},
         {2, L"打开文件所在位置", true, false, false, false},
-        {3, pinned ? L"从程序坞 (Dock) 取消固定" : L"固定到程序坞 (Dock)", true, pinned, false, false},
+        {3, pinned ? L"从程序坞取消固定" : L"固定到程序坞", true, pinned, false, false},
         ContextMenuItem::Separator(),
     };
     for (size_t c = 1; c < std::size(kCategories); ++c) {
@@ -2892,10 +3181,10 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
                         curCat == kCategories[c].id, false, false});
     }
     menu.push_back(ContextMenuItem::Separator());
-    menu.push_back({6, L"✂️ 开启批量移除并勾选此图标", true, false, false, false});
-    menu.push_back({5, L"从启动台移入回收站（不卸载应用）", true, false, false, false});
+    menu.push_back({6, L"选择多个应用…", true, false, false, false});
+    menu.push_back({5, L"移到启动台回收站", true, false, false, false});
     if (IsCustomAppTarget(targetLower)) {
-        menu.push_back({7, L"从自定义启动台列表移除（不删除原文件）", true, false, true, false});
+        menu.push_back({7, L"从自定义列表移除", true, false, true, false});
     }
     menu.push_back({4, L"卸载「" + name + L"」…", true, false, true, false});
 
@@ -2905,10 +3194,7 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
         [this, name, target, targetLower, args](int id) {
             m_suppressDeactivateHide = false;
             if (id == 1) {
-                m_useCounts[targetLower] += 1;
-                if (m_callbacks.onRecordAppLaunch) m_callbacks.onRecordAppLaunch(targetLower);
-                Hide();
-                Launcher::Launch(target, args);
+                LaunchEntry(target, args, targetLower);
             } else if (id == 2) {
                 Hide();
                 Launcher::OpenFileLocation(target);
@@ -2937,13 +3223,13 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
                 m_recycleMode = false;
                 m_batchMode = true;
                 m_batchSelected.insert(targetLower);
-                m_toastText = L"已进入批量移除模式，左键点击其他图标可继续多选";
+                m_toastText = L"已选中，可继续选择其他应用";
                 RebuildTopActionPills();
                 if (m_visible) Redraw();
             } else if (id == 5) {
                 m_hiddenTargets.insert(targetLower);
                 if (m_callbacks.onHideApp) m_callbacks.onHideApp(targetLower);
-                m_toastText = L"已将「" + name + L"」移入启动台回收站（点击左上角回收站可随时恢复）";
+                m_toastText = L"已隐藏“" + name + L"”，可在回收站恢复";
                 RebuildFiltered();
                 RebuildPageSlots();
                 if (m_visible) {
@@ -3008,7 +3294,11 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     switch (msg) {
+        case WM_CANCELMODE:
         case WM_CAPTURECHANGED: {
+            m_pressedAction.clear();
+            m_rightAction.clear();
+            m_pressedCell=m_rightPressedCell=-1;
             const bool wasResizing = m_resizing;
             m_resizing = false;
             m_resizeEdge = desktop_box_logic::BoxResizeEdge::None;
@@ -3067,10 +3357,62 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return 0;
 
+        case WM_SETTINGCHANGE:
+            if (wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
+            if (m_visible) {
+                m_monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+                const RECT rc=PrepareWindowModeSurface();
+                RebuildPageSlots();
+                Redraw();
+                ApplyVisualTransforms();
+                CommitWindowGeometry(rc,false);
+            }
+            return 0;
+        case WM_DPICHANGED: {
+            const UINT newDpi = HIWORD(wParam);
+            const float nextScale = std::max(1.0f, static_cast<float>(newDpi > 0 ? newDpi : 96) / 96.0f);
+            if (std::fabs(nextScale - m_dpiScale) > 0.01f) {
+                m_dpiScale = nextScale;
+                m_monitor = lParam ? MonitorFromRect(reinterpret_cast<const RECT*>(lParam),MONITOR_DEFAULTTONEAREST)
+                                   : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (m_visible && m_windowed && m_hasCustomPos) {
+                    if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                        m_winLeftPx = suggested->left;
+                        m_winTopPx = suggested->top;
+                        m_customPosMonitor = m_monitor;
+                    }
+                }
+                const int wantPx = mathx::Clamp(static_cast<int>(std::lround(76.0f * m_dpiScale)), 96, 144);
+                for (auto& a : m_allApps) {
+                    if (a.iconReady && !a.icon.Empty() && std::max(a.icon.width, a.icon.height) + 8 < wantPx) {
+                        a.iconReady = false;
+                        a.gpuBitmap = nullptr;
+                        a.gpuIconBrush = nullptr;
+                        a.gpuIconSurface = nullptr;
+                        a.gpuIconSurfacePx = 0;
+                    }
+                }
+                if (m_visible) {
+                    const RECT rc = PrepareWindowModeSurface();
+                    RebuildPageSlots();
+                    Redraw();
+                    ApplyVisualTransforms();
+                    CommitWindowGeometry(rc, false);
+                }
+            }
+            return 0;
+        }
+
         case WM_KILLFOCUS:
+            KillTimer(hwnd, kTimerLpCaret);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            m_selectingSearch = false;
+            m_pressedCell = -1;
+            m_rightPressedCell = -2;
             if (m_visible && !m_suppressDeactivateHide) {
                 m_searchEdit.imeComp.clear();
-                m_selectingSearch = false;
                 m_caretBlinkOn = false;
                 RedrawChromeOnly();
             }
@@ -3080,7 +3422,23 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (wParam == kTimerLpIdleTrim) {
                 KillTimer(hwnd, kTimerLpIdleTrim);
                 if (!m_visible) {
-                    InvalidateGpuIcons();
+                    // Win10 仅跳过卸载 HostBackdrop Surface（避开 WCA 死锁），照常回收全部图标/标签/网格 DXGI 表面根治显存终身泄漏
+                    static const bool isWin11 = []() {
+                        using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+                        RTL_OSVERSIONINFOW rovi{};
+                        rovi.dwOSVersionInfoSize = sizeof(rovi);
+                        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+                            if (auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"))) {
+                                if (fn(&rovi) == 0) return rovi.dwBuildNumber >= 22000;
+                            }
+                        }
+                        return true;
+                    }();
+                    if (isWin11) {
+                        InvalidateGpuIcons();
+                    } else {
+                        ReleaseIconAndGridSurfaces();
+                    }
                 }
                 return 0;
             } else if (wParam == kTimerLpAnimFallback) {
@@ -3093,7 +3451,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
             } else if (wParam == kTimerLpOutsideGuard) {
                 // #2 根治「启动台有时候点击外部桌面或其他页面无法收回」：
-                // 1) 右键菜单关闭后自动复位 m_suppressDeactivateHide，彻底消除点空白取消菜单后的标志位锁死；
+                // 1) 右键菜单关闭后自动复位 m_suppressDeactivateHide 与外观菜单激活态，彻底消除取消菜单后按钮卡死蓝色！
                 // 2) 不依赖可能被 ForegroundLock 拦截的 WM_ACTIVATE，直接精确检测鼠标在启动台悬浮框外按下即自动收起！
                 if (!m_visible || m_transitioningMode || m_resizing || m_fileDialogOpen) return 0;
                 const bool menuOpen = (m_contextMenu && m_contextMenu->IsVisibleFor(ContextMenuSource::Launchpad));
@@ -3104,6 +3462,10 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (menuOpen) {
                     m_prevMouseDown = nowDown;
                     return 0;
+                }
+                if (m_glassMenuOpen) {
+                    m_glassMenuOpen = false;
+                    RedrawChromeOnly();
                 }
                 m_suppressDeactivateHide = false;
                 if (nowDown && !m_prevMouseDown && (GetTickCount64() - m_openedTickMs >= 180)) {
@@ -3126,8 +3488,12 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return 0;
 
+        case WM_IME_SETCONTEXT:
+            return DefWindowProcW(hwnd,msg,wParam,query_ime::InlineContext(lParam));
+
         case WM_IME_STARTCOMPOSITION: {
             SyncSearchImePos();
+            if (m_searchFocused) return 0;
             break;
         }
 
@@ -3214,21 +3580,9 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (ctrl && (wParam == 'C' || wParam == 'X') && m_searchFocused && m_searchEdit.HasSelection()) {
                 const std::wstring sel = text_edit::GetSelectedText(m_query, m_searchEdit);
-                if (!sel.empty() && OpenClipboard(hwnd)) {
-                    EmptyClipboard();
-                    const size_t bytes = (sel.size() + 1) * sizeof(wchar_t);
-                    if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                        if (void* ptr = GlobalLock(hMem)) {
-                            std::memcpy(ptr, sel.c_str(), bytes);
-                            GlobalUnlock(hMem);
-                            if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-                                GlobalFree(hMem);
-                            }
-                        } else {
-                            GlobalFree(hMem);
-                        }
-                    }
-                    CloseClipboard();
+                if (sel.empty() || !clipboard_io::WriteText(hwnd, sel)) {
+                    MessageBeep(MB_ICONWARNING);
+                    return 0;
                 }
                 if (wParam == 'X' && text_edit::DeleteSelection(m_query, m_searchEdit)) {
                     refreshAfterQueryEdit();
@@ -3271,13 +3625,15 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 while (freqCount < n && m_pageSlots[freqCount].isFrequentPane) ++freqCount;
                 if (m_focusCell < 0 || m_focusCell >= n) {
                     // UX-16：双栏搜索态下按 ↓ 直接定位到右侧搜索结果第一项，而非误落到左侧常用应用！
-                    if (!m_query.empty() && freqCount > 0 && freqCount < n) {
+                    if (wParam == VK_TAB && shift) {
+                        m_focusCell = n - 1;
+                    } else if (!m_query.empty() && freqCount > 0 && freqCount < n) {
                         m_focusCell = freqCount;
                     } else {
                         m_focusCell = (m_hoverCell >= 0 && m_hoverCell < n) ? m_hoverCell : 0;
                     }
                 } else if (wParam == VK_TAB) {
-                    m_focusCell = (m_focusCell + 1) % n;
+                    m_focusCell = (m_focusCell + (shift ? n - 1 : 1)) % n;
                 } else {
                     const bool inLeftPane = m_pageSlots[m_focusCell].isFrequentPane;
                     const int step = inLeftPane ? 2 : cols;
@@ -3294,8 +3650,20 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ApplySlotVisualTransforms();
                 return 0;
             }
-            if (wParam == VK_LEFT && !m_pageSlots.empty() && m_focusCell > 0) {
-                --m_focusCell;
+            if (wParam == VK_LEFT && !m_pageSlots.empty() && m_focusCell >= 0 &&
+                m_focusCell < static_cast<int>(m_pageSlots.size())) {
+                const int n = static_cast<int>(m_pageSlots.size());
+                int freqCount = 0;
+                while (freqCount < n && m_pageSlots[freqCount].isFrequentPane) ++freqCount;
+                const bool inLeftPane = m_pageSlots[m_focusCell].isFrequentPane;
+                if (inLeftPane) {
+                    if (m_focusCell > 0) --m_focusCell;
+                } else if (m_focusCell > freqCount) {
+                    --m_focusCell;
+                } else if (freqCount > 0) {
+                    // 从右栏首格安全跨到左栏最后一格（绝不越界）
+                    m_focusCell = freqCount - 1;
+                }
                 ApplySlotVisualTransforms();
                 return 0;
             }
@@ -3314,13 +3682,10 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (wParam == VK_RETURN && !m_filtered.empty()) {
-                size_t chosenAppIdx = m_filtered.front();
-                if (m_focusCell >= 0 && static_cast<size_t>(m_focusCell) < m_pageSlots.size()) {
-                    chosenAppIdx = m_pageSlots[m_focusCell].appIndex;
-                }
+                const size_t chosenAppIdx = launchpad_logic::EnterTarget(m_pageSlots, m_focusCell);
                 if (chosenAppIdx >= m_allApps.size()) return 0;
                 if (m_batchMode || m_recycleMode) {
-                    const std::wstring tLow = m_allApps[chosenAppIdx].targetLower;
+                    const std::wstring tLow = m_allApps[chosenAppIdx].stateKey;
                     if (!tLow.empty()) {
                         auto& sel = m_recycleMode ? m_recycleSelected : m_batchSelected;
                         if (sel.count(tLow) > 0) sel.erase(tLow);
@@ -3330,12 +3695,9 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     return 0;
                 }
                 const std::wstring target = m_allApps[chosenAppIdx].target;
-                const std::wstring targetLower = m_allApps[chosenAppIdx].targetLower;
+                const std::wstring targetLower = m_allApps[chosenAppIdx].stateKey;
                 const std::wstring args = m_allApps[chosenAppIdx].args;
-                m_useCounts[targetLower] += 1;
-                if (m_callbacks.onRecordAppLaunch) m_callbacks.onRecordAppLaunch(targetLower);
-                Hide();
-                Launcher::Launch(target, args);
+                LaunchEntry(target, args, targetLower);
                 return 0;
             }
             if (wParam == VK_BACK && !m_query.empty()) {
@@ -3345,19 +3707,8 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (wParam == 'V' && ctrl) {
-                if (OpenClipboard(hwnd)) {
-                    std::wstring piece;
-                    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                        if (const auto* wtxt = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                            for (size_t i = 0; wtxt[i] && piece.size() < 42; ++i) {
-                                if (wtxt[i] >= 32 && wtxt[i] != L'\r' && wtxt[i] != L'\n') {
-                                    piece.push_back(wtxt[i]);
-                                }
-                            }
-                            GlobalUnlock(hData);
-                        }
-                    }
-                    CloseClipboard();
+                {
+                    const auto piece = clipboard_io::ReadText(hwnd, 42);
                     if (!piece.empty() && text_edit::InsertText(m_query, m_searchEdit, piece, 42)) {
                         refreshAfterQueryEdit();
                     }
@@ -3371,7 +3722,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             const wchar_t ch = static_cast<wchar_t>(wParam);
             if (ch >= 32 && ch != 127) {
                 m_searchEdit.imeComp.clear();
-                if (text_edit::InsertText(m_query, m_searchEdit, std::wstring(1, ch), 42)) {
+                if (text_edit::InsertChar(m_query, m_searchEdit, ch, 42)) {
                     m_page = 0;
                     m_hoverCell = -1;
                     m_focusCell = -1;
@@ -3442,6 +3793,8 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             m_suppressNextClickAfterDblClk = false;
             const float dipX = (static_cast<float>(GET_X_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
             const float dipY = (static_cast<float>(GET_Y_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
+            m_pressedCell = HitTestCell(dipX, dipY);
+            m_pressedAction=ActionAt(dipX,dipY);
 
             // 搜索框点击/拖拽精确定位光标与框选文字
             bool hitClearBtn = false;
@@ -3490,7 +3843,8 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (dipY >= 0.0f && dipY <= 56.0f && HitTestTopPill(dipX, dipY) < 0 &&
                     !IsPointInSearchBox(dipX, dipY, dummyClear) && !IsPointInModeButton(dipX, dipY) &&
                     !IsPointInDualPaneButton(dipX, dipY) && !IsPointInGlassStyleButton(dipX, dipY) &&
-                    !IsPointInCloseButton(dipX, dipY)) {
+                    !IsPointInCloseButton(dipX, dipY) && HitTestTrafficLight(dipX,dipY)<0) {
+                    m_pressedAction.clear();
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
                     RECT wr{};
@@ -3558,7 +3912,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 const float dyDip = static_cast<float>(pt.y - m_resizeStartScreen.y) / m_dpiScale;
                 const auto next = desktop_box_logic::ApplyBoxResizeDelta(
                     m_resizeStartDip, dxDip, dyDip, m_resizeEdge, 760.0f, 1680.0f, 480.0f, 1080.0f);
-                if (std::fabs(next.w - m_customWidthDip) > 2.0f || std::fabs(next.h - m_customHeightDip) > 2.0f) {
+                if (std::fabs(next.w - m_customWidthDip) > 6.0f || std::fabs(next.h - m_customHeightDip) > 6.0f) {
                     m_customWidthDip = next.w;
                     m_customHeightDip = next.h;
                     const int padPx = static_cast<int>(m_glass.ShadowPadPx());
@@ -3666,16 +4020,54 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_RBUTTONDOWN: {
+            if (!m_visible) return 0;
+            const float dipX = (static_cast<float>(GET_X_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
+            const float dipY = (static_cast<float>(GET_Y_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
+            m_rightPressedCell = HitTestCell(dipX, dipY);
+            m_rightAction=ActionAt(dipX,dipY);
+            return 0;
+        }
+
         case WM_RBUTTONUP: {
+            if (!m_visible) return 0;
             const float dipX = (static_cast<float>(GET_X_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
             const float dipY = (static_cast<float>(GET_Y_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ClientToScreen(hwnd, &pt);
             const int hit = HitTestCell(dipX, dipY);
-            if (hit >= 0 && static_cast<size_t>(hit) < m_pageSlots.size()) {
+            const auto action=std::exchange(m_rightAction,{});
+            if (action.empty() || action!=ActionAt(dipX,dipY)) return 0;
+            const int rPressedCell = m_rightPressedCell;
+            m_rightPressedCell = -2;
+            if (hit >= 0 && rPressedCell == hit &&
+                static_cast<size_t>(hit) < m_pageSlots.size()) {
                 ShowAppContextMenu(m_pageSlots[hit].appIndex, pt.x, pt.y);
             } else {
                 ShowBlankContextMenu(pt.x, pt.y);
+            }
+            return 0;
+        }
+
+        case WM_CONTEXTMENU: {
+            if (!m_visible) return 0;
+            if (lParam == static_cast<LPARAM>(-1)) {
+                const int cell = (m_focusCell >= 0) ? m_focusCell : m_hoverCell;
+                if (cell >= 0 && static_cast<size_t>(cell) < m_pageSlots.size()) {
+                    const auto& sl = m_pageSlots[static_cast<size_t>(cell)];
+                    POINT pt{
+                        static_cast<LONG>(std::lround((sl.xDip + sl.wDip * 0.5f) * m_dpiScale + m_glass.ShadowPadPx())),
+                        static_cast<LONG>(std::lround((sl.yDip + sl.hDip * 0.5f) * m_dpiScale + m_glass.ShadowPadPx())),
+                    };
+                    ClientToScreen(hwnd, &pt);
+                    ShowAppContextMenu(sl.appIndex, pt.x, pt.y);
+                } else {
+                    POINT pt{static_cast<LONG>(m_widthDip * 0.5f * m_dpiScale),
+                             static_cast<LONG>(m_heightDip * 0.5f * m_dpiScale)};
+                    ClientToScreen(hwnd, &pt);
+                    ShowBlankContextMenu(pt.x, pt.y);
+                }
+                return 0;
             }
             return 0;
         }
@@ -3689,7 +4081,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     const size_t appIdx = m_pageSlots[hit].appIndex;
                     if (appIdx >= m_allApps.size()) return 0;
                     const std::wstring name = m_allApps[appIdx].name;
-                    const std::wstring targetLower = m_allApps[appIdx].targetLower;
+                    const std::wstring targetLower = m_allApps[appIdx].stateKey;
                     m_hiddenTargets.erase(targetLower);
                     m_recycleSelected.erase(targetLower);
                     PersistHiddenTargets();
@@ -3724,6 +4116,10 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 m_resizing = false;
                 m_resizeEdge = desktop_box_logic::BoxResizeEdge::None;
                 if (GetCapture() == hwnd) ReleaseCapture();
+                // 拖拽结束后精确重烤最终尺寸的标签文字与视觉树
+                if (m_visible) {
+                    RedrawGridOnly();
+                }
                 if (m_callbacks.onGlassAppearanceChanged) {
                     m_callbacks.onGlassAppearanceChanged(m_glassStyle, m_glassOpacity, m_blurRadius,
                                                          m_customWidthDip, m_customHeightDip);
@@ -3733,6 +4129,12 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
             const float dipX = (static_cast<float>(GET_X_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
             const float dipY = (static_cast<float>(GET_Y_LPARAM(lParam)) - m_glass.ShadowPadPx()) / m_dpiScale;
+
+            const auto action=std::exchange(m_pressedAction,{});
+            if (action.empty() || action!=ActionAt(dipX,dipY)) {
+                m_pressedCell=-1;
+                return 0;
+            }
 
             // 优先响应右上角「✦ 外观」按钮：直接锚定在按钮正下方弹出液态玻璃外观配置菜单！
             if (IsPointInGlassStyleButton(dipX, dipY)) {
@@ -3795,7 +4197,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     m_recycleMode = false;
                     m_batchMode = true;
                     m_batchSelected.clear();
-                    m_toastText = L"点击图标勾选要批量移除的项目，再点击左上角「🗑️ 移除」移入回收站";
+                    m_toastText = L"选择应用后，点“移除”即可隐藏";
                 } else if (actId == kTopPillRecycleEnter) {
                     m_batchMode = false;
                     m_recycleMode = true;
@@ -3813,7 +4215,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     std::vector<std::wstring> pageTargets;
                     for (const auto& sl : m_pageSlots) {
                         if (sl.appIndex < m_allApps.size()) {
-                            const auto& tl = m_allApps[sl.appIndex].targetLower;
+                            const auto& tl = m_allApps[sl.appIndex].stateKey;
                             pageTargets.push_back(tl);
                             if (m_batchSelected.count(tl) == 0) allPageSel = false;
                         }
@@ -3832,7 +4234,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         m_toastText = L"已批量将 " + std::to_wstring(cnt) +
                                       L" 个图标移入回收站（可在左上角「♻️ 回收站」多选或单选恢复）";
                     } else {
-                        m_toastText = L"请先在下方左键点击勾选要批量移除的图标";
+                        m_toastText = L"请先选择要移除的应用";
                     }
                 } else if (actId == kTopPillRecycleBack) {
                     m_recycleMode = false;
@@ -3846,7 +4248,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     std::vector<std::wstring> recTargets;
                     for (size_t idx : m_filtered) {
                         if (idx < m_allApps.size()) {
-                            const auto& tl = m_allApps[idx].targetLower;
+                            const auto& tl = m_allApps[idx].stateKey;
                             recTargets.push_back(tl);
                             if (m_recycleSelected.count(tl) == 0) allRecSel = false;
                         }
@@ -3869,7 +4271,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             m_page = 0;
                         }
                     } else {
-                        m_toastText = L"请先左键点击勾选要恢复的图标（或双击/右键单个图标直接恢复）";
+                        m_toastText = L"请先选择要恢复的应用";
                     }
                 }
                 RebuildFiltered();
@@ -3926,11 +4328,13 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
 
             const int hit = HitTestCell(dipX, dipY);
-            if (hit >= 0 && static_cast<size_t>(hit) < m_pageSlots.size()) {
+            const int pressedCell = m_pressedCell;
+            m_pressedCell = -1;
+            if (hit >= 0 && hit == pressedCell && static_cast<size_t>(hit) < m_pageSlots.size()) {
                 const size_t appIdx = m_pageSlots[hit].appIndex;
                 if (appIdx >= m_allApps.size()) return 0;
                 const std::wstring target = m_allApps[appIdx].target;
-                const std::wstring targetLower = m_allApps[appIdx].targetLower;
+                const std::wstring targetLower = m_allApps[appIdx].stateKey;
                 const std::wstring args = m_allApps[appIdx].args;
                 if (m_batchMode) {
                     if (!m_batchSelected.insert(targetLower).second) {
@@ -3948,10 +4352,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     Redraw();
                     return 0;
                 }
-                m_useCounts[targetLower] += 1;
-                if (m_callbacks.onRecordAppLaunch) m_callbacks.onRecordAppLaunch(targetLower);
-                Hide();
-                Launcher::Launch(target, args);
+                LaunchEntry(target, args, targetLower);
             } else if (!m_windowed && !m_batchMode && !m_recycleMode) {
                 if (m_dualPane && dipX >= m_leftPaneRectX && dipX <= m_leftPaneRectX + m_leftPaneRectW &&
                     dipY >= m_leftPaneRectY && dipY <= m_leftPaneRectY + m_leftPaneRectH) {

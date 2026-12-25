@@ -14,6 +14,7 @@
 #include "core/StringUtil.h"
 #include "shell/SystemAudio.h"
 #include "shell/SystemControl.h"
+#include "shell/BluetoothSnapshot.h"
 
 namespace {
 
@@ -79,7 +80,7 @@ struct WlanApiTable {
     FreeMemoryFn freeMemory = nullptr;
 
     WlanApiTable() {
-        mod = LoadLibraryW(L"wlanapi.dll");
+        mod = LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return;
         openHandle = reinterpret_cast<OpenHandleFn>(GetProcAddress(mod, "WlanOpenHandle"));
         closeHandle = reinterpret_cast<CloseHandleFn>(GetProcAddress(mod, "WlanCloseHandle"));
@@ -105,11 +106,22 @@ const WlanApiTable& WlanApi() {
     return s_api;
 }
 
+constexpr int kMaxGammaDisplays = 8;
+
+struct DisplayGammaBackup {
+    wchar_t deviceName[32]{};
+    bool saved = false;
+    WORD initialRamp[3][256]{};
+};
+
 std::mutex g_displayMutex;
 bool g_nightShiftOn = false;
 bool g_trueToneOn = false;
 bool g_savedInitialRamp = false;
 WORD g_initialRamp[3][256]{};
+DisplayGammaBackup g_displayGammas[kMaxGammaDisplays]{};
+std::atomic<int> g_displayGammaCount{0};
+std::atomic<bool> g_gammaModifiedAtomic{false};
 
 std::string WideToUtf8Local(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -160,8 +172,11 @@ std::wstring BytesToHex(const std::string& bytes) {
     return out;
 }
 
-// ---- 缓存 WMI root\WMI 服务连接（用于笔记本内建屏幕 0 延迟真实背光调节）----
-winrt::com_ptr<IWbemServices> ConnectWmiNamespace() {
+// ---- 缓存 WMI root\WMI 服务连接（按线程局部复用，失败自动重连，消除反复创建 DCOM 开销）----
+winrt::com_ptr<IWbemServices> ConnectWmiNamespace(bool forceReconnect = false) {
+    thread_local winrt::com_ptr<IWbemServices> tlSvc;
+    if (!forceReconnect && tlSvc) return tlSvc;
+    tlSvc = nullptr;
     winrt::com_ptr<IWbemLocator> loc;
     if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(loc.put()))) ||
@@ -176,7 +191,24 @@ winrt::com_ptr<IWbemServices> ConnectWmiNamespace() {
 
     CoSetProxyBlanket(svc.get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
                       RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
-    return svc;
+    tlSvc = svc;
+    return tlSvc;
+}
+
+template <typename TAsyncOp>
+bool WaitWinrtOpWithTimeout(const TAsyncOp& op, int timeoutMs) {
+    using namespace std::chrono;
+    const auto st = op.wait_for(milliseconds(timeoutMs));
+    if (st == winrt::Windows::Foundation::AsyncStatus::Completed) {
+        return true;
+    }
+    try {
+        if (st == winrt::Windows::Foundation::AsyncStatus::Started) {
+            op.Cancel();
+        }
+    } catch (...) {
+    }
+    return false;
 }
 
 bool WmiGetBrightness(float& outLevel) {
@@ -186,8 +218,15 @@ bool WmiGetBrightness(float& outLevel) {
     BSTR lang = SysAllocString(L"WQL");
     BSTR query = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness");
     winrt::com_ptr<IEnumWbemClassObject> enumerator;
-    const HRESULT hr = svc->ExecQuery(lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                                      nullptr, enumerator.put());
+    HRESULT hr = svc->ExecQuery(lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                nullptr, enumerator.put());
+    if (FAILED(hr)) {
+        svc = ConnectWmiNamespace(true);
+        if (svc) {
+            hr = svc->ExecQuery(lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                nullptr, enumerator.put());
+        }
+    }
     SysFreeString(lang);
     SysFreeString(query);
     if (FAILED(hr) || !enumerator) return false;
@@ -280,16 +319,62 @@ bool WmiSetBrightness(float level) {
     return SUCCEEDED(hr);
 }
 
-void ApplyGammaStateLocked() {
-    HDC hdc = GetDC(nullptr);
-    if (!hdc) return;
-    if (!g_savedInitialRamp) {
-        if (GetDeviceGammaRamp(hdc, g_initialRamp)) {
-            g_savedInitialRamp = true;
+bool ApplyGammaToDeviceLocked(const wchar_t* devName, float rMul, float gMul, float bMul) {
+    HDC hdc = (devName && devName[0]) ? CreateDCW(L"DISPLAY", devName, nullptr, nullptr) : GetDC(nullptr);
+    if (!hdc) return false;
+    auto releaseDc = [&]() {
+        if (devName && devName[0]) {
+            DeleteDC(hdc);
+        } else {
+            ReleaseDC(nullptr, hdc);
+        }
+    };
+
+    DisplayGammaBackup* slot = nullptr;
+    const int curCount = std::min(kMaxGammaDisplays, g_displayGammaCount.load(std::memory_order_acquire));
+    if (devName && devName[0]) {
+        for (int i = 0; i < curCount; ++i) {
+            if (_wcsicmp(g_displayGammas[i].deviceName, devName) == 0) {
+                slot = &g_displayGammas[i];
+                break;
+            }
+        }
+        if (!slot && curCount < kMaxGammaDisplays) {
+            slot = &g_displayGammas[curCount];
+            wcsncpy_s(slot->deviceName, devName, _TRUNCATE);
+            slot->saved = false;
+            g_displayGammaCount.store(curCount + 1, std::memory_order_release);
         }
     }
 
+    const WORD (*baseRamp)[256] = nullptr;
+    if (slot) {
+        if (!slot->saved && GetDeviceGammaRamp(hdc, slot->initialRamp)) {
+            slot->saved = true;
+        }
+        if (slot->saved) baseRamp = slot->initialRamp;
+    } else {
+        if (!g_savedInitialRamp && GetDeviceGammaRamp(hdc, g_initialRamp)) {
+            g_savedInitialRamp = true;
+        }
+        if (g_savedInitialRamp) baseRamp = g_initialRamp;
+    }
+
     WORD ramp[3][256]{};
+    for (int i = 0; i < 256; ++i) {
+        const WORD baseR = baseRamp ? baseRamp[0][i] : static_cast<WORD>(i * 257);
+        const WORD baseG = baseRamp ? baseRamp[1][i] : static_cast<WORD>(i * 257);
+        const WORD baseB = baseRamp ? baseRamp[2][i] : static_cast<WORD>(i * 257);
+        ramp[0][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseR * rMul)), 0, 65535));
+        ramp[1][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseG * gMul)), 0, 65535));
+        ramp[2][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseB * bMul)), 0, 65535));
+    }
+    const BOOL ok = SetDeviceGammaRamp(hdc, ramp);
+    releaseDc();
+    return ok != FALSE;
+}
+
+bool ApplyGammaStateLocked() {
     float rMul = 1.0f;
     float gMul = 1.0f;
     float bMul = 1.0f;
@@ -304,137 +389,197 @@ void ApplyGammaStateLocked() {
         bMul *= 0.89f;
     }
 
-    for (int i = 0; i < 256; ++i) {
-        const WORD baseR = g_savedInitialRamp ? g_initialRamp[0][i] : static_cast<WORD>(i * 257);
-        const WORD baseG = g_savedInitialRamp ? g_initialRamp[1][i] : static_cast<WORD>(i * 257);
-        const WORD baseB = g_savedInitialRamp ? g_initialRamp[2][i] : static_cast<WORD>(i * 257);
-        ramp[0][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseR * rMul)), 0, 65535));
-        ramp[1][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseG * gMul)), 0, 65535));
-        ramp[2][i] = static_cast<WORD>(std::clamp(static_cast<int>(std::lround(baseB * bMul)), 0, 65535));
-    }
-    SetDeviceGammaRamp(hdc, ramp);
-    ReleaseDC(nullptr, hdc);
-}
+    // 模块5 #6：遍历全部物理显示器同步应用护眼/原彩 Gamma（覆盖副屏），并校验返回值以识别 HDR 锁死防亮假开关
+    std::vector<std::wstring> devices;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* out = reinterpret_cast<std::vector<std::wstring>*>(lp);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hMon, &mi) && mi.szDevice[0]) {
+                out->emplace_back(mi.szDevice);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&devices));
 
-struct CachedRadioEntry {
-    bool valid = false;
-    bool hasAdapter = false;
-    bool isOn = false;
-    ULONGLONG updatedMs = 0;
-};
-
-std::mutex g_radioCacheMutex;
-CachedRadioEntry g_wifiRadioCache;
-CachedRadioEntry g_btRadioCache;
-ULONGLONG g_wifiOptimisticUntilMs = 0;
-bool g_wifiOptimisticOn = false;
-constexpr ULONGLONG kWifiOptimisticWindowMs = 1500;
-std::atomic<bool> g_radioRefreshing{false};
-
-std::atomic<bool> g_brightCacheValid{false};
-std::atomic<bool> g_brightSupported{false};
-std::atomic<float> g_brightCachedLevel{0.75f};
-std::atomic<ULONGLONG> g_brightUpdatedMs{0};
-std::atomic<bool> g_brightRefreshing{false};
-std::atomic<float> g_brightPendingSet{-1.0f};
-std::atomic<bool> g_brightSetWorkerActive{false};
-
-void RefreshRadioCacheAsync() {
-    bool expected = false;
-    if (!g_radioRefreshing.compare_exchange_strong(expected, true)) return;
-
-    std::thread([]() {
-        {
-            WinrtApartmentGuard aptGuard(winrt::apartment_type::multi_threaded);
-            if (aptGuard.active) {
-                try {
-                    bool wHas = false, wOn = false;
-                    bool bHas = false, bOn = false;
-                    const auto radios = wdr::Radio::GetRadiosAsync().get();
-                    for (const auto& r : radios) {
-                        const auto k = r.Kind();
-                        if (k == wdr::RadioKind::WiFi) {
-                            wHas = true;
-                            if (r.State() == wdr::RadioState::On) wOn = true;
-                        } else if (k == wdr::RadioKind::Bluetooth) {
-                            bHas = true;
-                            if (r.State() == wdr::RadioState::On) bOn = true;
-                        }
-                    }
-                    const ULONGLONG now = GetTickCount64();
-                    {
-                        std::lock_guard<std::mutex> lk(g_radioCacheMutex);
-                        g_wifiRadioCache = {true, wHas, wOn, now};
-                        g_btRadioCache = {true, bHas, bOn, now};
-                    }
-                } catch (...) {
-                }
+    bool anyOk = false;
+    if (!devices.empty()) {
+        for (const auto& dev : devices) {
+            if (ApplyGammaToDeviceLocked(dev.c_str(), rMul, gMul, bMul)) {
+                anyOk = true;
             }
         }
-        g_radioRefreshing.store(false);
-    }).detach();
+    }
+    if (!anyOk) {
+        anyOk = ApplyGammaToDeviceLocked(nullptr, rMul, gMul, bMul);
+    }
+    if (anyOk && (g_nightShiftOn || g_trueToneOn)) {
+        g_gammaModifiedAtomic.store(true, std::memory_order_release);
+    }
+    return anyOk;
+}
+
+using bluetooth_snapshot::RadioSample;
+
+struct RadioCache {
+    std::mutex mutex;
+    bluetooth_snapshot::RadioEntry wifi, bluetooth;
+    bool refreshing = false;
+    ULONGLONG wifiOptimisticUntilMs = 0;
+    bool wifiOptimisticOn = false;
+
+    auto& Entry(wdr::RadioKind kind) {
+        return kind == wdr::RadioKind::WiFi ? wifi : bluetooth;
+    }
+};
+
+std::shared_ptr<RadioCache> GetRadioCache() {
+    static const auto state = std::make_shared<RadioCache>();
+    return state;
+}
+constexpr ULONGLONG kWifiOptimisticWindowMs = 1500;
+
+// 模块5 #6：按 HMONITOR 独立缓存硬件亮度，彻底消除笔记本内屏与外接显示器亮度串屏！
+struct MonitorBrightEntry {
+    bool valid = false;
+    bool supported = false;
+    float level = 0.75f;
+    ULONGLONG updatedMs = 0;
+    bool refreshing = false;
+    float pendingSet = -1.0f;
+    bool setWorkerActive = false;
+};
+std::mutex g_brightMapMutex;
+std::unordered_map<HMONITOR, MonitorBrightEntry> g_brightByMonitor;
+
+void RefreshRadioCacheAsync() {
+    const auto state = GetRadioCache();
+    uint64_t wifiRev, btRev;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (std::exchange(state->refreshing, true)) return;
+        wifiRev = state->wifi.revision;
+        btRev = state->bluetooth.revision;
+    }
+
+    auto finish = [state, wifiRev, btRev](RadioSample wifi, RadioSample bt) {
+        wifi.updatedMs = bt.updatedMs = GetTickCount64();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->wifi.Sample(wifiRev, wifi);
+        state->bluetooth.Sample(btRev, bt);
+        state->refreshing = false;
+    };
+    try {
+        std::thread([finish]() {
+            RadioSample wifi, bt;
+            WinrtApartmentGuard apt;
+            if (apt.active) {
+                try {
+                    auto op = wdr::Radio::GetRadiosAsync();
+                    if (WaitWinrtOpWithTimeout(op, 4500)) {
+                        wifi.valid = bt.valid = true;
+                        for (const auto& r : op.GetResults()) {
+                            const auto kind = r.Kind();
+                            if (kind != wdr::RadioKind::WiFi && kind != wdr::RadioKind::Bluetooth) continue;
+                            auto& sample = kind == wdr::RadioKind::WiFi ? wifi : bt;
+                            sample.hasAdapter = true;
+                            const auto power = r.State();
+                            sample.isOn |= power == wdr::RadioState::On;
+                            if (power == wdr::RadioState::Unknown) sample.valid = false;
+                        }
+                    }
+                } catch (...) {
+                    wifi = bt = {};  // report unknown, not "off"
+                }
+            }
+            finish(wifi, bt);
+        }).detach();
+    } catch (const std::system_error&) {
+        finish({}, {});
+    }
 }
 
 bool QueryRadioState(wdr::RadioKind kind, bool& outHasAdapter, bool& outIsOn, bool* outCacheValid = nullptr) {
-    const ULONGLONG now = GetTickCount64();
-    bool needRefresh = false;
-    bool valid = false;
+    const auto state = GetRadioCache();
+    RadioSample sample;
     {
-        std::lock_guard<std::mutex> lk(g_radioCacheMutex);
-        const CachedRadioEntry& entry = (kind == wdr::RadioKind::WiFi) ? g_wifiRadioCache : g_btRadioCache;
-        if (entry.valid) {
-            valid = true;
-            outHasAdapter = entry.hasAdapter;
-            outIsOn = entry.isOn;
-            if (now - entry.updatedMs > 3000) needRefresh = true;
-        } else {
-            valid = false;
-            if (kind == wdr::RadioKind::WiFi) {
-                // Wi-Fi 严禁在缓存未就绪时假定存在无线网卡（防止无 Wi-Fi 台式机首开控制中心误显 Wi-Fi）
-                outHasAdapter = false;
-                outIsOn = false;
-            } else {
-                // UX-17：蓝牙冷启动未枚举完成前不误报为“已开启”，避免关闭状态下首开控制中心闪现蓝高亮
-                outHasAdapter = false;
-                outIsOn = false;
-            }
-            needRefresh = true;
-        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        sample = state->Entry(kind).current;
     }
-    if (outCacheValid) *outCacheValid = valid;
-    if (needRefresh) {
-        // 严禁在 STA UI 线程直接调用 Radio::GetRadiosAsync().get()，统一走 MTA 后台线程异步更新！
-        RefreshRadioCacheAsync();
-    }
+    outHasAdapter = sample.valid && sample.hasAdapter;
+    outIsOn = sample.valid && sample.isOn;
+    if (outCacheValid) *outCacheValid = sample.valid;
+    if (!sample.updatedMs || GetTickCount64() - sample.updatedMs > 3000) RefreshRadioCacheAsync();
     return outHasAdapter;
 }
 
-bool SetRadioState(wdr::RadioKind kind, bool on) {
-    {
-        std::lock_guard<std::mutex> lk(g_radioCacheMutex);
-        CachedRadioEntry& entry = (kind == wdr::RadioKind::WiFi) ? g_wifiRadioCache : g_btRadioCache;
-        entry.valid = true;
-        entry.hasAdapter = true;
-        entry.isOn = on;
-        entry.updatedMs = GetTickCount64();
+RadioSample ChangeRadio(wdr::RadioKind kind, bool on) {
+    auto radios = wdr::Radio::GetRadiosAsync();
+    if (!WaitWinrtOpWithTimeout(radios, 4500)) return {};
+    RadioSample observed{true};
+    const auto deadline = GetTickCount64() + 4500;
+    for (const auto& r : radios.GetResults()) {
+        if (r.Kind() != kind) continue;
+        observed.hasAdapter = true;
+        const auto now = GetTickCount64();
+        if (now >= deadline) return {};
+        auto op = r.SetStateAsync(on ? wdr::RadioState::On : wdr::RadioState::Off);
+        if (!WaitWinrtOpWithTimeout(op, static_cast<int>(deadline - now))) return {};
+        // Access can be denied. Always read back the actual state rather than trusting the request.
+        const auto power = r.State();
+        if (power == wdr::RadioState::Unknown) return {};
+        observed.isOn |= power == wdr::RadioState::On;
     }
-    std::thread([kind, on]() {
-        {
-            WinrtApartmentGuard aptGuard(winrt::apartment_type::multi_threaded);
-            if (aptGuard.active) {
+    observed.updatedMs = GetTickCount64();
+    return observed;
+}
+
+bool SetRadioState(wdr::RadioKind kind, bool on) {
+    const auto state = GetRadioCache();
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (kind == wdr::RadioKind::WiFi) {
+            state->wifiOptimisticOn = on;
+            state->wifiOptimisticUntilMs = GetTickCount64() + kWifiOptimisticWindowMs;
+        }
+        if (!state->Entry(kind).Request(on, GetTickCount64())) return true;
+    }
+    try {
+        std::thread([state, kind]() {
+            WinrtApartmentGuard apt;
+            for (;;) {
+                bool target;
+                uint64_t revision;
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    const auto& entry = state->Entry(kind);
+                    target = entry.current.isOn;
+                    revision = entry.revision;
+                }
+                RadioSample observed;
                 try {
-                    const auto radios = wdr::Radio::GetRadiosAsync().get();
-                    for (const auto& r : radios) {
-                        if (r.Kind() == kind) {
-                            r.SetStateAsync(on ? wdr::RadioState::On : wdr::RadioState::Off).get();
-                        }
-                    }
+                    if (apt.active) observed = ChangeRadio(kind, target);
                 } catch (...) {
+                    observed = {};  // expire optimistic state; next read will retry
+                }
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->Entry(kind).Finish(revision, observed)) {
+                    if (kind == wdr::RadioKind::WiFi && (!observed.valid || observed.isOn != target)) {
+                        state->wifiOptimisticUntilMs = 0;
+                    }
+                    break;
                 }
             }
-        }
-        RefreshRadioCacheAsync();
-    }).detach();
+        }).detach();
+    } catch (const std::system_error&) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto& entry = state->Entry(kind);
+        entry.Finish(entry.revision, {});
+        if (kind == wdr::RadioKind::WiFi) state->wifiOptimisticUntilMs = 0;
+        return false;
+    }
     return true;
 }
 
@@ -490,238 +635,214 @@ uint64_t ParseBtMacAddress(const std::wstring& addr) {
         if (ch >= L'0' && ch <= L'9') nib = ch - L'0';
         else if (ch >= L'a' && ch <= L'f') nib = 10 + (ch - L'a');
         else if (ch >= L'A' && ch <= L'F') nib = 10 + (ch - L'A');
-        if (nib >= 0) {
-            val = (val << 4) | static_cast<uint64_t>(nib);
-            ++digits;
-        }
+        if (ch == L':' || ch == L'-') continue;
+        if (nib < 0 || ++digits > 12) return 0;
+        val = (val << 4) | static_cast<uint64_t>(nib);
     }
-    return digits >= 10 ? val : 0;
+    return digits == 12 ? val : 0;
 }
 
-struct CachedBluetoothDevices {
-    bool valid = false;
-    bool hasAdapter = false;
-    std::vector<BluetoothDeviceItem> devices;
-    ULONGLONG updatedMs = 0;
+constexpr int kPairQueryMs = 4500;
+constexpr int kConfirmClassicMs = 2500;
+constexpr ULONGLONG kPairRefreshBudgetMs = 2 * kPairQueryMs + kConfirmClassicMs;
+
+void MarkBluetoothStale(BluetoothStateSnapshot& snap) {
+    snap.listState = snap.devices.empty() ? BluetoothListState::Unavailable : BluetoothListState::Partial;
+    for (auto& item : snap.devices) {
+        item.connected = false;
+        item.cached = true;
+    }
+}
+
+struct BluetoothCache {
+    std::mutex mutex;
+    bluetooth_snapshot::RefreshGate refresh;
+    bluetooth_snapshot::PairCache pairs;
+    BluetoothStateSnapshot snapshot;
+    ULONGLONG startedMs = 0, updatedMs = 0;
 };
 
-std::mutex g_btDevCacheMutex;
-CachedBluetoothDevices g_btDevCache;
-std::atomic<bool> g_btDevRefreshing{false};
+std::shared_ptr<BluetoothCache> GetBluetoothCache() {
+    static const auto cache = std::make_shared<BluetoothCache>();
+    return cache;  // The active worker owns its state through the last notification.
+}
 
-void RefreshBluetoothDevicesAsync(HWND notifyHwnd = nullptr, UINT notifyMsg = 0) {
-    bool expected = false;
-    if (!g_btDevRefreshing.compare_exchange_strong(expected, true)) return;
+void ReadBluetoothScan(bluetooth_snapshot::Scan& scan) {
+    namespace wde = winrt::Windows::Devices::Enumeration;
+    namespace wdb = winrt::Windows::Devices::Bluetooth;
 
-    std::thread([notifyHwnd, notifyMsg]() {
-        {
-            WinrtApartmentGuard aptGuard(winrt::apartment_type::multi_threaded);
-            if (aptGuard.active) {
+    // Passive classic pairing cache: useful for icons and fallback rows only.
+    // Remembered/connected alone do not prove pairing, and fConnected may be stale.
+    std::unordered_map<uint64_t, DWORD> classicCodByAddr;
+    {
+        BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
+        sp.dwSize = sizeof(sp);
+        sp.fReturnAuthenticated = TRUE;
+        sp.fReturnRemembered = TRUE;
+        sp.fIssueInquiry = FALSE;
+        BLUETOOTH_DEVICE_INFO info{};
+        info.dwSize = sizeof(info);
+        if (auto handle = BluetoothFindFirstDevice(&sp, &info)) {
+            struct SearchGuard {
+                HBLUETOOTH_DEVICE_FIND handle;
+                ~SearchGuard() { BluetoothFindDeviceClose(handle); }
+            } guard{handle};
+            do {
+                const auto address = info.Address.ullLong;
+                if (address) classicCodByAddr[address] = info.ulClassofDevice;
+                if (info.fAuthenticated && address) {
+                    BluetoothDeviceItem item{info.szName, address, false, true};
+                    item.deviceKind = ClassifyBluetoothDevice(info.ulClassofDevice, item.name, L"");
+                    scan.authenticated.push_back({std::move(item), {}, {}});
+                }
+            } while (BluetoothFindNextDevice(handle, &info));
+        }
+    }
+
+    WinrtApartmentGuard aptGuard;
+    if (!aptGuard.active) return;
+    auto props = winrt::single_threaded_vector<winrt::hstring>({
+        L"System.Devices.Aep.IsConnected", L"System.Devices.Aep.DeviceAddress",
+        L"System.Devices.Aep.Category", L"System.Devices.Aep.IsPaired", L"System.Devices.Aep.ContainerId",
+    });
+    for (const bool classic : {true, false}) {
+        auto& source = classic ? scan.classic : scan.ble;
+        try {
+            const auto query = classic ? wdb::BluetoothDevice::GetDeviceSelectorFromPairingState(true)
+                                       : wdb::BluetoothLEDevice::GetDeviceSelectorFromPairingState(true);
+            auto op = wde::DeviceInformation::FindAllAsync(query, props, wde::DeviceInformationKind::AssociationEndpoint);
+            if (!WaitWinrtOpWithTimeout(op, kPairQueryMs)) continue;
+            bool complete = true;
+            const auto confirmUntil = GetTickCount64() + kConfirmClassicMs;
+            for (const auto& di : op.GetResults()) {
                 try {
-                    bool hasAdapter = false;
-                    // 1) Classic Bluetooth 仅用于收集 ulClassofDevice 图标类别映射（严禁使用脏缓存 fConnected！）
-                    std::unordered_map<uint64_t, DWORD> classicCodByAddr;
-                    std::unordered_map<std::wstring, DWORD> classicCodByName;
-                    {
-                        BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
-                        sp.dwSize = sizeof(sp);
-                        sp.fReturnAuthenticated = TRUE;
-                        sp.fReturnRemembered = TRUE;
-                        sp.fReturnConnected = TRUE;
-                        sp.fReturnUnknown = FALSE;
-                        sp.fIssueInquiry = FALSE;
-                        sp.cTimeoutMultiplier = 0;
-
-                        BLUETOOTH_DEVICE_INFO info{};
-                        info.dwSize = sizeof(info);
-                        HBLUETOOTH_DEVICE_FIND hFind = BluetoothFindFirstDevice(&sp, &info);
-                        if (hFind) {
-                            hasAdapter = true;
-                            do {
-                                if (info.Address.ullLong != 0) {
-                                    classicCodByAddr[info.Address.ullLong] = info.ulClassofDevice;
-                                }
-                                if (info.szName[0]) {
-                                    std::wstring low = info.szName;
-                                    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
-                                    classicCodByName[low] = info.ulClassofDevice;
-                                }
-                            } while (BluetoothFindNextDevice(hFind, &info));
-                            BluetoothFindDeviceClose(hFind);
+                    BluetoothDeviceItem item;
+                    item.name = std::wstring(di.Name().c_str());
+                    item.remembered = true;
+                    std::wstring catStr;
+                    std::wstring containerId;
+                    const auto pmap = di.Properties();
+                    if (pmap.HasKey(L"System.Devices.Aep.IsPaired") &&
+                        !winrt::unbox_value_or<bool>(pmap.Lookup(L"System.Devices.Aep.IsPaired"), true)) continue;
+                    if (pmap.HasKey(L"System.Devices.Aep.IsConnected")) {
+                        auto v = pmap.Lookup(L"System.Devices.Aep.IsConnected");
+                        if (v) item.connected = winrt::unbox_value_or<bool>(v, false);
+                    }
+                    if (pmap.HasKey(L"System.Devices.Aep.DeviceAddress")) {
+                        auto v = pmap.Lookup(L"System.Devices.Aep.DeviceAddress");
+                        if (v) {
+                            const auto addrStr = winrt::unbox_value_or<winrt::hstring>(v, L"");
+                            item.address = ParseBtMacAddress(addrStr.c_str());
                         }
                     }
-
-                    struct MergedBtEntry {
-                        BluetoothDeviceItem item;
-                        std::wstring containerId;
-                    };
-                    std::vector<MergedBtEntry> merged;
-
-                    auto upsertAep = [&](BluetoothDeviceItem&& cand, const std::wstring& containerId) {
-                        if (cand.name.empty()) cand.name = L"蓝牙设备";
-                        std::wstring candLow = cand.name;
-                        for (auto& ch : candLow) ch = static_cast<wchar_t>(towlower(ch));
-
-                        for (auto& ex : merged) {
-                            const bool sameContainer =
-                                (!containerId.empty() && !ex.containerId.empty() &&
-                                 _wcsicmp(containerId.c_str(), ex.containerId.c_str()) == 0);
-                            const bool sameAddr =
-                                (cand.address != 0 && ex.item.address != 0 && cand.address == ex.item.address);
-                            std::wstring exLow = ex.item.name;
-                            for (auto& ch : exLow) ch = static_cast<wchar_t>(towlower(ch));
-                            const bool sameName = (!candLow.empty() && candLow == exLow);
-                            if (sameContainer || sameAddr || sameName) {
-                                ex.item.connected = ex.item.connected || cand.connected;
-                                ex.item.remembered = ex.item.remembered || cand.remembered;
-                                if (ex.item.address == 0 && cand.address != 0) ex.item.address = cand.address;
-                                if (ex.item.deviceKind == 3 && cand.deviceKind != 3) ex.item.deviceKind = cand.deviceKind;
-                                if (ex.containerId.empty() && !containerId.empty()) ex.containerId = containerId;
-                                if (ex.item.name == L"蓝牙设备" && cand.name != L"蓝牙设备") ex.item.name = cand.name;
-                                return;
+                    if (pmap.HasKey(L"System.Devices.Aep.ContainerId")) {
+                        auto v = pmap.Lookup(L"System.Devices.Aep.ContainerId");
+                        if (v) {
+                            if (auto pv = v.try_as<winrt::Windows::Foundation::IPropertyValue>()) {
+                                if (pv.Type() == winrt::Windows::Foundation::PropertyType::Guid) {
+                                    const auto g = pv.GetGuid();
+                                    wchar_t gbuf[64]{};
+                                    if (g != winrt::guid{} &&
+                                        StringFromGUID2(reinterpret_cast<const GUID&>(g), gbuf, ARRAYSIZE(gbuf)) > 0) {
+                                        containerId = gbuf;
+                                    }
+                                }
                             }
                         }
-                        merged.push_back({std::move(cand), containerId});
-                    };
-
-                    // 2) 以 Windows 11 设置页同源的 WinRT DeviceInformation AEP 为唯一连接态权威来源
-                    try {
-                        namespace wde = winrt::Windows::Devices::Enumeration;
-                        namespace wdb = winrt::Windows::Devices::Bluetooth;
-                        auto props = winrt::single_threaded_vector<winrt::hstring>({
-                            L"System.Devices.Aep.IsConnected",
-                            L"System.Devices.Aep.DeviceAddress",
-                            L"System.Devices.Aep.Category",
-                            L"System.Devices.Aep.IsPaired",
-                            L"System.Devices.Aep.ContainerId",
-                        });
-                        struct AqsSpec {
-                            const wchar_t* query;
-                            bool isClassic;
-                        };
-                        const AqsSpec kAqsQueries[] = {
-                            {L"System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True",
-                             true},
-                            {L"System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True",
-                             false},
-                        };
-                        for (const auto& spec : kAqsQueries) {
-                            const auto devs = wde::DeviceInformation::FindAllAsync(
-                                                  winrt::hstring(spec.query), props,
-                                                  wde::DeviceInformationKind::AssociationEndpoint)
-                                                  .get();
-                            for (const auto& di : devs) {
-                                hasAdapter = true;
-                                BluetoothDeviceItem item;
-                                item.name = std::wstring(di.Name().c_str());
-                                item.remembered = true;
-                                std::wstring catStr;
-                                std::wstring containerId;
-                                const auto pmap = di.Properties();
-                                if (pmap.HasKey(L"System.Devices.Aep.IsConnected")) {
-                                    auto v = pmap.Lookup(L"System.Devices.Aep.IsConnected");
-                                    if (v) item.connected = winrt::unbox_value_or<bool>(v, false);
-                                }
-                                if (pmap.HasKey(L"System.Devices.Aep.DeviceAddress")) {
-                                    auto v = pmap.Lookup(L"System.Devices.Aep.DeviceAddress");
-                                    if (v) {
-                                        const auto addrStr = winrt::unbox_value_or<winrt::hstring>(v, L"");
-                                        item.address = ParseBtMacAddress(addrStr.c_str());
+                    }
+                    if (pmap.HasKey(L"System.Devices.Aep.Category")) {
+                        auto v = pmap.Lookup(L"System.Devices.Aep.Category");
+                        if (v) {
+                            if (auto s = v.try_as<winrt::Windows::Foundation::IPropertyValue>()) {
+                                if (s.Type() == winrt::Windows::Foundation::PropertyType::String) {
+                                    catStr = s.GetString().c_str();
+                                } else if (s.Type() ==
+                                           winrt::Windows::Foundation::PropertyType::StringArray) {
+                                    winrt::com_array<winrt::hstring> arr;
+                                    s.GetStringArray(arr);
+                                    for (const auto& cs : arr) {
+                                        catStr += cs.c_str();
+                                        catStr += L" ";
                                     }
                                 }
-                                if (pmap.HasKey(L"System.Devices.Aep.ContainerId")) {
-                                    auto v = pmap.Lookup(L"System.Devices.Aep.ContainerId");
-                                    if (v) {
-                                        if (auto pv = v.try_as<winrt::Windows::Foundation::IPropertyValue>()) {
-                                            if (pv.Type() == winrt::Windows::Foundation::PropertyType::Guid) {
-                                                const auto g = pv.GetGuid();
-                                                wchar_t gbuf[64]{};
-                                                if (StringFromGUID2(reinterpret_cast<const GUID&>(g), gbuf,
-                                                                    ARRAYSIZE(gbuf)) > 0) {
-                                                    containerId = gbuf;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if (pmap.HasKey(L"System.Devices.Aep.Category")) {
-                                    auto v = pmap.Lookup(L"System.Devices.Aep.Category");
-                                    if (v) {
-                                        if (auto s = v.try_as<winrt::Windows::Foundation::IPropertyValue>()) {
-                                            if (s.Type() == winrt::Windows::Foundation::PropertyType::String) {
-                                                catStr = s.GetString().c_str();
-                                            } else if (s.Type() ==
-                                                       winrt::Windows::Foundation::PropertyType::StringArray) {
-                                                winrt::com_array<winrt::hstring> arr;
-                                                s.GetStringArray(arr);
-                                                for (const auto& cs : arr) {
-                                                    catStr += cs.c_str();
-                                                    catStr += L" ";
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Classic 设备当 Aep.IsConnected 为 true 时，再经 WinRT BluetoothDevice::ConnectionStatus 二次交叉核验，彻底根治假「已连接」！
-                                if (spec.isClassic && item.connected) {
-                                    try {
-                                        auto btDev = wdb::BluetoothDevice::FromIdAsync(di.Id()).get();
-                                        if (btDev) {
-                                            item.connected =
-                                                (btDev.ConnectionStatus() == wdb::BluetoothConnectionStatus::Connected);
-                                            btDev.Close();
-                                        }
-                                    } catch (...) {
-                                    }
-                                }
-
-                                DWORD cod = 0;
-                                if (item.address != 0) {
-                                    auto it = classicCodByAddr.find(item.address);
-                                    if (it != classicCodByAddr.end()) cod = it->second;
-                                }
-                                if (cod == 0 && !item.name.empty()) {
-                                    std::wstring low = item.name;
-                                    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
-                                    auto it = classicCodByName.find(low);
-                                    if (it != classicCodByName.end()) cod = it->second;
-                                }
-                                item.deviceKind = ClassifyBluetoothDevice(cod, item.name, catStr);
-                                upsertAep(std::move(item), containerId);
                             }
                         }
-                    } catch (...) {
                     }
 
-                    std::vector<BluetoothDeviceItem> finalDevs;
-                    finalDevs.reserve(merged.size());
-                    for (auto& m : merged) finalDevs.push_back(std::move(m.item));
-
-                    std::sort(finalDevs.begin(), finalDevs.end(),
-                              [](const BluetoothDeviceItem& a, const BluetoothDeviceItem& b) {
-                                  if (a.connected != b.connected) return a.connected > b.connected;
-                                  if ((a.deviceKind == 1) != (b.deviceKind == 1)) return (a.deviceKind == 1);
-                                  return a.name < b.name;
-                              });
-
-                    const ULONGLONG now = GetTickCount64();
-                    {
-                        std::lock_guard<std::mutex> lk(g_btDevCacheMutex);
-                        g_btDevCache.valid = true;
-                        g_btDevCache.hasAdapter = hasAdapter || !finalDevs.empty();
-                        g_btDevCache.devices = std::move(finalDevs);
-                        g_btDevCache.updatedMs = now;
+                    // Retain R3's real-time Classic cross-check but cap it per *scan*, not per device.
+                    const auto now = GetTickCount64();
+                    if (classic && item.connected && now < confirmUntil) {
+                        try {
+                            auto devOp = wdb::BluetoothDevice::FromIdAsync(di.Id());
+                            if (WaitWinrtOpWithTimeout(devOp, static_cast<int>(confirmUntil - now))) {
+                                if (auto dev = devOp.GetResults()) {
+                                    item.connected = dev.ConnectionStatus() == wdb::BluetoothConnectionStatus::Connected;
+                                    dev.Close();
+                                }
+                            }
+                        } catch (const winrt::hresult_error&) {
+                            // Optional verification unavailable; keep the live AEP result, never fConnected.
+                        }
                     }
-                } catch (...) {
+                    const auto cod = classicCodByAddr.find(item.address);
+                    item.deviceKind = ClassifyBluetoothDevice(
+                        cod == classicCodByAddr.end() ? 0 : cod->second, item.name, catStr);
+                    source.rows.push_back({std::move(item), std::move(containerId), di.Id().c_str()});
+                } catch (const winrt::hresult_error&) {
+                    complete = false;  // one bad endpoint must not discard other rows
                 }
             }
+            source.complete = complete;
+        } catch (const winrt::hresult_error&) {
+            source.complete = false;  // still attempt the other protocol
         }
-        g_btDevRefreshing.store(false);
-        if (notifyHwnd && notifyMsg != 0 && IsWindow(notifyHwnd)) {
-            PostMessageW(notifyHwnd, notifyMsg, 0, 0);
+    }
+}
+
+void FinishBluetoothScan(const std::shared_ptr<BluetoothCache>& state, uint64_t revision,
+                         bluetooth_snapshot::PairCache* pairs, BluetoothStateSnapshot snapshot = {}) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->refresh.revision == revision) {
+        if (pairs) {
+            state->pairs = std::move(*pairs);
+            state->snapshot = std::move(snapshot);
+        } else {
+            MarkBluetoothStale(state->snapshot);
         }
-    }).detach();
+        state->updatedMs = GetTickCount64();
+    }
+    // Serialize this asynchronous post with ControlCenter's window teardown.
+    const auto notify = state->refresh.Finish();
+    DWORD pid = 0;
+    if (notify.hwnd && GetWindowThreadProcessId(notify.hwnd, &pid) && pid == GetCurrentProcessId()) {
+        PostMessageW(notify.hwnd, notify.msg, 0, 0);
+    }
+}
+
+void RefreshBluetoothDevicesAsync(HWND notifyHwnd = nullptr, UINT notifyMsg = 0) {
+    const auto state = GetBluetoothCache();
+    uint64_t revision;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->refresh.Start(notifyHwnd, notifyMsg)) return;
+        state->startedMs = GetTickCount64();
+        revision = state->refresh.revision;
+    }
+    try {
+        std::thread([state, revision]() {
+            try {
+                bluetooth_snapshot::Scan scan;
+                ReadBluetoothScan(scan);
+                auto pairs = state->pairs;  // only the active worker touches the raw pairing cache
+                auto snap = pairs.Update(scan);
+                FinishBluetoothScan(state, revision, &pairs, std::move(snap));
+            } catch (...) {
+                FinishBluetoothScan(state, revision, nullptr);
+            }
+        }).detach();
+    } catch (const std::system_error&) {
+        FinishBluetoothScan(state, revision, nullptr);
+    }
 }
 
 }  // namespace
@@ -769,94 +890,99 @@ bool IsInternalLaptopMonitor(HMONITOR monitor) {
 // ---- 显示器与亮度 ----
 
 bool SystemControl::QueryHardwareBrightness(HMONITOR monitor, float& outLevel) {
+    HMONITOR monKey = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     const ULONGLONG now = GetTickCount64();
-    const bool isInternal = IsInternalLaptopMonitor(monitor);
-    auto probeBright = [monitor, isInternal](float& lv) -> bool {
+    const bool isInternal = IsInternalLaptopMonitor(monKey);
+    auto probeBright = [monKey, isInternal](float& lv) -> bool {
         if (isInternal) {
-            return WmiGetBrightness(lv) || SystemAudio::GetBrightness(monitor, lv);
+            return WmiGetBrightness(lv) || SystemAudio::GetBrightness(monKey, lv);
         }
-        return SystemAudio::GetBrightness(monitor, lv);
+        return SystemAudio::GetBrightness(monKey, lv);
     };
 
-    if (g_brightCacheValid.load()) {
-        outLevel = g_brightCachedLevel.load();
-        if (now - g_brightUpdatedMs.load() > 4500 && !g_brightRefreshing.exchange(true)) {
-            std::thread([probeBright]() {
-                {
-                    ComInitGuard comGuard(COINIT_MULTITHREADED);
-                    try {
-                        float lv = g_brightCachedLevel.load();
-                        const bool sup = probeBright(lv);
-                        g_brightSupported.store(sup);
-                        if (sup) g_brightCachedLevel.store(lv);
-                        g_brightUpdatedMs.store(GetTickCount64());
-                    } catch (...) {
-                    }
-                }
-                g_brightRefreshing.store(false);
-            }).detach();
+    bool needSpawn = false;
+    bool cachedSup = false;
+    float cachedLv = 0.75f;
+    {
+        std::lock_guard<std::mutex> lk(g_brightMapMutex);
+        auto& entry = g_brightByMonitor[monKey];
+        cachedSup = entry.supported;
+        cachedLv = entry.level;
+        if (!entry.valid || (now - entry.updatedMs) > 4500ULL) {
+            if (!entry.refreshing) {
+                entry.refreshing = true;
+                needSpawn = true;
+            }
         }
-        return g_brightSupported.load();
     }
 
-    // 首次异步探测硬件亮度，绝不在 UI 主线程同步等待 DDC/CI I2C 总线（避免 400ms 卡顿）
-    if (!g_brightRefreshing.exchange(true)) {
-        std::thread([probeBright]() {
-            {
-                ComInitGuard comGuard(COINIT_MULTITHREADED);
-                try {
-                    float lv = 0.75f;
-                    const bool sup = probeBright(lv);
-                    g_brightSupported.store(sup);
-                    if (sup) g_brightCachedLevel.store(lv);
-                    g_brightUpdatedMs.store(GetTickCount64());
-                    g_brightCacheValid.store(true);
-                } catch (...) {
-                }
+    if (needSpawn) {
+        std::thread([monKey, cachedLv, probeBright]() {
+            ComInitGuard comGuard(COINIT_MULTITHREADED);
+            float lv = cachedLv;
+            bool sup = false;
+            try {
+                sup = probeBright(lv);
+            } catch (...) {
             }
-            g_brightRefreshing.store(false);
+            std::lock_guard<std::mutex> lk(g_brightMapMutex);
+            auto& entry = g_brightByMonitor[monKey];
+            entry.supported = sup;
+            if (sup) entry.level = lv;
+            entry.updatedMs = GetTickCount64();
+            entry.valid = true;
+            entry.refreshing = false;
         }).detach();
     }
-    outLevel = g_brightCachedLevel.load();
-    return g_brightSupported.load();
+    outLevel = cachedLv;
+    return cachedSup;
 }
 
 bool SystemControl::SetHardwareBrightness(HMONITOR monitor, float level) {
+    HMONITOR monKey = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     const float clamped = mathx::Clamp(level, 0.0f, 1.0f);
-    const bool isInternal = IsInternalLaptopMonitor(monitor);
-    g_brightCachedLevel.store(clamped);
-    g_brightUpdatedMs.store(GetTickCount64());
-    g_brightPendingSet.store(clamped);
+    const bool isInternal = IsInternalLaptopMonitor(monKey);
 
-    bool expected = false;
-    if (g_brightSetWorkerActive.compare_exchange_strong(expected, true)) {
-        std::thread([monitor, isInternal]() {
+    bool spawnWorker = false;
+    {
+        std::lock_guard<std::mutex> lk(g_brightMapMutex);
+        auto& entry = g_brightByMonitor[monKey];
+        entry.level = clamped;
+        entry.updatedMs = GetTickCount64();
+        entry.pendingSet = clamped;
+        if (!entry.setWorkerActive) {
+            entry.setWorkerActive = true;
+            spawnWorker = true;
+        }
+    }
+
+    if (spawnWorker) {
+        std::thread([monKey, isInternal]() {
             ComInitGuard comGuard(COINIT_MULTITHREADED);
             for (;;) {
-                try {
-                    while (true) {
-                        const float target = g_brightPendingSet.exchange(-1.0f);
-                        if (target < 0.0f) break;
-                        if (isInternal) {
-                            if (!WmiSetBrightness(target)) {
-                                SystemAudio::SetBrightness(monitor, target);
-                            }
-                        } else {
-                            SystemAudio::SetBrightness(monitor, target);
-                        }
-                        g_brightUpdatedMs.store(GetTickCount64());
+                float target = -1.0f;
+                {
+                    std::lock_guard<std::mutex> lk(g_brightMapMutex);
+                    auto& entry = g_brightByMonitor[monKey];
+                    target = entry.pendingSet;
+                    entry.pendingSet = -1.0f;
+                    if (target < 0.0f) {
+                        entry.setWorkerActive = false;
+                        break;
                     }
+                }
+                try {
+                    if (isInternal) {
+                        if (!WmiSetBrightness(target)) {
+                            SystemAudio::SetBrightness(monKey, target);
+                        }
+                    } else {
+                        SystemAudio::SetBrightness(monKey, target);
+                    }
+                    std::lock_guard<std::mutex> lk(g_brightMapMutex);
+                    g_brightByMonitor[monKey].updatedMs = GetTickCount64();
                 } catch (...) {
                 }
-                g_brightSetWorkerActive.store(false);
-                // 退出前复查是否期间有新目标值写入，彻底消除 Lost Wakeup
-                if (g_brightPendingSet.load() >= 0.0f) {
-                    bool retryExpected = false;
-                    if (g_brightSetWorkerActive.compare_exchange_strong(retryExpected, true)) {
-                        continue;
-                    }
-                }
-                break;
             }
         }).detach();
     }
@@ -930,17 +1056,43 @@ DisplayStateSnapshot SystemControl::QueryDisplayState(HMONITOR monitor) {
     });
     for (const auto& [w, h] : resList) {
         if (snap.resolutionOptions.size() >= 4) break;
+        // 为每个候选分辨率查询其真实支持的最佳刷新率（优先不高于当前 Hz 的最高值），避免切高分辨率强套 240Hz 触发 BADMODE
+        int bestHz = 0;
+        int minHz = 0;
+        DEVMODEW dm2{};
+        dm2.dmSize = sizeof(dm2);
+        for (DWORD idx = 0; EnumDisplaySettingsW(devPtr, idx, &dm2); ++idx) {
+            if (dm2.dmBitsPerPel < 32) continue;
+            if (static_cast<int>(dm2.dmPelsWidth) != w || static_cast<int>(dm2.dmPelsHeight) != h) continue;
+            const int hz = static_cast<int>(dm2.dmDisplayFrequency);
+            if (hz < 24) continue;
+            if (minHz == 0 || hz < minHz) minHz = hz;
+            if (snap.currentHz > 0 && hz <= snap.currentHz) {
+                bestHz = std::max(bestHz, hz);
+            } else if (snap.currentHz <= 0) {
+                bestHz = std::max(bestHz, hz);
+            }
+        }
+        const int chosenHz = (bestHz > 0) ? bestHz : (minHz > 0 ? minHz : snap.currentHz);
         snap.resolutionOptions.push_back(
-            {w, h, snap.currentHz, w == snap.currentWidth && h == snap.currentHeight});
+            {w, h, chosenHz, w == snap.currentWidth && h == snap.currentHeight});
     }
     return snap;
 }
 
 bool SystemControl::SetNightShiftEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_displayMutex);
+    const bool prev = g_nightShiftOn;
     g_nightShiftOn = enabled;
-    ApplyGammaStateLocked();
-    return true;
+    const bool ok = ApplyGammaStateLocked();
+    if (enabled && !ok) {
+        g_nightShiftOn = prev;
+        return false;
+    }
+    if (!g_nightShiftOn && !g_trueToneOn) {
+        g_gammaModifiedAtomic.store(false, std::memory_order_release);
+    }
+    return ok;
 }
 
 bool SystemControl::IsNightShiftEnabled() {
@@ -950,9 +1102,17 @@ bool SystemControl::IsNightShiftEnabled() {
 
 bool SystemControl::SetTrueToneEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(g_displayMutex);
+    const bool prev = g_trueToneOn;
     g_trueToneOn = enabled;
-    ApplyGammaStateLocked();
-    return true;
+    const bool ok = ApplyGammaStateLocked();
+    if (enabled && !ok) {
+        g_trueToneOn = prev;
+        return false;
+    }
+    if (!g_nightShiftOn && !g_trueToneOn) {
+        g_gammaModifiedAtomic.store(false, std::memory_order_release);
+    }
+    return ok;
 }
 
 bool SystemControl::IsTrueToneEnabled() {
@@ -970,9 +1130,36 @@ bool SystemControl::SwitchDisplayMode(int width, int height, int refreshHz, HMON
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &dm)) return false;
+
+    // 核验目标分辨率实际支持的刷新率，若指定 refreshHz 不受支持则自动降选 <= refreshHz 的最高支持档（防 DISP_CHANGE_BADMODE）
+    int effectiveHz = refreshHz;
+    bool exactMatch = false;
+    int bestLeqHz = 0;
+    int maxAvailHz = 0;
+    DEVMODEW probe{};
+    probe.dmSize = sizeof(probe);
+    for (DWORD idx = 0; EnumDisplaySettingsW(devName, idx, &probe); ++idx) {
+        if (probe.dmBitsPerPel < 32) continue;
+        if (static_cast<int>(probe.dmPelsWidth) != width || static_cast<int>(probe.dmPelsHeight) != height) continue;
+        const int hz = static_cast<int>(probe.dmDisplayFrequency);
+        if (hz < 24) continue;
+        if (hz == refreshHz) {
+            exactMatch = true;
+            break;
+        }
+        maxAvailHz = std::max(maxAvailHz, hz);
+        if (refreshHz > 0 && hz <= refreshHz) {
+            bestLeqHz = std::max(bestLeqHz, hz);
+        }
+    }
+    if (!exactMatch) {
+        if (bestLeqHz > 0) effectiveHz = bestLeqHz;
+        else if (maxAvailHz > 0) effectiveHz = maxAvailHz;
+    }
+
     dm.dmPelsWidth = static_cast<DWORD>(width);
     dm.dmPelsHeight = static_cast<DWORD>(height);
-    dm.dmDisplayFrequency = static_cast<DWORD>(refreshHz);
+    dm.dmDisplayFrequency = static_cast<DWORD>(effectiveHz);
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     if (devName) {
         return ChangeDisplaySettingsExW(devName, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) ==
@@ -982,22 +1169,37 @@ bool SystemControl::SwitchDisplayMode(int width, int height, int refreshHz, HMON
 }
 
 void SystemControl::RestoreGammaRamp() {
-    std::lock_guard<std::mutex> lock(g_displayMutex);
-    if (!g_savedInitialRamp && !g_nightShiftOn && !g_trueToneOn) return;
-    g_nightShiftOn = false;
-    g_trueToneOn = false;
-    HDC hdc = GetDC(nullptr);
-    if (hdc) {
-        if (g_savedInitialRamp) {
-            SetDeviceGammaRamp(hdc, g_initialRamp);
-        } else {
-            WORD identity[3][256]{};
-            for (int i = 0; i < 256; ++i) {
-                identity[0][i] = identity[1][i] = identity[2][i] = static_cast<WORD>(i * 257);
-            }
-            SetDeviceGammaRamp(hdc, identity);
+    // P0-3：崩溃恢复路径严禁无条件阻塞抢 g_displayMutex！采用 try_to_lock + 定长静态多屏快照数组实现零死锁恢复
+    std::unique_lock<std::mutex> lock(g_displayMutex, std::try_to_lock);
+    const bool modified = g_gammaModifiedAtomic.exchange(false, std::memory_order_acq_rel);
+    if (!modified && (!lock.owns_lock() || (!g_savedInitialRamp && !g_nightShiftOn && !g_trueToneOn))) {
+        return;
+    }
+    if (lock.owns_lock()) {
+        g_nightShiftOn = false;
+        g_trueToneOn = false;
+    }
+    WORD identity[3][256]{};
+    for (int i = 0; i < 256; ++i) {
+        identity[0][i] = identity[1][i] = identity[2][i] = static_cast<WORD>(i * 257);
+    }
+    const int n = std::min(kMaxGammaDisplays, g_displayGammaCount.load(std::memory_order_acquire));
+    bool restoredAny = false;
+    for (int i = 0; i < n; ++i) {
+        if (g_displayGammas[i].deviceName[0] == L'\0') continue;
+        HDC hdc = CreateDCW(L"DISPLAY", g_displayGammas[i].deviceName, nullptr, nullptr);
+        if (hdc) {
+            SetDeviceGammaRamp(hdc, g_displayGammas[i].saved ? g_displayGammas[i].initialRamp : identity);
+            DeleteDC(hdc);
+            restoredAny = true;
         }
-        ReleaseDC(nullptr, hdc);
+    }
+    if (!restoredAny) {
+        HDC hdc = GetDC(nullptr);
+        if (hdc) {
+            SetDeviceGammaRamp(hdc, g_savedInitialRamp ? g_initialRamp : identity);
+            ReleaseDC(nullptr, hdc);
+        }
     }
 }
 
@@ -1037,11 +1239,12 @@ bool IsLikelyVirtualProfileName(const std::wstring& name) {
 
 }  // namespace
 
-WifiStateSnapshot SystemControl::QueryWifiState() {
+WifiStateSnapshot SystemControl::QueryWifiState(bool forceNetworkRefresh) {
     WifiStateSnapshot snap;
-    const NetworkStatusInfo netInfo = SystemAudio::QueryNetworkStatus(true);
+    const NetworkStatusInfo netInfo = SystemAudio::QueryNetworkStatus(forceNetworkRefresh);
     snap.ethernetConnected = netInfo.ethernetConnected;
-    snap.ethernetName = netInfo.adapterName;
+    snap.ethernetName = netInfo.ethernetName;
+    if (netInfo.medium == network_route::Medium::Ethernet) snap.ethernetAccess = netInfo.access;
 
     bool radioHas = false, radioOn = false, radioValid = false;
     QueryRadioState(wdr::RadioKind::WiFi, radioHas, radioOn, &radioValid);
@@ -1053,10 +1256,11 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
     bool inOptimisticWindow = false;
     bool optimisticOn = false;
     {
-        std::lock_guard<std::mutex> lk(g_radioCacheMutex);
-        if (GetTickCount64() < g_wifiOptimisticUntilMs) {
+        const auto state = GetRadioCache();
+        std::lock_guard<std::mutex> lk(state->mutex);
+        if (GetTickCount64() < state->wifiOptimisticUntilMs) {
             inOptimisticWindow = true;
-            optimisticOn = g_wifiOptimisticOn;
+            optimisticOn = state->wifiOptimisticOn;
         }
     }
 
@@ -1066,12 +1270,16 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
         HANDLE hClient = nullptr;
         DWORD curVer = 0;
         if (wlan.openHandle(2, nullptr, &curVer, &hClient) == ERROR_SUCCESS && hClient) {
+            const auto closeClient = [&wlan](HANDLE h) { wlan.closeHandle(h, nullptr); };
+            const std::unique_ptr<void, decltype(closeClient)> client(hClient, closeClient);
             PWLAN_INTERFACE_INFO_LIST ifaceList = nullptr;
             const DWORD enumRet = wlan.enumInterfaces(hClient, nullptr, &ifaceList);
             if (enumRet == ERROR_ACCESS_DENIED) {
                 snap.locationPermissionDenied = true;
             }
             if (enumRet == ERROR_SUCCESS && ifaceList) {
+                const std::unique_ptr<WLAN_INTERFACE_INFO_LIST, WlanApiTable::FreeMemoryFn>
+                    interfaces(ifaceList, wlan.freeMemory);
                 if (const WLAN_INTERFACE_INFO* bestIface = SelectBestWlanInterface(ifaceList)) {
                     wlanHasInterface = true;
                     snap.hasAdapter = true;
@@ -1086,10 +1294,11 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
                     if (wlan.getProfileList &&
                         wlan.getProfileList(hClient, &iface.InterfaceGuid, nullptr, &profList) == ERROR_SUCCESS &&
                         profList) {
+                        const std::unique_ptr<WLAN_PROFILE_INFO_LIST, WlanApiTable::FreeMemoryFn>
+                            profiles(profList, wlan.freeMemory);
                         for (DWORD i = 0; i < profList->dwNumberOfItems; ++i) {
                             savedProfiles.insert(profList->ProfileInfo[i].strProfileName);
                         }
-                        wlan.freeMemory(profList);
                     }
 
                     // 当前连接状态（处于关 Wi-Fi 乐观窗口期内时忽略尚未落地的旧连接态，防止同帧回弹）
@@ -1101,15 +1310,20 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
                             hClient, &iface.InterfaceGuid, wlan_intf_opcode_current_connection, nullptr, &connSize,
                             reinterpret_cast<PVOID*>(&connAttr), &opType);
                         if (qRet == ERROR_SUCCESS && connAttr) {
-                            const auto& d = connAttr->wlanAssociationAttributes.dot11Ssid;
-                            snap.connectedSsid =
-                                Utf8OrAnsiToWide(reinterpret_cast<const char*>(d.ucSSID), d.uSSIDLength);
-                            snap.connectedSignal =
-                                static_cast<int>(connAttr->wlanAssociationAttributes.wlanSignalQuality);
-                            snap.connected = !snap.connectedSsid.empty() ||
-                                             (connAttr->isState == wlan_interface_state_connected);
-                            if (snap.connected) snap.radioOn = true;
-                            wlan.freeMemory(connAttr);
+                            const std::unique_ptr<WLAN_CONNECTION_ATTRIBUTES, WlanApiTable::FreeMemoryFn>
+                                connection(connAttr, wlan.freeMemory);
+                            if (connSize >= sizeof(*connAttr)) {
+                                const auto& d = connAttr->wlanAssociationAttributes.dot11Ssid;
+                                if (d.uSSIDLength && d.uSSIDLength <= sizeof(d.ucSSID)) {
+                                    snap.connectedSsid =
+                                        Utf8OrAnsiToWide(reinterpret_cast<const char*>(d.ucSSID), d.uSSIDLength);
+                                }
+                                snap.connectedSignal =
+                                    static_cast<int>(connAttr->wlanAssociationAttributes.wlanSignalQuality);
+                                snap.connected = !snap.connectedSsid.empty() ||
+                                                 (connAttr->isState == wlan_interface_state_connected);
+                                if (snap.connected) snap.radioOn = true;
+                            }
                         } else if (qRet == ERROR_ACCESS_DENIED) {
                             snap.locationPermissionDenied = true;
                         }
@@ -1125,10 +1339,13 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
                             snap.locationPermissionDenied = true;
                         }
                         if (listRet == ERROR_SUCCESS && netList) {
+                            const std::unique_ptr<WLAN_AVAILABLE_NETWORK_LIST, WlanApiTable::FreeMemoryFn>
+                                networks(netList, wlan.freeMemory);
                             std::unordered_map<std::wstring, WifiNetworkItem> dedup;
                             for (DWORD i = 0; i < netList->dwNumberOfItems; ++i) {
                                 const auto& n = netList->Network[i];
-                                if (n.dot11Ssid.uSSIDLength == 0) continue;
+                                if (!n.dot11Ssid.uSSIDLength ||
+                                    n.dot11Ssid.uSSIDLength > sizeof(n.dot11Ssid.ucSSID)) continue;
                                 std::wstring ssid = Utf8OrAnsiToWide(
                                     reinterpret_cast<const char*>(n.dot11Ssid.ucSSID), n.dot11Ssid.uSSIDLength);
                                 if (ssid.empty()) continue;
@@ -1159,7 +1376,6 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
                                     }
                                 }
                             }
-                            wlan.freeMemory(netList);
 
                             for (auto& [k, v] : dedup) snap.networks.push_back(std::move(v));
                             std::sort(snap.networks.begin(), snap.networks.end(),
@@ -1171,9 +1387,7 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
                         }
                     }
                 }
-                wlan.freeMemory(ifaceList);
             }
-            wlan.closeHandle(hClient, nullptr);
         }
     }
 
@@ -1245,11 +1459,6 @@ WifiStateSnapshot SystemControl::QueryWifiState() {
 }
 
 bool SystemControl::SetWifiRadioEnabled(bool on) {
-    {
-        std::lock_guard<std::mutex> lk(g_radioCacheMutex);
-        g_wifiOptimisticOn = on;
-        g_wifiOptimisticUntilMs = GetTickCount64() + kWifiOptimisticWindowMs;
-    }
     return SetRadioState(wdr::RadioKind::WiFi, on);
 }
 
@@ -1344,8 +1553,7 @@ bool SystemControl::ConnectWifiProfile(const std::wstring& ssid, const std::wstr
                     }
                     if (foundInScan && scannedSecured) {
                         if (outError) *outError = L"该 Wi-Fi 网络已启用安全加密，请输入密码后再连接";
-                        LOG(L"SystemControl::ConnectWifiProfile blocked open profile overwrite for secured SSID=%s",
-                            ssid.c_str());
+                        LOG(L"SystemControl::ConnectWifiProfile blocked insecure profile overwrite");
                         wlan.freeMemory(ifaceList);
                         wlan.closeHandle(hClient, nullptr);
                         return false;
@@ -1443,8 +1651,8 @@ bool SystemControl::ConnectWifiProfile(const std::wstring& ssid, const std::wstr
                             *outError = L"写入 Wi-Fi 配置失败（错误码 " + std::to_wstring(setRet) +
                                         L"，原因码 " + std::to_wstring(reasonCode) + L"）";
                         }
-                        LOG(L"SystemControl::ConnectWifiProfile WlanSetProfile failed ssid=%s ret=%lu reason=%lu",
-                            ssid.c_str(), setRet, reasonCode);
+                        LOG(L"SystemControl::ConnectWifiProfile WlanSetProfile failed ret=%lu reason=%lu",
+                            setRet, reasonCode);
                         profileReady = false;
                     } else {
                         useProfile = ssid;
@@ -1463,8 +1671,7 @@ bool SystemControl::ConnectWifiProfile(const std::wstring& ssid, const std::wstr
                     if (outError) {
                         *outError = L"发起 Wi-Fi 连接失败（错误码 " + std::to_wstring(connRet) + L"）";
                     }
-                    LOG(L"SystemControl::ConnectWifiProfile WlanConnect failed profile=%s ret=%lu",
-                        useProfile.c_str(), connRet);
+                    LOG(L"SystemControl::ConnectWifiProfile WlanConnect failed ret=%lu", connRet);
                 }
             }
         } else if (outError) {
@@ -1504,78 +1711,40 @@ void SystemControl::RequestBluetoothRefresh(HWND notifyHwnd, UINT notifyMsg) {
     RefreshBluetoothDevicesAsync(notifyHwnd, notifyMsg);
 }
 
-BluetoothStateSnapshot SystemControl::QueryBluetoothState() {
+void SystemControl::CancelBluetoothNotifications(HWND notifyHwnd) {
+    const auto state = GetBluetoothCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->refresh.notify.hwnd == notifyHwnd) state->refresh.notify = {};
+}
+
+BluetoothStateSnapshot SystemControl::QueryBluetoothState(HWND notifyHwnd, UINT notifyMsg) {
+    bool radioValid = false, radioHas = false, radioOn = false;
+    QueryRadioState(wdr::RadioKind::Bluetooth, radioHas, radioOn, &radioValid);
+
+    const auto state = GetBluetoothCache();
     BluetoothStateSnapshot snap;
-    bool radioValid = false;
-    QueryRadioState(wdr::RadioKind::Bluetooth, snap.hasAdapter, snap.radioOn, &radioValid);
-
-    const ULONGLONG now = GetTickCount64();
-    bool needRefresh = false;
+    bool needRefresh;
     {
-        std::lock_guard<std::mutex> lk(g_btDevCacheMutex);
-        if (g_btDevCache.valid) {
-            if (g_btDevCache.hasAdapter) snap.hasAdapter = true;
-            snap.devices = g_btDevCache.devices;
-            if (now - g_btDevCache.updatedMs > 1500) needRefresh = true;
-        } else {
-            needRefresh = true;
-        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        snap = state->snapshot;
+        const auto now = GetTickCount64();
+        if (state->refresh.busy && now - state->startedMs >= kPairRefreshBudgetMs) MarkBluetoothStale(snap);
+        needRefresh = !state->updatedMs || now - state->updatedMs > 1500;
     }
-    if (needRefresh) {
-        RefreshBluetoothDevicesAsync();
-    }
-
-    // 若首次 WinRT AEP 枚举尚未完成，仅垫底显示“已配对”列表，绝不读取 Classic 脏缓存 fConnected 伪造“已连接”！
-    if (snap.devices.empty()) {
-        BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
-        sp.dwSize = sizeof(sp);
-        sp.fReturnAuthenticated = TRUE;
-        sp.fReturnRemembered = TRUE;
-        sp.fReturnConnected = TRUE;
-        sp.fReturnUnknown = FALSE;
-        sp.fIssueInquiry = FALSE;
-        sp.cTimeoutMultiplier = 0;
-
-        BLUETOOTH_DEVICE_INFO info{};
-        info.dwSize = sizeof(info);
-        HBLUETOOTH_DEVICE_FIND hFind = BluetoothFindFirstDevice(&sp, &info);
-        if (hFind) {
-            snap.hasAdapter = true;
-            do {
-                BluetoothDeviceItem dev;
-                dev.name = info.szName[0] ? info.szName : L"蓝牙设备";
-                dev.address = info.Address.ullLong;
-                dev.connected = false;  // 等 WinRT AEP / BluetoothDevice::ConnectionStatus 实时核验
-                dev.remembered = (info.fRemembered != FALSE);
-                dev.deviceKind = ClassifyBluetoothDevice(info.ulClassofDevice, dev.name);
-                snap.devices.push_back(std::move(dev));
-            } while (BluetoothFindNextDevice(hFind, &info));
-            BluetoothFindDeviceClose(hFind);
-        }
-    }
-
-    // 蓝牙总开关关闭时，所有设备强制归零为未连接，严禁反向覆写 snap.radioOn = true！
-    if (radioValid && !snap.radioOn) {
-        for (auto& dev : snap.devices) {
-            dev.connected = false;
-        }
-    }
-
-    for (const auto& dev : snap.devices) {
-        if (dev.connected) {
-            ++snap.connectedCount;
-            if (snap.primaryConnectedName.empty()) snap.primaryConnectedName = dev.name;
-        }
-    }
-    if (snap.connectedCount > 0) {
-        snap.hasAdapter = true;
-        if (!radioValid) snap.radioOn = true;
-    }
+    if (needRefresh) RefreshBluetoothDevicesAsync(notifyHwnd, notifyMsg);
+    bluetooth_snapshot::ApplyRadio(snap, radioValid, radioHas, radioOn);
     return snap;
 }
 
 bool SystemControl::SetBluetoothRadioEnabled(bool on) {
-    return SetRadioState(wdr::RadioKind::Bluetooth, on);
+    if (!SetRadioState(wdr::RadioKind::Bluetooth, on)) return false;
+    const auto state = GetBluetoothCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->refresh.Invalidate();
+    state->updatedMs = 0;
+    if (state->snapshot.devices.empty()) state->snapshot.listState = BluetoothListState::Loading;
+    else MarkBluetoothStale(state->snapshot);
+    return true;
 }
 
 namespace {
@@ -1584,19 +1753,39 @@ namespace wnc = winrt::Windows::Networking::Connectivity;
 namespace wnno = winrt::Windows::Networking::NetworkOperators;
 
 struct HotspotCache {
+    struct Listener {
+        HWND hwnd = nullptr;
+        UINT msg = 0;
+        void Post(WPARAM ok = 0, LPARAM action = 0) const {
+            DWORD pid = 0;
+            if (hwnd && msg && GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId()) {
+                PostMessageW(hwnd, msg, ok, action);
+            }
+        }
+    };
+    std::mutex mutex;
     HotspotStateSnapshot snap{};
     ULONGLONG updatedMs = 0;
+    uint64_t revision = 0;
     bool refreshing = false;
+    bool pending = false;
     bool toggling = false;
+    bool desired = false;
+    Listener reader, writer;
 };
 
-std::mutex g_hotspotMutex;
-HotspotCache g_hotspotCache;
+std::shared_ptr<HotspotCache> GetHotspotCache() {
+    static const auto cache = std::make_shared<HotspotCache>();
+    return cache;
+}
 
 wnc::ConnectionProfile SelectHotspotConnectionProfile() {
-    // TUN 代理模式下优先选择物理 Wi-Fi / 以太网 Profile，避免误选虚拟 TUN 网卡导致热点不可用
+    // 模块5 #6：优先选择具备真实外网连通性 (InternetAccess) 的物理连接（以太网或 Wi-Fi），
+    // 绝不因连着一个无外网的打印机/相机局域网 Wi-Fi 就放弃有外网的有线以太网！
     const auto all = wnc::NetworkInformation::GetConnectionProfiles();
-    wnc::ConnectionProfile physBest{nullptr};
+    wnc::ConnectionProfile physInetWlan{nullptr};
+    wnc::ConnectionProfile physInetWired{nullptr};
+    wnc::ConnectionProfile physLocalBest{nullptr};
     wnc::ConnectionProfile fallback{nullptr};
     if (all) {
         for (const auto& p : all) {
@@ -1606,13 +1795,23 @@ wnc::ConnectionProfile SelectHotspotConnectionProfile() {
             const bool isVirt = IsLikelyVirtualProfileName(pname);
             const auto level = p.GetNetworkConnectivityLevel();
             if (!isVirt && level != wnc::NetworkConnectivityLevel::None) {
-                if (p.IsWlanConnectionProfile()) return p;
-                if (!physBest) physBest = p;
+                if (level == wnc::NetworkConnectivityLevel::InternetAccess) {
+                    if (p.IsWlanConnectionProfile()) {
+                        if (!physInetWlan) physInetWlan = p;
+                    } else {
+                        if (!physInetWired) physInetWired = p;
+                    }
+                } else if (!physLocalBest) {
+                    physLocalBest = p;
+                }
             }
         }
     }
-    if (physBest) return physBest;
+    if (physInetWired) return physInetWired;
+    if (physInetWlan) return physInetWlan;
     auto inet = wnc::NetworkInformation::GetInternetConnectionProfile();
+    if (inet && !IsLikelyVirtualProfileName(std::wstring(inet.ProfileName()))) return inet;
+    if (physLocalBest) return physLocalBest;
     if (inet) return inet;
     return fallback;
 }
@@ -1663,45 +1862,74 @@ HotspotStateSnapshot ProbeHotspotStateSync() {
 }  // namespace
 
 HotspotStateSnapshot SystemControl::QueryHotspotState() {
-    std::lock_guard<std::mutex> lk(g_hotspotMutex);
-    return g_hotspotCache.snap;
+    const auto state = GetHotspotCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->snap;
+}
+
+void SystemControl::CancelHotspotNotifications(HWND notifyHwnd) {
+    const auto state = GetHotspotCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->reader.hwnd == notifyHwnd) {
+        state->reader = {};
+        state->pending = false;
+    }
+    if (state->writer.hwnd == notifyHwnd) state->writer = {};
+}
+
+// Caller holds the cache lock. A burst during a read or toggle leaves exactly
+// one trailing read; the pre-toggle result must not roll back a completed write.
+static void StartHotspotReadLocked(const std::shared_ptr<HotspotCache>& state) {
+    if (!state->pending || state->refreshing || state->toggling) return;
+    state->pending = false;
+    state->refreshing = true;
+    try {
+        std::thread([state, revision = state->revision]() mutable {
+            WinrtApartmentGuard guard(winrt::apartment_type::multi_threaded);
+            for (;;) {
+                auto fresh = ProbeHotspotStateSync();
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->revision == revision) {
+                    state->snap = std::move(fresh);
+                    state->updatedMs = GetTickCount64();
+                    state->reader.Post();
+                }
+                if (!state->pending || state->toggling) {
+                    state->refreshing = false;
+                    if (!state->pending) state->reader = {};
+                    return;
+                }
+                state->pending = false;
+                revision = state->revision;
+            }
+        }).detach();
+    } catch (const std::system_error&) {
+        state->refreshing = false;
+        state->reader = {};
+        state->updatedMs = 0;  // permit the next timer refresh
+    }
 }
 
 void SystemControl::RequestHotspotRefresh(HWND notifyHwnd, UINT notifyMsg) {
-    const ULONGLONG now = GetTickCount64();
-    {
-        std::lock_guard<std::mutex> lk(g_hotspotMutex);
-        if (g_hotspotCache.refreshing || g_hotspotCache.toggling) return;
-        if (g_hotspotCache.snap.probed && now - g_hotspotCache.updatedMs < 2000) return;
-        g_hotspotCache.refreshing = true;
-    }
-    std::thread([notifyHwnd, notifyMsg]() {
-        WinrtApartmentGuard guard(winrt::apartment_type::multi_threaded);
-        HotspotStateSnapshot fresh = ProbeHotspotStateSync();
-        {
-            std::lock_guard<std::mutex> lk(g_hotspotMutex);
-            if (!g_hotspotCache.toggling) {
-                g_hotspotCache.snap = fresh;
-                g_hotspotCache.updatedMs = GetTickCount64();
-            }
-            g_hotspotCache.refreshing = false;
-        }
-        if (notifyHwnd && IsWindow(notifyHwnd) && notifyMsg != 0) {
-            PostMessageW(notifyHwnd, notifyMsg, 0, 0);
-        }
-    }).detach();
+    const auto state = GetHotspotCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->refreshing && !state->toggling && state->updatedMs &&
+        GetTickCount64() - state->updatedMs < 2000) return;
+    if (notifyHwnd && notifyMsg) state->reader = {notifyHwnd, notifyMsg};
+    state->pending = true;
+    StartHotspotReadLocked(state);
 }
 
-void SystemControl::SetHotspotEnabledAsync(bool enable, HWND notifyHwnd, UINT notifyMsg) {
-    {
-        std::lock_guard<std::mutex> lk(g_hotspotMutex);
-        if (g_hotspotCache.toggling) return;
-        g_hotspotCache.toggling = true;
-        g_hotspotCache.snap.transitioning = true;
-        g_hotspotCache.snap.statusText = enable ? L"开启中" : L"关闭中";
-    }
-    std::thread([enable, notifyHwnd, notifyMsg]() {
-        WinrtApartmentGuard guard(winrt::apartment_type::multi_threaded);
+static void RunHotspotWriter(std::shared_ptr<HotspotCache> state) {
+    WinrtApartmentGuard guard(winrt::apartment_type::multi_threaded);
+    for (;;) {
+        bool enable;
+        uint64_t issued;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            issued = state->revision;
+            enable = state->desired;
+        }
         bool ok = false;
         std::wstring failHint;
         try {
@@ -1709,12 +1937,18 @@ void SystemControl::SetHotspotEnabledAsync(bool enable, HWND notifyHwnd, UINT no
             if (profile) {
                 auto mgr = wnno::NetworkOperatorTetheringManager::CreateFromConnectionProfile(profile);
                 if (mgr) {
-                    const auto res = enable ? mgr.StartTetheringAsync().get() : mgr.StopTetheringAsync().get();
-                    ok = (res.Status() == wnno::TetheringOperationStatus::Success);
-                    if (!ok) {
-                        failHint = res.AdditionalErrorMessage().empty()
-                                       ? L"切换热点失败，请确认已开启 Wi-Fi"
-                                       : std::wstring(res.AdditionalErrorMessage());
+                    auto op = enable ? mgr.StartTetheringAsync() : mgr.StopTetheringAsync();
+                    if (WaitWinrtOpWithTimeout(op, 12000)) {
+                        const auto res = op.GetResults();
+                        ok = (res.Status() == wnno::TetheringOperationStatus::Success);
+                        if (!ok) {
+                            failHint = res.AdditionalErrorMessage().empty()
+                                           ? L"切换热点失败，请确认已开启 Wi-Fi"
+                                           : std::wstring(res.AdditionalErrorMessage());
+                        }
+                    } else {
+                        ok = false;
+                        failHint = L"切换热点超时，请检查无线网卡或系统热点设置";
                     }
                 }
             } else {
@@ -1728,16 +1962,39 @@ void SystemControl::SetHotspotEnabledAsync(bool enable, HWND notifyHwnd, UINT no
         if (!ok && !failHint.empty()) {
             fresh.statusText = failHint;
         }
-        {
-            std::lock_guard<std::mutex> lk(g_hotspotMutex);
-            g_hotspotCache.snap = fresh;
-            g_hotspotCache.updatedMs = GetTickCount64();
-            g_hotspotCache.toggling = false;
-        }
-        if (notifyHwnd && IsWindow(notifyHwnd) && notifyMsg != 0) {
-            PostMessageW(notifyHwnd, notifyMsg, ok ? 1 : 0, 1);
-        }
-    }).detach();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (issued != state->revision &&
+            (enable != state->desired || !ok || !fresh.probed || fresh.transitioning || fresh.enabled != state->desired)) continue;
+        state->snap = std::move(fresh);
+        state->updatedMs = GetTickCount64();
+        state->toggling = false;
+        state->writer.Post(ok ? 1 : 0, 1);
+        state->writer = {};
+        StartHotspotReadLocked(state);
+        return;
+    }
+}
+
+void SystemControl::SetHotspotEnabledAsync(bool enable, HWND notifyHwnd, UINT notifyMsg) {
+    const auto state = GetHotspotCache();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    ++state->revision;
+    state->desired = enable;
+    state->writer = {notifyHwnd, notifyMsg};
+    state->snap.transitioning = true;
+    state->snap.statusText = enable ? L"开启中" : L"关闭中";
+    if (state->toggling) return;  // the active writer checks revision before publishing
+    state->toggling = true;
+    try {
+        std::thread(RunHotspotWriter, state).detach();
+    } catch (const std::system_error&) {
+        state->toggling = false;
+        state->updatedMs = 0;
+        state->snap.transitioning = false;
+        state->snap.statusText = L"热点任务启动失败，请重试";
+        state->writer.Post();
+        state->writer = {};
+    }
 }
 
 namespace {
@@ -1797,38 +2054,70 @@ void PersistDesktopIconsRegistryState(bool hideIcons) {
 }  // namespace
 
 bool SystemControl::AreDesktopIconsVisible() {
+    SHELLSTATEW ss{};
+    SHGetSetSettings(&ss, SSF_HIDEICONS, FALSE);
+    const bool shellVisible = (ss.fHideIcons == 0);
+
     HWND defView = nullptr;
     HWND lv = nullptr;
     FindDesktopDefViewAndListView(defView, lv);
     if (lv && IsWindow(lv)) {
-        return IsWindowVisible(lv) != FALSE;
+        const bool lvVisible = (IsWindowVisible(lv) != FALSE);
+        // BUG-14 核心自愈判据：只有 SysListView32 可见且 Shell CDefView 内部 SSF_HIDEICONS==0（未处于冻结态）才算健康可见！
+        // 一旦检测到「ListView 被强行 SW_SHOW 可见但 SSF_HIDEICONS=1 导致桌面新增图片不实时显示」的脑裂态，
+        // 返回 false 使 BootGuard 或状态切换立即通过原生 0x7402 治愈 CDefView 实时监听！
+        return lvVisible && shellVisible;
     }
-    SHELLSTATEW ss{};
-    SHGetSetSettings(&ss, SSF_HIDEICONS, FALSE);
-    return !ss.fHideIcons;
+    return shellVisible;
 }
 
 bool SystemControl::SetDesktopIconsVisible(bool visible) {
-    // 1. 先持久化写入 Windows Shell 状态与注册表 HideIcons，确保电脑重启 / Explorer 重启后状态不丢失！
-    PersistDesktopIconsRegistryState(!visible);
-
     HWND defView = nullptr;
     HWND lv = nullptr;
     FindDesktopDefViewAndListView(defView, lv);
-    if (!lv || !IsWindow(lv)) return false;
+    if (!lv || !IsWindow(lv)) {
+        PersistDesktopIconsRegistryState(!visible);
+        return false;
+    }
 
-    // 2. 幂等同步当前实时桌面窗口：严禁盲目发送 0x7402 翻转！仅在当前可见性与目标不一致时才同步。
-    const bool curVisible = (IsWindowVisible(lv) != FALSE);
-    if (curVisible != visible) {
-        if (defView && IsWindow(defView)) {
+    SHELLSTATEW ss{};
+    SHGetSetSettings(&ss, SSF_HIDEICONS, FALSE);
+    const bool shellVis = (ss.fHideIcons == 0);
+    const bool lvVis = (IsWindowVisible(lv) != FALSE);
+
+    // BUG-14 根因修复：
+    // 1) 严禁在向 SHELLDLL_DefView 发送 WM_COMMAND(0x7402 / IDM_SHVIEW_TOGGLEDESKTOP) 之前调用 PersistDesktopIconsRegistryState(!visible)！
+    //    因为 Explorer CDefView::_ToggleDesktop() 会读取当前 SSF_HIDEICONS 并对其取反；若提前把 SSF_HIDEICONS 写为 0，
+    //    0x7402 会反将其翻转为 1（_fHideIcons=TRUE 冻结新文件插入），随后旧版又裸调 ShowWindow(lv, SW_SHOW) 造成「旧图标可见、新存桌面图片永不显示」脑裂！
+    // 2) 若当前处于历史遗留脑裂态（lvVis != shellVis 且 shellVis == visible），先将 SSF_HIDEICONS 对齐到 !visible，
+    //    再统一由单次 0x7402 让 Explorer CDefView 原生原子切换 _fHideIcons、ListView 可见性与 SHChangeNotify 监听，全程严禁裸调 ShowWindow(lv)！
+    const bool splitBrain = (lvVis != shellVis);
+    if (lvVis != visible || shellVis != visible) {
+        if (defView && IsWindow(defView) && !IsHungAppWindow(defView)) {
+            if (shellVis == visible) {
+                SHELLSTATEW alignSs{};
+                alignSs.fHideIcons = visible ? TRUE : FALSE;
+                SHGetSetSettings(&alignSs, SSF_HIDEICONS, TRUE);
+            }
             DWORD_PTR res = 0;
-            SendMessageTimeoutW(defView, WM_COMMAND, 0x7402, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
-        }
-        if ((IsWindowVisible(lv) != FALSE) != visible) {
-            ShowWindow(lv, visible ? SW_SHOW : SW_HIDE);
+            SendMessageTimeoutW(defView, WM_COMMAND, 0x7402, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1200, &res);
+            if (visible && splitBrain) {
+                // 治愈脑裂态后主动通知 Shell 刷新桌面目录视图，使冻结期间下载/保存的图片立刻浮现
+                PWSTR deskPath = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskPath)) && deskPath) {
+                    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, deskPath, nullptr);
+                    CoTaskMemFree(deskPath);
+                }
+            }
         }
     }
-    return (IsWindowVisible(lv) != FALSE) == visible;
+
+    // 3. 在 0x7402 完成后再落盘同步注册表 HideIcons，确保与 CDefView 内存态 100% 一致
+    const bool finalLvVis = (IsWindowVisible(lv) != FALSE);
+    if (finalLvVis == visible) {
+        PersistDesktopIconsRegistryState(!visible);
+    }
+    return finalLvVis == visible;
 }
 
 bool SystemControl::ToggleDesktopIcons() {

@@ -1,7 +1,12 @@
 #pragma once
+#include "core/SpotlightCatalog.h"
 
+#include <atomic>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "app/Config.h"
@@ -56,11 +61,19 @@ private:
         IconBitmap icon;
     };
 
+    struct AsyncIndexState {
+        std::atomic<bool> shuttingDown{false};
+        std::atomic<bool> scanning{false};
+        std::mutex mutex;
+        std::vector<DockItemConfig> scannedApps;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void EnsureAppsIndexed(const std::vector<DockItemConfig>& pinned,
                            const std::vector<DockItemConfig>& customApps);
+    void RefreshCatalog();
     void RebuildResults();
     void ReconfigureCardHeight();
     void Redraw();
@@ -78,6 +91,7 @@ private:
     winrt::com_ptr<IDWriteTextFormat> m_titleFmt;
     winrt::com_ptr<IDWriteTextFormat> m_subFmt;
     winrt::com_ptr<IDWriteTextFormat> m_badgeFmt;
+    float m_formatsDpi = 0.0f;
 
     HMONITOR m_monitor = nullptr;
     float m_dpiScale = 1.0f;
@@ -93,6 +107,13 @@ private:
 
     std::wstring m_query;
     int m_selectedIndex = 0;
-    std::vector<DockItemConfig> m_appIndex;
+    int m_pressedResult = -1;
+    std::vector<DockItemConfig> m_pinnedSnapshot;
+    std::vector<DockItemConfig> m_customSnapshot;
+    std::vector<DockItemConfig> m_scannedSnapshot;
+    std::vector<spotlight_catalog::Entry> m_appIndex;
     std::vector<ResultItem> m_results;
+    std::unordered_map<std::wstring, IconBitmap> m_iconCache;
+    std::unordered_map<std::wstring, winrt::com_ptr<ID2D1Bitmap1>> m_gpuIconCache;
+    std::shared_ptr<AsyncIndexState> m_asyncState = std::make_shared<AsyncIndexState>();
 };

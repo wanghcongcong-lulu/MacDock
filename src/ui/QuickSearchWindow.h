@@ -1,7 +1,11 @@
 #pragma once
 
+#include "render/GlassOptics.h"
+
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -43,8 +47,8 @@ public:
                       const Theme& theme);
     void Hide();
     bool IsVisible() const { return m_visible; }
-    void NotifyIndexStatusChanged();
     void NotifyClipboardChanged();
+    void OnPendingEscape(DWORD messageTime);
 
 private:
     struct PillRect {
@@ -59,7 +63,9 @@ private:
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void ConfigureSurface();
+    void FitAndPosition(bool show);
     void SwitchMode(file_search_logic::QuickSearchMode mode);
+    void InvalidateFileResults();
     void TriggerSearchNow();
     void RebuildClipboardResults();
     void UpdateCalcResult();
@@ -71,11 +77,20 @@ private:
     void SyncImePos();
     void SetToast(const std::wstring& msg);
 
+    void OpenSearchPath(std::wstring path, bool reveal);
+    std::wstring RowIdentity(int index) const;
+    int m_pressedResult = -1;
+    std::wstring m_pressedIdentity;
+    std::wstring m_rightIdentity;
+    int m_pressedCommand = -1;
     void ExecuteSelectedFile(int index, bool revealInExplorer);
     void CopySelectedFilePath(int index);
     void CopySelectedFileObject(int index);
+    bool CopyClipboardEntry(const std::wstring& id);
     void ExecuteSelectedClipboard(int index, bool autoPaste);
     void ShowFileContextMenu(int index, POINT screenPt);
+    bool OriginalTargetValid() const;
+    void PrepareAutoPaste();
     void PerformDeferredAutoPaste();
 
     const IconBitmap* GetOrLoadFileIcon(const FileSearchHit& hit);
@@ -111,6 +126,11 @@ private:
     Theme m_theme{};
     bool m_visible = false;
     bool m_suppressDeactivate = false;
+    bool m_waitingForFocus = false;
+    ULONGLONG m_activationStarted = 0;
+    bool m_promptMouse = false;
+    void WatchPromptMouse(bool enable);
+    void CheckActivation(bool outsidePress = false, bool escapePress = false);
     bool m_caretBlinkOn = true;
     bool m_selectingQuery = false;
     bool m_draggingWindow = false;
@@ -118,11 +138,17 @@ private:
     POINT m_dragWinOrigin{};
 
     HWND m_previousForegroundHwnd = nullptr;
+    DWORD m_previousThread = 0;
+    DWORD m_previousProcess = 0;
+    HWND m_previousFocus = nullptr;
     HWND m_pendingPasteTarget = nullptr;
+    DWORD m_pendingPasteSequence = 0;
+    ULONGLONG m_pendingPasteDeadlineMs = 0;
     std::wstring m_contextReasonLabel;
     std::wstring m_toastMessage;
     ULONGLONG m_toastExpireMs = 0;
 
+    LiquidGlass::optics::Transition m_modeLens;
     file_search_logic::QuickSearchMode m_mode = file_search_logic::QuickSearchMode::Files;
     file_search_logic::FileCategory m_fileCategory = file_search_logic::FileCategory::All;
     clipboard_logic::ClipboardCategory m_clipCategory = clipboard_logic::ClipboardCategory::All;
@@ -143,19 +169,26 @@ private:
     PillRect m_modeClipPill{};
     std::vector<PillRect> m_helpExamplePills;
 
-    // 异步文件搜索结果交接
+    // 异步文件搜索结果交接（托管于 shared_ptr 防析构 UAF）
+    struct AsyncSearchState {
+        std::mutex mu;
+        std::atomic<bool> destroyed{false};
+        uint64_t pendingGen = 0;
+        std::vector<FileSearchHit> pendingHits;
+        bool hasPending = false;
+    };
     uint64_t m_activeQueryGen = 0;
-    std::mutex m_pendingResultMutex;
-    uint64_t m_pendingResultGen = 0;
-    std::vector<FileSearchHit> m_pendingFileHits;
-    bool m_hasPendingFileHits = false;
+    bool m_refreshWhenReady = false;
+    std::shared_ptr<AsyncSearchState> m_asyncState = std::make_shared<AsyncSearchState>();
     bool m_searchingFiles = false;
 
     std::vector<FileSearchHit> m_fileHits;
     std::vector<clipboard_logic::ClipboardItem> m_clipHits;
     math_eval::CalcResult m_calcResult;
+    bool m_isConversion = false;
 
-    // 轻量图标/缩略图缓存（按扩展名或路径键缓存，上限 256 避免显存/内存膨胀）
+    // 轻量图标/缩略图 CPU+GPU 双级缓存（避免 520ms 光标闪烁反复向 GPU 上传 7 行纹理）
     std::unordered_map<std::wstring, IconBitmap> m_iconCache;
     std::unordered_map<std::wstring, IconBitmap> m_clipThumbCache;
+    std::unordered_map<const IconBitmap*, winrt::com_ptr<ID2D1Bitmap1>> m_gpuBitmapCache;
 };

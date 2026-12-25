@@ -28,6 +28,7 @@ void GraphicsDevice::Create() {
 
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
                                    ARRAYSIZE(levels), D3D11_SDK_VERSION, m_d3d.put(), nullptr, nullptr);
+    m_hardwareBackdrop = SUCCEEDED(hr);
     if (FAILED(hr)) {
         LOG(L"Hardware D3D11 device failed (0x%08X), falling back to WARP", hr);
         winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels,
@@ -53,8 +54,16 @@ void GraphicsDevice::Create() {
     const auto dxgiDevice = m_d3d.as<IDXGIDevice>();
     winrt::com_ptr<IDXGIAdapter> adapter;
     if (SUCCEEDED(dxgiDevice->GetAdapter(adapter.put())) && adapter) {
+        // On a headless/virtual desktop the HARDWARE call may still return
+        // Basic Render Driver. Its HostBackdrop can be an opaque black texture.
+        if (auto adapter1=adapter.try_as<IDXGIAdapter1>()) {
+            DXGI_ADAPTER_DESC1 info{};
+            if (SUCCEEDED(adapter1->GetDesc1(&info)) && (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                m_hardwareBackdrop=false;
+        }
         DXGI_ADAPTER_DESC desc{};
         if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            if (desc.VendorId==0x1414 && desc.DeviceId==0x008c) m_hardwareBackdrop=false;
             LOG(L"GraphicsDevice adapter: %s (dedicatedVRAM=%zu MB)", desc.Description,
                 static_cast<size_t>(desc.DedicatedVideoMemory / (1024 * 1024)));
         }
@@ -70,7 +79,7 @@ void GraphicsDevice::Create() {
             m_removedEvent = nullptr;
         }
     }
-    LOG(L"GraphicsDevice created");
+    LOG(L"GraphicsDevice created (HostBackdrop=%d)",CanSampleBackdrop()?1:0);
 }
 
 void GraphicsDevice::TrimMemory() {

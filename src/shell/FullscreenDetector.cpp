@@ -3,6 +3,8 @@
 #include "dock/DockHideAndMonitorLogic.h"
 #include "shell/FullscreenDetector.h"
 #include "shell/WorkAreaLogic.h"
+#include "shell/DesktopLayer.h"
+#include "shell/FullscreenSignals.h"
 
 namespace {
 
@@ -24,17 +26,7 @@ bool IsDesktopOrShellClass(HWND hwnd) {
 }
 
 HWND FindDesktopLayerHwnd() {
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
-        return progman;
-    }
-    HWND worker = nullptr;
-    while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
-        if (FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
-            return worker;
-        }
-    }
-    return progman;
+    return desktop_layer::FindHost();
 }
 
 std::wstring QueryProcessBaseNameLower(DWORD pid, std::unordered_map<DWORD, std::wstring>& cache) {
@@ -74,35 +66,114 @@ bool HasVisibleUwpChildWindow(HWND frameHwnd, DWORD framePid) {
 }
 
 std::wstring FormatOcclusionReason(HWND hwnd, const std::wstring& exeBase, const wchar_t* cls, const RECT& rc) {
-    wchar_t titleBuf[40]{};
-    if (hwnd) {
-        InternalGetWindowText(hwnd, titleBuf, ARRAYSIZE(titleBuf));
-        for (wchar_t* p = titleBuf; *p; ++p) {
-            if (*p == L'\r' || *p == L'\n') *p = L' ';
-        }
-    }
-    wchar_t buf[320]{};
-    swprintf_s(buf, L"%s/%s(0x%p,\"%s\")[%ld,%ld,%ld,%ld]", exeBase.empty() ? L"?" : exeBase.c_str(),
-               (cls && cls[0]) ? cls : L"?", hwnd, titleBuf, rc.left, rc.top, rc.right, rc.bottom);
+    // Diagnostics require geometry, not a window title, account-specific
+    // class, path or exact handle. Do not even request another app's text.
+    wchar_t buf[152]{};
+    swprintf_s(buf, L"window=%d exeKnown=%d classKnown=%d rect=[%ld,%ld,%ld,%ld]",
+               hwnd ? 1 : 0, exeBase.empty() ? 0 : 1, (cls && cls[0]) ? 1 : 0,
+               rc.left, rc.top, rc.right, rc.bottom);
     return buf;
 }
 
-thread_local winrt::com_ptr<IVirtualDesktopManager> g_tlsVdm;
-
-bool IsOnCurrentVirtualDesktop(HWND hwnd) {
-    if (!hwnd) return true;
-    if (!g_tlsVdm) {
-        CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(g_tlsVdm.put()));
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+bool IsOnCurrentVirtualDesktop(HWND hwnd) noexcept {
+    // Worker apartment only. Destroy the interface before CoUninitialize.
+    winrt::com_ptr<IVirtualDesktopManager> manager;
+    BOOL current = TRUE;
+    if (SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(manager.put()))) && manager &&
+        SUCCEEDED(manager->IsWindowOnCurrentVirtualDesktop(hwnd, &current))) {
+        return current != FALSE;
     }
-    if (g_tlsVdm) {
-        BOOL onCurrent = TRUE;
-        if (SUCCEEDED(g_tlsVdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent)) && !onCurrent) {
-            return false;
-        }
-    }
-    return true;
+    return true;  // older Windows: a missing interface is not proof of another desktop
 }
+#endif
+
+// BEGIN ASYNC HINT
+using fullscreen_signals::Hint;
+using fullscreen_signals::Target;
+using fullscreen_signals::Sampler;
+
+Target IdentifyForeground(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return {};
+    DWORD pid{};
+    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (!tid || !pid || pid == GetCurrentProcessId()) return {};
+    wchar_t cls[96]{};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return {};
+    if (dock_hide_logic::IsIgnoredOcclusionWindowClass(cls) &&
+        wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0) return {};
+    DWORD cloak{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak) return {};
+    const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    return mon ? Target{hwnd, mon, pid, tid} : Target{};
+}
+
+// Trivial process-lifetime state. A delayed callback never owns a DockWindow,
+// UI-thread COM object or message destination.
+SRWLOCK g_hintLock = SRWLOCK_INIT;
+Sampler g_hintSampler;
+struct HintLock {
+    HintLock() noexcept { AcquireSRWLockExclusive(&g_hintLock); }
+    ~HintLock() { ReleaseSRWLockExclusive(&g_hintLock); }
+    HintLock(const HintLock&) = delete;
+    HintLock& operator=(const HintLock&) = delete;
+};
+
+void ObserveForeground(Target target) noexcept {
+    HintLock lock;
+    g_hintSampler.Observe(target);
+}
+
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+void CALLBACK ProbeHint(PTP_CALLBACK_INSTANCE instance, void*) noexcept {
+    CallbackMayRunLong(instance);
+    Target target;
+    {
+        HintLock lock;
+        if (!g_hintSampler.Current()) {
+            g_hintSampler.Complete(Hint::None, GetTickCount64());
+            return;
+        }
+        target = g_hintSampler.work.target;
+    }
+    Hint value = Hint::None;
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(apartment)) {
+        QUERY_USER_NOTIFICATION_STATE state{};
+        if (IdentifyForeground(GetForegroundWindow()) == target &&
+            SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+            (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) &&
+            IsOnCurrentVirtualDesktop(target.hwnd) &&
+            IdentifyForeground(GetForegroundWindow()) == target) {
+            value = (state == QUNS_RUNNING_D3D_FULL_SCREEN) ? Hint::Game : Hint::Presentation;
+        }
+        CoUninitialize();
+    }
+    HintLock lock;
+    g_hintSampler.Complete(value, GetTickCount64());
+}
+
+void SubmitHintLocked(uint64_t now, bool refresh) noexcept {
+    if (g_hintSampler.Start(now, refresh) && !TrySubmitThreadpoolCallback(&ProbeHint, nullptr, nullptr)) {
+        g_hintSampler.Complete(Hint::None, now);
+    }
+}
+#endif
+
+Hint ReadHint(Target target, uint64_t now) noexcept {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)target;
+    (void)now;
+    return Hint::None;
+#else
+    HintLock lock;
+    if (g_hintSampler.observed != target) return Hint::None;
+    SubmitHintLocked(now, false);
+    return g_hintSampler.Read(now);
+#endif
+}
+// END ASYNC HINT
 
 bool GetVisualWindowRect(HWND hwnd, RECT& outRc) {
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &outRc, sizeof(outRc)))) {
@@ -274,6 +345,13 @@ BOOL CALLBACK CheckOcclusionProc(HWND hwnd, LPARAM lParam) {
 
 }  // namespace
 
+void FullscreenDetector::RefreshRecentHint() noexcept {
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+    HintLock lock;
+    SubmitHintLocked(GetTickCount64(), true);
+#endif
+}
+
 void FullscreenDetector::SetCustomGameExecutables(const std::vector<std::wstring>& apps) {
     std::vector<std::wstring> norm;
     norm.reserve(apps.size());
@@ -296,80 +374,89 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(monitor, &mi)) return res;
 
-    // 针对全屏游戏场景的瞬态焦点切换消抖保护（按 HMONITOR 独立隔离，彻底消除双屏轮询互相覆盖！）
+    // Keep the short foreground-gap grace period, but not after reparenting,
+    // reuse, display transfer, a new foreground, or a screenshot transition.
     struct LastFsState {
-        HWND hwnd = nullptr;
-        uint64_t tickMs = 0;
-        bool gameMode = false;
+        Target target{};
+        uint64_t tickMs{};
+        bool gameMode{};
     };
-    static std::unordered_map<HMONITOR, LastFsState> s_lastFsByMon;
+    static thread_local std::unordered_map<HMONITOR, LastFsState> s_lastFsByMon;
     const uint64_t nowMs = GetTickCount64();
+    for (auto it = s_lastFsByMon.begin(); it != s_lastFsByMon.end();) {
+        if (nowMs < it->second.tickMs || nowMs - it->second.tickMs > Sampler::kMaxAgeMs)
+            it = s_lastFsByMon.erase(it);
+        else ++it;
+    }
 
     HWND fg = GetForegroundWindow();
-    // 关键多屏截图保护：当前台处于微信/QQ/Snipaste/系统截图的跨双屏或全屏截图遮罩态时，
+    // 关键多屏/单屏截图保护：当前存在微信/QQ/Snipaste/PixPin/系统截图的全屏截图遮罩态（含 WS_EX_NOACTIVATE 非前台遮罩）时，
     // 绝不判定为全屏游戏触发 AppBar 注销、SPI_SETWORKAREA 广播或 RefitMaximizedWindowsToWorkArea！
-    if (fg && workarea_logic::IsLiveScreenshotOverlayWindow(fg)) {
+    if ((fg && workarea_logic::IsLiveScreenshotOverlayWindow(fg, monitor)) ||
+        workarea_logic::FindActiveScreenshotOverlayWindow(monitor) != nullptr) {
+        s_lastFsByMon.erase(monitor);
+        ObserveForeground({});
         return res;
     }
 
-    // 预判定前台窗口是否位于本显示器，以及是否为最大化标准浏览器/现代窗口（防止 Edge 最大化 DXGI MPO 误触发 QUNS 全屏！）
-    const HMONITOR fgMon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : nullptr;
-    const bool fgOnThisMon = (fg != nullptr && fgMon == monitor);
+    // 预判定前台窗口是否位于本显示器，以及是否为最大化标准浏览器/现代窗口（防止 Edge 最大化 DXGI MPO 误触发 QUNS 全屏，
+    // 同时精确放行保留了 WS_MAXIMIZE 位但已进入 F11 / HTML5 网页视频真全屏的浏览器窗口！）
+    const auto target = IdentifyForeground(fg);
+    ObserveForeground(target);
+    if (fg) s_lastFsByMon.erase(monitor);
+    const bool fgOnThisMon = target && target.monitor == monitor;
     bool fgIsStandardMaximizedBrowser = false;
-    if (fg && !IsIconic(fg)) {
-        const bool fgZoomed = (IsZoomed(fg) != FALSE);
+    if (fgOnThisMon) {
+        const bool fgZoomed = IsHwndMaximizedState(fg);
         wchar_t fgClsPre[64]{};
         GetClassNameW(fg, fgClsPre, ARRAYSIZE(fgClsPre));
-        fgIsStandardMaximizedBrowser =
-            fgZoomed && (wcscmp(fgClsPre, L"Chrome_WidgetWin_1") == 0 ||
-                         wcscmp(fgClsPre, L"MozillaWindowClass") == 0 ||
-                         wcscmp(fgClsPre, L"ApplicationFrameWindow") == 0);
+        const bool isBrowserLikePre = (wcscmp(fgClsPre, L"Chrome_WidgetWin_1") == 0 ||
+                                       wcscmp(fgClsPre, L"MozillaWindowClass") == 0 ||
+                                       wcscmp(fgClsPre, L"ApplicationFrameWindow") == 0);
+        if (fgZoomed && isBrowserLikePre) {
+            RECT preVisRc{}, preRawRc{};
+            const LONG_PTR preStyle = GetWindowLongPtrW(fg, GWL_STYLE);
+            const bool gotVis = GetVisualWindowRect(fg, preVisRc);
+            const bool gotRaw = (GetWindowRect(fg, &preRawRc) != FALSE);
+            const bool actuallyFs =
+                gotVis && gotRaw &&
+                workarea_logic::IsMaximizedWindowActuallyFullscreen(true, isBrowserLikePre, preStyle, preVisRc,
+                                                                    preRawRc, mi.rcMonitor, mi.rcWork);
+            fgIsStandardMaximizedBrowser = !actuallyFs;
+        }
     }
 
     // 0. 已知大型/竞技游戏进程（如 LOL / Valorant / CS2 / 三角洲 / 永劫无间等，含反作弊保护进程）及用户自定义游戏名单检测：
     // 一旦进入前台且位于当前屏幕，立即激活游戏模式并标记全屏遮挡（含窗口化/无边框游戏），彻底防止鼠标移至屏幕底边无故唤出 Dock！
-    if (fg && fgOnThisMon) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (fgPid != 0 && fgPid != GetCurrentProcessId() && !IsIconic(fg)) {
-            static DWORD s_cachedGamePid = 0;
-            static uint64_t s_cachedGamePidMs = 0;
-            static std::wstring s_cachedGameExe;
-            if (fgPid != s_cachedGamePid || (nowMs - s_cachedGamePidMs >= 2500ULL)) {
-                s_cachedGamePid = fgPid;
-                s_cachedGamePidMs = nowMs;
-                s_cachedGameExe = workarea_logic::QueryProcessExeNameSafe(fgPid);
-            }
-            if (!s_cachedGameExe.empty() &&
-                (workarea_logic::IsKnownGameExecutable(s_cachedGameExe.c_str()) ||
-                 IsInCustomGameExecutables(s_cachedGameExe.c_str()))) {
-                res.gameMode = true;
-                res.fullscreen = true;
-                res.occluded = true;
-                s_lastFsByMon[monitor] = {fg, nowMs, true};
-                return res;
-            }
+    std::unordered_map<DWORD, std::wstring> fgExeCache;
+    if (fgOnThisMon) {
+        const auto exe = QueryProcessBaseNameLower(target.pid, fgExeCache);
+        if (!exe.empty() && (workarea_logic::IsKnownGameExecutable(exe.c_str()) ||
+                             IsInCustomGameExecutables(exe.c_str()))) {
+            res.gameMode = true;
+            res.fullscreen = true;
+            res.occluded = true;
+            s_lastFsByMon[monitor] = {target, nowMs, true};
+            return res;
         }
     }
 
-    // 1. 系统通知状态检测（仅当前台窗口属于本显示器且非最大化常规浏览器时才生效，根治主屏 Edge 最大化播放视频/MPO 被误判全屏杀死 Dock 触边条！）
-    QUERY_USER_NOTIFICATION_STATE quns{};
-    if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
-        if ((quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) &&
-            fgOnThisMon && !fgIsStandardMaximizedBrowser) {
+    // Shell status is a delayed hint only. Actual fullscreen geometry and
+    // known games still work without this service, including its first poll.
+    if (fgOnThisMon && !fgIsStandardMaximizedBrowser) {
+        const Hint hint = ReadHint(target, nowMs);
+        if (hint != Hint::None) {
             res.fullscreen = true;
             res.occluded = true;
-            if (quns == QUNS_RUNNING_D3D_FULL_SCREEN) res.gameMode = true;
-            s_lastFsByMon[monitor] = {fg, nowMs, res.gameMode};
+            res.gameMode = (hint == Hint::Game);
+            s_lastFsByMon[monitor] = {target, nowMs, res.gameMode};
             return res;
         }
     }
 
     // 2. 前台真正全屏应用检测（覆盖 F11 浏览器全屏 / 视频全屏 / 无边框全屏游戏 / 伪带 WS_CAPTION 的全屏客户区游戏）
-    std::unordered_map<DWORD, std::wstring> fgExeCache;
-    if (fg && IsWindowVisible(fg)) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
+    if (target) {
+        const DWORD fgPid = target.pid;
         wchar_t fgClsCheck[96]{};
         GetClassNameW(fg, fgClsCheck, ARRAYSIZE(fgClsCheck));
         const LONG_PTR fgStyle = GetWindowLongPtrW(fg, GWL_STYLE);
@@ -398,7 +485,6 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
             dock_hide_logic::IsIgnoredOcclusionProcessName(fgExeBase.c_str()) ||
             dock_hide_logic::IsFramelessTransparentOverlayStyle(fgStyle, fgEx, fgHasLwa, fgLwaAlpha, fgHasTitle) ||
             fgIsZeroTitleChromium ||
-            (IsIconic(fg) && !IsOnCurrentVirtualDesktop(fg)) ||
             (fgExeBase == L"explorer.exe" && wcscmp(fgClsCheck, L"CabinetWClass") != 0) ||
             (fgExeBase == L"applicationframehost.exe" && !HasVisibleUwpChildWindow(fg, fgPid)) ||
             wcsstr(fgClsCheck, L"TrayIcon") != nullptr ||
@@ -409,17 +495,27 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
                 // 跨多屏窗口不属于单屏全屏视频/游戏，严禁误触发全屏工作区切换
                 if (!workarea_logic::IsSpanningMultipleMonitors(fgRect, mi.rcMonitor)) {
                     const bool zoomed = IsHwndMaximizedState(fg);
-                    const bool isStandardBrowserMaximized = fgIsStandardMaximizedBrowser;
+                    const bool isBrowserLikeCls = (wcscmp(fgClsCheck, L"Chrome_WidgetWin_1") == 0 ||
+                                                   wcscmp(fgClsCheck, L"MozillaWindowClass") == 0 ||
+                                                   wcscmp(fgClsCheck, L"ApplicationFrameWindow") == 0);
+                    RECT rawFgRect = fgRect;
+                    GetWindowRect(fg, &rawFgRect);
                     const bool coversMonitor =
-                        fgRect.left <= mi.rcMonitor.left + 1 && fgRect.top <= mi.rcMonitor.top + 1 &&
-                        fgRect.right >= mi.rcMonitor.right - 1 && fgRect.bottom >= mi.rcMonitor.bottom - 1;
+                        fgRect.left <= mi.rcMonitor.left + 2 && fgRect.top <= mi.rcMonitor.top + 2 &&
+                        fgRect.right >= mi.rcMonitor.right - 2 && fgRect.bottom >= mi.rcMonitor.bottom - 2;
+                    const bool zoomedButActuallyFullscreen =
+                        zoomed && workarea_logic::IsMaximizedWindowActuallyFullscreen(
+                                      zoomed, isBrowserLikeCls, fgStyle, fgRect, rawFgRect, mi.rcMonitor, mi.rcWork);
+                    const bool isStandardBrowserMaximized = fgIsStandardMaximizedBrowser && !zoomedButActuallyFullscreen;
 
                     // 额外检测客户区是否 100% 铺满显示器（兼容部分 Unity/UE 游戏保留 WS_CAPTION 却将标题栏推到屏幕外做无边框全屏）
-                    // Item 11 修复：凡 IsZoomed(fg) 为真的常规/无边框自绘窗口（包括 Flutter 的 Karing、Tauri/Electron 的 Clash、Chrome/Edge），
-                    // 一律归类为最大化窗口而非独占全屏，避免提前 return 导致 hideOnMaximized 失效或锁死 Dock 触边！
-                    const bool isMaximizedDesktopWindow = zoomed || isStandardBrowserMaximized;
+                    // Item 11 & BUG-4/20 修复：常规最大化窗口（贴合 rcWork 的 Karing / Clash / 最大化浏览器）保持归类为最大化窗口；
+                    // 但若窗口虽保留了 WS_MAXIMIZE 样式位却已跨过工作区预留或剥离标题栏真铺满整个物理屏（Edge F11 / B站网页视频全屏），
+                    // 则精确识别为真全屏（isMaximizedDesktopWindow = false），确保 Dock 与顶部 Finder 栏可靠自动隐藏！
+                    const bool isMaximizedDesktopWindow =
+                        (zoomed || isStandardBrowserMaximized) && !zoomedButActuallyFullscreen;
                     const bool isFramelessMaximized =
-                        !isMaximizedDesktopWindow &&
+                        !isMaximizedDesktopWindow && !zoomedButActuallyFullscreen &&
                         dock_hide_logic::IsWindowMaximizedOnMonitor(false, fgRect, mi.rcWork, mi.rcMonitor);
                     bool clientCoversMonitor = false;
                     if (!isMaximizedDesktopWindow) {
@@ -428,8 +524,8 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
                             POINT tl{0, 0}, br{cliRc.right, cliRc.bottom};
                             if (ClientToScreen(fg, &tl) && ClientToScreen(fg, &br)) {
                                 clientCoversMonitor =
-                                    (tl.x <= mi.rcMonitor.left + 1 && tl.y <= mi.rcMonitor.top + 1 &&
-                                     br.x >= mi.rcMonitor.right - 1 && br.y >= mi.rcMonitor.bottom - 1);
+                                    (tl.x <= mi.rcMonitor.left + 2 && tl.y <= mi.rcMonitor.top + 2 &&
+                                     br.x >= mi.rcMonitor.right - 2 && br.y >= mi.rcMonitor.bottom - 2);
                             }
                         }
                     }
@@ -444,7 +540,7 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
                             res.maximizedReason = res.occludedReason;
                         }
                         if (topBarHeightPx > 0) res.topBarOverlapped = true;
-                        s_lastFsByMon[monitor] = {fg, nowMs, res.gameMode};
+                        s_lastFsByMon[monitor] = {target, nowMs, res.gameMode};
                         return res;
                     }
                     // 前台任意有效窗口（含非最大化拖拽窗口）靠近或接触 Dock 感知区，或处于本屏最大化态时立即触发智能隐藏！
@@ -474,11 +570,10 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
                 }
             }
         }
-    } else {
+    } else if (!fg) {
         auto itLast = s_lastFsByMon.find(monitor);
-        if (itLast != s_lastFsByMon.end() && itLast->second.hwnd && (nowMs - itLast->second.tickMs <= 800) &&
-            IsWindow(itLast->second.hwnd) && IsWindowVisible(itLast->second.hwnd) &&
-            !IsIconic(itLast->second.hwnd)) {
+        if (itLast != s_lastFsByMon.end() &&
+            IdentifyForeground(itLast->second.target.hwnd) == itLast->second.target) {
             // GetForegroundWindow() 短暂为空（全屏游戏切场景/分辨率瞬间）且原全屏窗口仍存活可见时保持全屏态防闪烁
             res.fullscreen = true;
             res.occluded = true;
@@ -523,5 +618,5 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
 }
 
 void FullscreenDetector::ReleaseThreadComCache() {
-    g_tlsVdm = nullptr;
+    ObserveForeground({});  // invalidate any outstanding shell result on shutdown
 }

@@ -2,9 +2,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "shell/ActivationPolicy.h"
 #include "shell/IconExtractor.h"
 
 class CompositionHost;
@@ -25,6 +28,11 @@ public:
     ~GenieMinimizeOverlay();
 
     void Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx, WakeCallback onWake = {});
+    void SetDeviceLostCallback(std::function<void()> onDeviceLost) { m_onDeviceLost = std::move(onDeviceLost); }
+    void SetDockPosition(const std::wstring& dockPosition);
+
+    // 崩溃安全紧急恢复：无锁恢复所有被临时禁用 DWM 过渡的外部窗口（供 CrashFilter 与退出链调用）
+    static void EmergencyRestoreDwmTransitions();
 
     // 设置神奇沙漏动画时长（秒，范围 0.20~1.20，默认 0.52 秒）。
     void SetDurationSec(float seconds);
@@ -32,6 +40,11 @@ public:
 
     // 轻量级缓存当前前台可见窗口快照（采用 <1.5ms 快速 BitBlt，不阻塞主线程）。
     void CacheWindowSnapshot(HWND hwnd);
+
+    // BUG-9 根治：对当前唯一活跃且允许播放神奇沙漏的前台常规窗口预置 DWMWA_TRANSITIONS_FORCEDISABLED=TRUE，
+    // 确保用户直接点击窗口标题栏「─」最小化按钮时，dwm.exe 在同步 xxxMinMaximize 阶段即跳过 Windows 原生缩放动画，
+    // 彻底消灭 macOS 神奇沙漏与 Windows 原生最小化双动画重叠；焦点切换或关闭特效时立即无损还原 FALSE。
+    void UpdatePreSuppressedForegroundWindow(HWND fgHwnd, bool enableGenie);
 
     // 捕获窗口画面（若已最小化则取最近缓存帧）并立即启动「咻」一下吸入目标屏幕坐标的神奇漏斗动画。
     bool MinimizeWindowWithGenie(HWND hwnd, int targetScreenX, int targetScreenY, HMONITOR monitor);
@@ -58,37 +71,52 @@ public:
 
 private:
     struct CachedSnap {
-        IconBitmap bmp;
+        std::shared_ptr<const IconBitmap> bmp;
         RECT lastRect{};
         ULONGLONG tickMs = 0;
+        bool roundedCorners = true;
+        activation_policy::WindowKey key{};
     };
 
     struct MinimizedSnap {
-        IconBitmap bmp;
+        std::shared_ptr<const IconBitmap> bmp;
         RECT screenRect{};
         int dockX = 0;
         int dockY = 0;
         HMONITOR monitor = nullptr;
         ULONGLONG tickMs = 0;
+        bool roundedCorners = true;
+        activation_policy::WindowKey key{};
     };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-    static IconBitmap CaptureHwndFast(HWND hwnd, RECT& outRect, bool allowPrintWindowFallback);
+    struct PrintTicket;
+    struct PrintRequest;
+    std::shared_ptr<PrintTicket> m_pendingPrint;
+    static std::shared_ptr<PrintTicket> QueuePrintFallback(activation_policy::WindowKey key, RECT rect,
+                                                          const std::shared_ptr<const IconBitmap>& placeholder);
+    static void CALLBACK PrintOnWorker(PTP_CALLBACK_INSTANCE instance, void* context) noexcept;
+    void AdoptReadyPrint();
+    static IconBitmap CaptureHwndFast(HWND hwnd, RECT& outRect, const PrintRequest* print,
+                                      bool* outRoundedCorners = nullptr, bool* outCanPrint = nullptr);
     static IconBitmap SynthesizeFallbackSnap(int width, int height);
     static RECT ResolveRestoreTargetRect(HWND hwnd, const RECT& fallbackRect, HMONITOR fallbackMon);
     bool EnsureD3DPipeline();
     bool EnsureRenderTargets(int width, int height);
     bool UploadSourceTextureWithMips(const IconBitmap& bmp);
     void SuppressNativeMinimizeTransition(HWND hwnd);
-    void RestoreNativeMinimizeTransition();
-    void DeferRestoreNativeMinimizeTransition(UINT delayMs = 280);
-    void SaveMinimizedSnapshot(HWND hwnd, const IconBitmap& bmp, const RECT& screenRect,
-                               int dockX, int dockY, HMONITOR monitor);
-    bool StartAnimation(IconBitmap bmp, const RECT& srcScreenRect, int targetScreenX, int targetScreenY,
-                        HMONITOR monitor, HWND hwndToMinimizeAfterCapture, bool reverse,
-                        HWND hwndToRestoreOnFinish);
-    void RenderFrame(float t);
+    void RestoreAllNativeMinimizeTransitionsNow();
+    void PollExpiredDwmTransitionRestores();
+    void DeferRestoreNativeMinimizeTransition(HWND hwnd, UINT delayMs = 280);
+    void EnforceSnapshotMemoryQuota(HWND protectedHwnd = nullptr);
+    void SaveMinimizedSnapshot(HWND hwnd, activation_policy::WindowKey key,
+                               std::shared_ptr<const IconBitmap> bmp, const RECT& screenRect,
+                               int dockX, int dockY, HMONITOR monitor, bool roundedCorners);
+    bool StartAnimation(std::shared_ptr<const IconBitmap> bmp, const RECT& srcScreenRect, int targetScreenX,
+                        int targetScreenY, HMONITOR monitor, activation_policy::WindowKey minimizeKey, bool reverse,
+                        HWND hwndToRestoreOnFinish, bool roundedCorners);
+    bool RenderFrame(float t);
     void StopAnimation();
     void ReleaseGpuTargets();
 
@@ -96,6 +124,10 @@ private:
     CompositionHost* m_host = nullptr;
     GraphicsDevice* m_gfx = nullptr;
     WakeCallback m_onWake;
+    std::function<void()> m_onDeviceLost;
+    bool m_dockVertical = false;
+    bool m_currentRoundedCorners = true;
+    float m_currentCornerRadiusPx = 8.0f;
 
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr};
@@ -118,6 +150,7 @@ private:
     winrt::com_ptr<IDXGISwapChain1> m_swapChain;
     winrt::com_ptr<ID3D11Texture2D> m_msaaTex;
     winrt::com_ptr<ID3D11RenderTargetView> m_msaaRtv;
+    winrt::com_ptr<ID3D11RenderTargetView> m_directBackRtv;
     UINT m_msaaSamples = 1;
     int m_rtW = 0;
     int m_rtH = 0;
@@ -125,19 +158,28 @@ private:
 
     std::unordered_map<HWND, CachedSnap> m_cache;
     std::unordered_map<HWND, MinimizedSnap> m_minimizedSnaps;
-    HWND m_lastAnimatedHwnd = nullptr;
+    activation_policy::WindowKey m_lastAnimatedKey{};
     ULONGLONG m_lastAnimatedTickMs = 0;
-    HWND m_suppressExternalMinHwnd = nullptr;
+    activation_policy::WindowKey m_suppressExternalMinKey{};
     ULONGLONG m_suppressExternalMinTickMs = 0;
-    HWND m_lastRestoredHwnd = nullptr;
+    activation_policy::WindowKey m_lastRestoredKey{};
     ULONGLONG m_lastRestoredTickMs = 0;
-    HWND m_dwmTransitionHwnd = nullptr;
+    HWND m_activeDwmHwnd = nullptr;
+    HWND m_preSuppressedFgHwnd = nullptr;
+    // P0-10：多句柄 DWM 过渡恢复队列（deadlineMs==0 表示动画进行中，>0 表示到期时间戳），彻底杜绝外部系统窗永久丢动画
+    std::unordered_map<HWND, ULONGLONG> m_disabledDwmWindows;
 
     bool m_active = false;
     bool m_reverse = false;
     HWND m_restoreTargetHwnd = nullptr;
+    activation_policy::WindowKey m_restoreKey{};
+    activation_policy::WindowKey m_restoreOrigin{};
     bool m_waitingRestoreCommit = false;
+    bool m_retriedRestoreFg = false;
     ULONGLONG m_restoreCommitStartMs = 0;
+    HMONITOR m_restoreTargetMonitor = nullptr;
+    ULONGLONG m_animStartWallMs = 0;
+    ULONGLONG m_lastStepWallMs = 0;
     int m_boxLeft = 0;
     int m_boxTop = 0;
     int m_boxW = 640;

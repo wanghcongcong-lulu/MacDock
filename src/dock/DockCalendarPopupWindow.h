@@ -88,4 +88,6 @@ private:
     bool m_hoverPrev = false;
     bool m_hoverToday = false;
     bool m_hoverNext = false;
+    ULONGLONG m_lastHideMs = 0;
+    ULONGLONG m_openMs = 0;
 };

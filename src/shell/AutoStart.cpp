@@ -50,6 +50,57 @@ std::wstring CurrentExeQuoted() {
     return exe.empty() ? std::wstring{} : (L"\"" + exe + L"\"");
 }
 
+std::wstring ExtractExeFromRunCommand(const std::wstring& rawCmd) {
+    std::wstring s = rawCmd;
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+    if (s.empty()) return {};
+    if (s.front() == L'"') {
+        const size_t endQ = s.find(L'"', 1);
+        if (endQ != std::wstring::npos) {
+            return NormalizeExePath(s.substr(1, endQ - 1));
+        }
+    }
+    std::wstring low = s;
+    std::transform(low.begin(), low.end(), low.begin(), ::towlower);
+    const size_t exePos = low.find(L".exe");
+    if (exePos != std::wstring::npos) {
+        return NormalizeExePath(s.substr(0, exePos + 4));
+    }
+    return NormalizeExePath(s);
+}
+
+std::wstring QueryCurrentProcessUserId() {
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok) {
+        BYTE buf[256]{};
+        DWORD retLen = 0;
+        if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &retLen)) {
+            const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf);
+            wchar_t name[128]{};
+            wchar_t domain[128]{};
+            DWORD cchName = ARRAYSIZE(name);
+            DWORD cchDomain = ARRAYSIZE(domain);
+            SID_NAME_USE use = SidTypeUnknown;
+            if (LookupAccountSidW(nullptr, tu->User.Sid, name, &cchName, domain, &cchDomain, &use) &&
+                name[0] != L'\0') {
+                CloseHandle(tok);
+                if (domain[0] != L'\0') {
+                    return std::wstring(domain) + L"\\" + name;
+                }
+                return name;
+            }
+        }
+        CloseHandle(tok);
+    }
+    wchar_t userBuf[256]{};
+    DWORD uLen = ARRAYSIZE(userBuf);
+    if (GetUserNameW(userBuf, &uLen) && uLen > 1 && userBuf[0] != L'\0') {
+        return userBuf;
+    }
+    return {};
+}
+
 void RemoveLegacyRunValue() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS && key) {
@@ -66,6 +117,17 @@ void ClearStartupApprovedDisableFlag() {
     }
 }
 
+void WriteStartupApprovedEnabledFlag() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) == ERROR_SUCCESS &&
+        key) {
+        const BYTE enabledBlob[12] = {0x02, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0};
+        RegSetValueExW(key, kValueName, 0, REG_BINARY, enabledBlob, sizeof(enabledBlob));
+        RegCloseKey(key);
+    }
+}
+
 // Windows 10/11 任务管理器禁用 Startup Run 项时，会在 StartupApproved\Run 写入 12 字节且首字节为奇数（如 0x03/0x05）
 bool IsRunValueApprovedEnabled() {
     BYTE data[32]{};
@@ -75,6 +137,41 @@ bool IsRunValueApprovedEnabled() {
                                     data, &bytes);
     if (st != ERROR_SUCCESS || bytes == 0) return true;  // 无覆盖记录即默认允许
     return (data[0] & 1u) == 0u;
+}
+
+bool ShouldPreferHighestRunLevelForExplorer() {
+    // BUG-15 修复：Win10 IoT Enterprise LTSC 极高比例默认以内置 Administrator（FilterAdministratorToken=0）运行，
+    // 此时桌面 explorer.exe (Shell_TrayWnd) 自身处于 High Integrity (0x3000)；
+    // 若计划任务强套 TASK_RUNLEVEL_LUA 会剥离管理员令牌以 Medium Integrity (0x2000) 启动 MacDock，触发 UIPI 封锁导致无法隐藏系统任务栏！
+    // 检测当前 explorer.exe 完整性级别：若 explorer 自身 >= HIGH，则优先以 HIGHEST 注册以保持同完整性级别！
+    HWND shellHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!shellHwnd) shellHwnd = GetShellWindow();
+    DWORD shellPid = 0;
+    if (shellHwnd) GetWindowThreadProcessId(shellHwnd, &shellPid);
+    if (shellPid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+    if (!hProc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    HANDLE hTok = nullptr;
+    DWORD shellIl = 0;
+    if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok) && hTok) {
+        DWORD len = 0;
+        GetTokenInformation(hTok, TokenIntegrityLevel, nullptr, 0, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            auto* til = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+            if (GetTokenInformation(hTok, TokenIntegrityLevel, til, len, &len) && til->Label.Sid) {
+                const DWORD subCnt = *GetSidSubAuthorityCount(til->Label.Sid);
+                if (subCnt > 0) {
+                    shellIl = *GetSidSubAuthority(til->Label.Sid, subCnt - 1);
+                }
+            }
+        }
+        CloseHandle(hTok);
+    }
+    CloseHandle(hProc);
+    return shellIl >= SECURITY_MANDATORY_HIGH_RID;
 }
 
 bool HasScheduledTask() {
@@ -155,9 +252,15 @@ bool UpsertScheduledTask(const std::wstring& rawExePath, bool highestRunLevel) {
         regInfo->put_Description(desc.p);
     }
 
+    const std::wstring curUserId = QueryCurrentProcessUserId();
+
     if (winrt::com_ptr<IPrincipal> principal; SUCCEEDED(task->get_Principal(principal.put())) && principal) {
         principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
         principal->put_RunLevel(highestRunLevel ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA);
+        if (!curUserId.empty()) {
+            BstrGuard userBstr(curUserId.c_str());
+            principal->put_UserId(userBstr.p);
+        }
     }
 
     if (winrt::com_ptr<ITaskSettings> settings; SUCCEEDED(task->get_Settings(settings.put())) && settings) {
@@ -169,6 +272,10 @@ bool UpsertScheduledTask(const std::wstring& rawExePath, bool highestRunLevel) {
         settings->put_Priority(4);
         BstrGuard zeroLimit(L"PT0S");
         settings->put_ExecutionTimeLimit(zeroLimit.p);
+        winrt::com_ptr<IIdleSettings> idle;
+        if (SUCCEEDED(settings->get_IdleSettings(idle.put())) && idle) {
+            idle->put_StopOnIdleEnd(VARIANT_FALSE);
+        }
     }
 
     winrt::com_ptr<ITriggerCollection> triggers;
@@ -176,14 +283,13 @@ bool UpsertScheduledTask(const std::wstring& rawExePath, bool highestRunLevel) {
     winrt::com_ptr<ITrigger> trigger;
     if (FAILED(triggers->Create(TASK_TRIGGER_LOGON, trigger.put())) || !trigger) return false;
     if (auto logon = trigger.try_as<ILogonTrigger>()) {
-        BstrGuard zeroDelay(L"PT0S");
-        logon->put_Delay(zeroDelay.p);
+        // Item 8 & 24：登录后预留 3 秒让 Explorer 率先完成 Progman/SHELLDLL_DefView 初始化与首帧壁纸绘制，
+        // 配合 DockWindow 启动期 Explorer 就绪自检，彻底杜绝开机抢跑导致的桌面黑屏与右键失灵！
+        BstrGuard safeDelay(L"PT3S");
+        logon->put_Delay(safeDelay.p);
         logon->put_Enabled(VARIANT_TRUE);
-        // 必须指定当前用户名，否则标准非管理员用户注册 TASK_RUNLEVEL_LUA 也会因全用户登录触发器报 E_ACCESSDENIED
-        wchar_t userBuf[256]{};
-        DWORD uLen = ARRAYSIZE(userBuf);
-        if (GetUserNameW(userBuf, &uLen) && uLen > 1) {
-            BstrGuard userId(userBuf);
+        if (!curUserId.empty()) {
+            BstrGuard userId(curUserId.c_str());
             logon->put_UserId(userId.p);
         }
     }
@@ -263,15 +369,19 @@ bool AutoStart::IsEnabled(bool forceRefresh) {
         if (cached >= 0) return cached != 0;
     }
 
+    const std::wstring curExe = CurrentExePath();
     bool enabled = false;
     if (HasScheduledTask()) {
         enabled = true;
-    } else {
+    } else if (!curExe.empty()) {
         wchar_t val[MAX_PATH * 2]{};
         DWORD bytes = sizeof(val);
         const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kValueName, RRF_RT_REG_SZ, nullptr,
                                         val, &bytes);
-        enabled = (st == ERROR_SUCCESS && val[0] != L'\0' && IsRunValueApprovedEnabled());
+        if (st == ERROR_SUCCESS && val[0] != L'\0' && IsRunValueApprovedEnabled()) {
+            const std::wstring runExe = ExtractExeFromRunCommand(val);
+            enabled = (!runExe.empty() && _wcsicmp(runExe.c_str(), curExe.c_str()) == 0);
+        }
     }
     g_autoStartCache.store(enabled ? 1 : 0, std::memory_order_release);
     return enabled;
@@ -282,16 +392,19 @@ bool AutoStart::SetEnabled(bool enable) {
         const std::wstring exePath = CurrentExePath();
         if (exePath.empty()) return false;
 
-        // 优先注册零延迟计划任务 \MacDockAutoStart（高权限优先，标准用户回退当前用户 LUA），并清理旧 Run 键值防重复双启
-        if (UpsertScheduledTask(exePath, true) || UpsertScheduledTask(exePath, false)) {
+        // Item 24 & BUG-15 修复：对齐桌面 explorer.exe 真实完整性级别（普通 UAC 用户优先 TASK_RUNLEVEL_LUA，
+        // Win10 IoT LTSC 内置 Administrator 等 High Integrity explorer 环境优先 TASK_RUNLEVEL_HIGHEST），
+        // 确保 MacDock 与 Shell_TrayWnd 始终同权运行，既不因 UIPI 阻塞隐藏任务栏，又使 OLE 拖拽 100% 畅通！
+        const bool preferHighest = ShouldPreferHighestRunLevelForExplorer();
+        if (UpsertScheduledTask(exePath, preferHighest) || UpsertScheduledTask(exePath, !preferHighest)) {
             RemoveLegacyRunValue();
             ClearStartupApprovedDisableFlag();
-            g_autoStartCache.store(1, std::memory_order_release);
-            LOG(L"AutoStart: registered Scheduled Task \\MacDockAutoStart -> %s", exePath.c_str());
-            return true;
+            const bool verified = AutoStart::IsEnabled(true);
+            LOG(L"AutoStart: registered Scheduled Task \\MacDockAutoStart (verified=%d)", verified ? 1 : 0);
+            if (verified) return true;
         }
 
-        // 受限策略兜底：写 HKCU\...\Run 并清除旧禁用标记
+        // 受限策略或历史遗留高权限任务无法覆盖时：写入 HKCU\...\Run 并显式写入 12 字节 StartupApproved 启用标记！
         HKEY key = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
                             nullptr) != ERROR_SUCCESS ||
@@ -305,14 +418,18 @@ bool AutoStart::SetEnabled(bool enable) {
                                        reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS;
         RegCloseKey(key);
         if (ok) {
-            ClearStartupApprovedDisableFlag();
-            g_autoStartCache.store(1, std::memory_order_release);
+            WriteStartupApprovedEnabledFlag();
+            const bool verified = AutoStart::IsEnabled(true);
+            LOG(L"AutoStart: registered HKCU Run (verified=%d)", verified ? 1 : 0);
+            return verified;
         }
-        return ok;
+        return false;
     }
 
     const bool taskOk = DeleteScheduledTask();
     RemoveLegacyRunValue();
-    g_autoStartCache.store(taskOk ? 0 : -1, std::memory_order_release);
-    return taskOk;
+    ClearStartupApprovedDisableFlag();
+    const bool stillOn = AutoStart::IsEnabled(true);
+    LOG(L"AutoStart: disabled autostart (taskDeleted=%d, stillOn=%d)", taskOk ? 1 : 0, stillOn ? 1 : 0);
+    return taskOk && !stillOn;
 }

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "app/Theme.h"
+#include "dock/DockDisplayLogic.h"
 #include "render/GlassSurfaceWindow.h"
 #include "shell/WindowTracker.h"
 
@@ -29,7 +30,9 @@ public:
 
     // 在锚点旁展示该应用的所有窗口实时缩略图（sideMode: 0=Bottom, 1=Top, 2=Left, 3=Right）。
     void Show(const std::wstring& appName, const std::vector<TrackedWindow>& windows, int anchorScreenX,
-              int anchorScreenY, const Theme& theme, float dpiScale, int sideMode = 0);
+              int anchorScreenY, const Theme& theme, float dpiScale, int sideMode = 0,
+              HMONITOR owner = nullptr);
+    bool MatchesWindows(const std::vector<TrackedWindow>& windows, float dpiScale) const;
     void Hide();
     bool IsVisible() const { return m_visible; }
     bool IsPointerOver() const {
@@ -47,6 +50,7 @@ private:
     struct CardSlot {
         TrackedWindow win;
         HTHUMBNAIL thumb = nullptr;
+        bool ready = false;
         float xDip = 0.0f;
         float yDip = 0.0f;
         float wDip = 200.0f;
@@ -58,7 +62,9 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    void CancelPress();
     void UnregisterThumbnails();
+    void RefreshThumbnails();
     void Redraw();
     int HitTestCard(float localDipX, float localDipY, bool& outHitClose) const;
 
@@ -67,13 +73,14 @@ private:
     Callbacks m_callbacks;
     Theme m_theme{};
     float m_dpiScale = 1.0f;
+    uint64_t m_placement = 0;
     bool m_visible = false;
     bool m_pointerOver = false;
     int m_hoverCard = -1;
     bool m_hoverClose = false;
-    int m_pressedCard = -1;
-    bool m_pressedClose = false;
+    dock_display::PreviewPress m_press{};
     std::wstring m_appName;
     std::vector<CardSlot> m_cards;
+    unsigned m_thumbRetries = 0;
     winrt::com_ptr<IDWriteTextFormat> m_titleFmt;
 };

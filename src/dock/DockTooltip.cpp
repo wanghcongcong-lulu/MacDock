@@ -80,7 +80,8 @@ winrt::com_ptr<ID2D1PathGeometry> BuildBubbleGeometry(ID2D1Factory* factory, flo
 }  // namespace
 
 void DockTooltip::Initialize(CompositionHost& host, GraphicsDevice& gfx,
-                             const wuc::CompositionBackdropBrush& hostBackdrop, bool backdropSupported) {
+                             const wuc::CompositionBackdropBrush& hostBackdrop, bool backdropSupported,
+                    const Theme* initialTheme) {
     m_host = &host;
     m_gfx = &gfx;
     const auto& c = host.GetCompositor();
@@ -111,7 +112,7 @@ void DockTooltip::Initialize(CompositionHost& host, GraphicsDevice& gfx,
     m_root.Children().InsertAtTop(m_backdropContainer);
     m_root.Children().InsertAtTop(m_foreground);
 
-    RebuildResources(1.0f, Theme::Detect(), hostBackdrop, backdropSupported);
+    RebuildResources(1.0f, initialTheme ? *initialTheme : Theme::Detect(), hostBackdrop, backdropSupported);
 }
 
 void DockTooltip::RebuildResources(float dpiScale, const Theme& theme,
@@ -172,7 +173,7 @@ void DockTooltip::ApplyTheme(const Theme& theme) {
 
 void DockTooltip::UpdateBackdropAppearance() {
     if (!m_backdrop || !m_tintBrush) return;
-    const bool glass = m_backdropSupported && m_theme.transparency;
+    const bool glass = m_host && m_host->CanSampleBackdrop() && m_backdropSupported && m_theme.transparency;
     m_backdrop.IsVisible(glass);
     m_tintBrush.Color((glass ? m_theme.tooltipTint : m_theme.tooltipSolidTint).ToWinRT());
 }
@@ -456,14 +457,15 @@ bool DockTooltip::Step(float dt) {
             m_lastRootVisible = visible;
         }
         if (visible) {
-            const float ox = (m_posX.value - m_shadowPad) * m_dpiScale;
-            const float oy = (m_posY.value - m_shadowPad) * m_dpiScale;
+            const float liftDip = (1.0f - mathx::Clamp(m_opacity.value, 0.0f, 1.0f)) * (m_builtArrowOnTop ? -4.0f : 4.0f);
+            const float ox = std::round((m_posX.value - m_shadowPad) * m_dpiScale);
+            const float oy = std::round((m_posY.value + liftDip - m_shadowPad) * m_dpiScale);
             const float pivotX = (m_shadowPad + m_builtArrowOffset) * m_dpiScale;
             const float pivotY = (m_shadowPad + (m_builtArrowOnTop ? 0.0f : (m_bubbleH + m_arrowH))) * m_dpiScale;
 
             m_root.Offset({ox, oy, 0.0f});
             m_root.CenterPoint({pivotX, pivotY, 0.0f});
-            m_root.Scale({m_scale.value, m_scale.value, 1.0f});
+            m_root.Scale({1.0f, 1.0f, 1.0f});
             m_root.Opacity(mathx::Clamp(m_opacity.value, 0.0f, 1.0f));
         }
     }

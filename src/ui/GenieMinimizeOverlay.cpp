@@ -1,15 +1,24 @@
 #include "pch.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <new>
+#include <type_traits>
 
+#include "app/DesignTokens.h"
+#include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
 #include "render/CompositionHost.h"
 #include "render/GraphicsDevice.h"
+#include "shell/CompatRules.h"
+#include "shell/GameWindowLogic.h"
 #include "shell/Launcher.h"
 #include "shell/WorkAreaLogic.h"
 #include "ui/GenieMinimizeOverlay.h"
+#include "ui/GenieCaptureSurface.h"
+#include "ui/GenieGeometry.h"
 #include "ui/GenieShaders.h"
 
 #ifndef DWMWA_TRANSITIONS_FORCEDISABLED
@@ -18,17 +27,114 @@
 
 namespace {
 
+// Reject transition placeholders before capture, caching or modifying a foreign DWM attribute.
+bool CurrentAnimationFrame(HWND hwnd, RECT& frame) {
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
+        !GetWindowRect(hwnd, &frame)) {
+        return false;
+    }
+    if (!genie_geometry::ValidFrame(frame)) return false;
+    const HMONITOR monitor = MonitorFromRect(&frame, MONITOR_DEFAULTTONULL);
+    MONITORINFO info{sizeof(info)};
+    return monitor && GetMonitorInfoW(monitor, &info) && genie_geometry::VisibleFrame(frame, info.rcMonitor);
+}
+
 constexpr wchar_t kGenieClass[] = L"MacDockGenieOverlay";
 constexpr UINT_PTR kTimerGenieIdleTrim = 1;
 constexpr UINT_PTR kTimerGenieRestoreDwm = 2;
+constexpr UINT_PTR kTimerGenieWatchdog = 3;
 constexpr UINT kGenieIdleTrimMs = 8000;
-constexpr int kMaxCaptureSide = 1024;
-constexpr int kMaxSurfaceW = 1600;
-constexpr int kMaxSurfaceH = 1000;
+// Item 9：提升捕获与合成表面上限至 2K 原生物理分辨率（2560×1600），
+// 使 1080p/2K 显示器下的 Finder/资源管理器与各类应用展开/吸入动画全程走 1:1 原生像素 BitBlt + SwapChain，
+// 彻底根治旧 1024px 降采样导致的动画期间文字发虚、结束瞬间跳变清晰的问题！
+constexpr int kMaxCaptureSide = 2560;
+constexpr int kMaxSurfaceW = 2560;
+constexpr int kMaxSurfaceH = 1600;
 constexpr int kMeshRows = 64;
 constexpr int kMeshCols = 16;
 constexpr int kVertCount = (kMeshRows + 1) * (kMeshCols + 1);
 constexpr int kQuadCount = kMeshRows * kMeshCols;
+constexpr size_t kMaxTotalSnapBytes = 64ULL * 1024 * 1024;  // 模块3 #3：64MB 总快照内存配额防 264MB 峰值
+
+constexpr size_t kMaxEmergencyDwmHwnds = 32;
+// Only the UI thread registers entries. Destruction and emergency cleanup may
+// invalidate them without allocating, taking locks or referencing a dying overlay.
+struct EmergencyDwmSlot {
+    std::atomic<uintptr_t> hwnd{0};
+    std::atomic<uint64_t> owner{0};
+};
+EmergencyDwmSlot g_emergencyDwmHwnds[kMaxEmergencyDwmHwnds]{};
+
+uint64_t DwmOwner(DWORD pid, DWORD tid) noexcept {
+    return pid && tid ? (static_cast<uint64_t>(pid) << 32) | tid : 0;
+}
+
+uint64_t DwmOwner(HWND hwnd) noexcept {
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    return DwmOwner(pid, tid);
+}
+
+void UntrackEmergencyDwmHwnd(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    const auto raw = reinterpret_cast<uintptr_t>(hwnd);
+    for (auto& slot : g_emergencyDwmHwnds) {
+        if (slot.hwnd.load(std::memory_order_acquire) != raw) continue;
+        auto expected = raw;
+        slot.hwnd.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    }
+}
+
+bool OwnsDwmTransition(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    const auto raw = reinterpret_cast<uintptr_t>(hwnd);
+    for (auto& slot : g_emergencyDwmHwnds) {
+        if (slot.hwnd.load(std::memory_order_acquire) != raw) continue;
+        const auto owner = slot.owner.load(std::memory_order_acquire);
+        return owner && owner == DwmOwner(hwnd) && slot.hwnd.load(std::memory_order_acquire) == raw;
+    }
+    return false;
+}
+
+bool DisableTrackedDwmTransition(activation_policy::WindowKey key) {
+    if (!key) return false;
+    const auto hwnd = reinterpret_cast<HWND>(key.hwnd);
+    for (auto& slot : g_emergencyDwmHwnds) {
+        if (slot.hwnd.load(std::memory_order_acquire) != 0) continue;
+        slot.owner.store(DwmOwner(key.pid, key.tid), std::memory_order_relaxed);
+        slot.hwnd.store(key.hwnd, std::memory_order_release);
+        BOOL disable = TRUE;
+        if (activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd)) &&
+            SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable)))) {
+            return true;
+        }
+        UntrackEmergencyDwmHwnd(hwnd);
+        return false;
+    }
+    // Never change an attribute that the bounded emergency path cannot restore.
+    return false;
+}
+
+void RestoreDwmSlot(EmergencyDwmSlot& slot, uintptr_t raw) noexcept {
+    const auto owner = slot.owner.load(std::memory_order_acquire);
+    if (!raw || !slot.hwnd.compare_exchange_strong(raw, 0, std::memory_order_acq_rel)) return;
+    const auto hwnd = reinterpret_cast<HWND>(raw);
+    if (owner && owner == DwmOwner(hwnd)) {
+        BOOL disable = FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
+    }
+}
+
+void RestoreTrackedDwmTransition(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    const auto raw = reinterpret_cast<uintptr_t>(hwnd);
+    for (auto& slot : g_emergencyDwmHwnds) {
+        if (slot.hwnd.load(std::memory_order_acquire) == raw) {
+            RestoreDwmSlot(slot, raw);
+            return;
+        }
+    }
+}
 
 struct GenieVertex {
     float x;
@@ -42,6 +148,10 @@ struct alignas(16) GenieConstants {
     float invSurfH;
     float globalOpacity;
     float funnelPhase;
+    float cornerRadiusU;
+    float cornerRadiusV;
+    float shadeDirX;
+    float shadeDirY;
 };
 
 // C^2 连续五次 S 曲线，首尾一阶与二阶导数均为 0，彻底消除漏斗折角伪影
@@ -57,15 +167,122 @@ float EaseInOutCubic(float x) {
 
 }  // namespace
 
+struct GenieMinimizeOverlay::PrintTicket {
+    activation_policy::WindowKey key;
+    std::weak_ptr<const IconBitmap> placeholder;
+    IconBitmap image;
+    std::atomic<bool> ready{false};
+};
+
+struct GenieMinimizeOverlay::PrintRequest {
+    activation_policy::WindowKey key;
+    RECT rect;
+    std::weak_ptr<PrintTicket> destination;
+
+    bool Current(HWND hwnd, const RECT& frame) const noexcept {
+        return !destination.expired() && rect.left == frame.left && rect.right == frame.right &&
+               rect.top == frame.top && rect.bottom == frame.bottom &&
+               activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd));
+    }
+};
+
+namespace {
+// No join, UI reference or static C++ owner to destroy during process teardown.
+// Only the elected worker touches its DC; a stalled printer prevents a second
+// submission, not input, native minimization, device recovery, or shutdown.
+constinit std::atomic_flag g_geniePrintBusy = ATOMIC_FLAG_INIT;
+static_assert(std::is_trivially_destructible_v<decltype(g_geniePrintBusy)>);
+
+std::shared_ptr<const IconBitmap> ShareGenieSnapshot(IconBitmap&& pixels) noexcept {
+    if (pixels.Empty()) return {};
+    try {
+        return std::make_shared<const IconBitmap>(std::move(pixels));
+    } catch (const std::bad_alloc&) {
+        return {};  // missing image: the caller will keep an old frame or choose native minimization
+    }
+}
+}  // namespace
+
+std::shared_ptr<GenieMinimizeOverlay::PrintTicket> GenieMinimizeOverlay::QueuePrintFallback(
+    activation_policy::WindowKey key, RECT rect, const std::shared_ptr<const IconBitmap>& placeholder) {
+    const HWND hwnd = reinterpret_cast<HWND>(key.hwnd);
+    if (!key || key.pid == GetCurrentProcessId() || !placeholder || !genie_geometry::ValidFrame(rect) ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd) || !activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd))) {
+        return {};
+    }
+    const int64_t width = static_cast<int64_t>(rect.right) - rect.left;
+    const int64_t height = static_cast<int64_t>(rect.bottom) - rect.top;
+    if (width > 4096 || height > 4096 || width * height > 4096 * 2160 ||
+        g_geniePrintBusy.test_and_set(std::memory_order_acquire)) return {};
+
+    try {
+        auto ticket = std::make_shared<PrintTicket>();
+        ticket->key = key;
+        ticket->placeholder = placeholder;
+        auto* request = new PrintRequest{key, rect, ticket};
+        if (TrySubmitThreadpoolCallback(&PrintOnWorker, request, nullptr)) return ticket;
+        delete request;
+    } catch (const std::bad_alloc&) {
+        // The immediate animation already has its own usable fallback pixels.
+    }
+    g_geniePrintBusy.clear(std::memory_order_release);
+    return {};
+}
+
+void CALLBACK GenieMinimizeOverlay::PrintOnWorker(PTP_CALLBACK_INSTANCE instance, void* context) noexcept {
+    {
+        const std::unique_ptr<PrintRequest> request(static_cast<PrintRequest*>(context));
+        const HWND hwnd = reinterpret_cast<HWND>(request->key.hwnd);
+        if (request->Current(hwnd, request->rect)) {
+            if (instance) CallbackMayRunLong(instance);
+            RECT frame{};
+            IconBitmap image = CaptureHwndFast(hwnd, frame, request.get());
+            if (!image.Empty() && request->Current(hwnd, frame)) {
+                if (auto ticket = request->destination.lock()) {
+                    ticket->image = std::move(image);
+                    ticket->ready.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    g_geniePrintBusy.clear(std::memory_order_release);
+}
+
+// Only the UI thread at an animation boundary or explicit restore may consume
+// a completed result. A replaced placeholder invalidates even the same HWND.
+void GenieMinimizeOverlay::AdoptReadyPrint() {
+    if (!m_pendingPrint || !m_pendingPrint->ready.load(std::memory_order_acquire)) return;
+    auto ticket = std::move(m_pendingPrint);
+    const HWND hwnd = reinterpret_cast<HWND>(ticket->key.hwnd);
+    auto it = m_minimizedSnaps.find(hwnd);
+    if (it == m_minimizedSnaps.end() || !it->second.bmp || ticket->placeholder.lock() != it->second.bmp ||
+        !activation_policy::Same(ticket->key, it->second.key) || !IsIconic(hwnd) ||
+        !activation_policy::Same(ticket->key, Launcher::CurrentWindowKey(hwnd))) return;
+    it->second.bmp = std::shared_ptr<const IconBitmap>(ticket, &ticket->image);
+    EnforceSnapshotMemoryQuota(hwnd);
+}
+
 GenieMinimizeOverlay::~GenieMinimizeOverlay() {
     StopAnimation();
-    RestoreNativeMinimizeTransition();
+    RestoreAllNativeMinimizeTransitionsNow();
+    Launcher::SetDwmDestroyObserver(nullptr);
     ReleaseGpuTargets();
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerGenieIdleTrim);
         KillTimer(m_hwnd, kTimerGenieRestoreDwm);
+        KillTimer(m_hwnd, kTimerGenieWatchdog);
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
+    }
+}
+
+void GenieMinimizeOverlay::SetDockPosition(const std::wstring& dockPosition) {
+    m_dockVertical = (dockPosition == L"left" || dockPosition == L"right");
+}
+
+void GenieMinimizeOverlay::EmergencyRestoreDwmTransitions() {
+    for (auto& slot : g_emergencyDwmHwnds) {
+        RestoreDwmSlot(slot, slot.hwnd.load(std::memory_order_acquire));
     }
 }
 
@@ -74,6 +291,7 @@ void GenieMinimizeOverlay::Initialize(HINSTANCE hInst, CompositionHost& host, Gr
     m_host = &host;
     m_gfx = &gfx;
     m_onWake = std::move(onWake);
+    Launcher::SetDwmDestroyObserver(&UntrackEmergencyDwmHwnd);
     QueryPerformanceFrequency(&m_qpcFreq);
 
     WNDCLASSEXW wc{};
@@ -210,6 +428,7 @@ void GenieMinimizeOverlay::ReleaseGpuTargets() {
     m_swapSurface = nullptr;
     m_msaaRtv = nullptr;
     m_msaaTex = nullptr;
+    m_directBackRtv = nullptr;
     m_swapChain = nullptr;
     m_msaaSamples = 1;
     m_rtW = 0;
@@ -222,7 +441,7 @@ bool GenieMinimizeOverlay::EnsureRenderTargets(int width, int height) {
         return false;
     }
     if (m_rtW == width && m_rtH == height && m_swapChain && m_swapSurface && m_swapBrush &&
-        (m_msaaSamples == 1 || (m_msaaTex && m_msaaRtv))) {
+        ((m_msaaSamples > 1 && m_msaaTex && m_msaaRtv) || (m_msaaSamples == 1 && m_directBackRtv))) {
         if (m_canvasVisual) m_canvasVisual.Brush(m_swapBrush);
         return true;
     }
@@ -236,6 +455,7 @@ bool GenieMinimizeOverlay::EnsureRenderTargets(int width, int height) {
     // 若仅包围盒尺寸变化，原地复用现有 DirectComposition SwapChain（ResizeBuffers 极快且免重建 SurfaceBrush）
     m_msaaRtv = nullptr;
     m_msaaTex = nullptr;
+    m_directBackRtv = nullptr;
     if (m_swapChain) {
         winrt::com_ptr<ID3D11DeviceContext> d3dCtx;
         d3d->GetImmediateContext(d3dCtx.put());
@@ -244,8 +464,14 @@ bool GenieMinimizeOverlay::EnsureRenderTargets(int width, int height) {
             d3dCtx->OMSetRenderTargets(1, &nullRtv, nullptr);
             d3dCtx->Flush();
         }
-        if (FAILED(m_swapChain->ResizeBuffers(3, static_cast<UINT>(width), static_cast<UINT>(height),
-                                              DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+        const HRESULT rzHr = m_swapChain->ResizeBuffers(3, static_cast<UINT>(width), static_cast<UINT>(height),
+                                                        DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        if (FAILED(rzHr)) {
+            if (rzHr == DXGI_ERROR_DEVICE_REMOVED || rzHr == DXGI_ERROR_DEVICE_RESET) {
+                OnDeviceLost();
+                if (m_onDeviceLost) m_onDeviceLost();
+                return false;
+            }
             ReleaseGpuTargets();
         }
     }
@@ -323,6 +549,13 @@ bool GenieMinimizeOverlay::EnsureRenderTargets(int width, int height) {
             m_msaaSamples = 1;
         }
     }
+    if (m_msaaSamples == 1 && m_swapChain) {
+        // 模块3 #1：非 MSAA 路径缓存背缓冲 RTV，避免 240Hz 下每秒重建销毁 240 个 RTV
+        winrt::com_ptr<ID3D11Texture2D> backBuf;
+        if (SUCCEEDED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuf.put()))) && backBuf) {
+            d3d->CreateRenderTargetView(backBuf.get(), nullptr, m_directBackRtv.put());
+        }
+    }
 
     m_rtW = width;
     m_rtH = height;
@@ -367,137 +600,191 @@ bool GenieMinimizeOverlay::UploadSourceTextureWithMips(const IconBitmap& bmp) {
 }
 
 void GenieMinimizeOverlay::SuppressNativeMinimizeTransition(HWND hwnd) {
-    if (m_hwnd) {
-        KillTimer(m_hwnd, kTimerGenieRestoreDwm);
+    const auto key = Launcher::CurrentWindowKey(hwnd);
+    if (!key) return;
+
+    // P0-10：多句柄到期队列管理：若此前已有活跃句柄但换成了新窗口，为旧窗口排入 280ms 延迟恢复而不是立刻打断保护期
+    if (m_activeDwmHwnd && m_activeDwmHwnd != hwnd) {
+        DeferRestoreNativeMinimizeTransition(m_activeDwmHwnd, 280);
     }
-    if (m_dwmTransitionHwnd == hwnd && hwnd && IsWindow(hwnd)) {
+    m_activeDwmHwnd = hwnd;
+
+    auto it = m_disabledDwmWindows.find(hwnd);
+    if (it != m_disabledDwmWindows.end() && !OwnsDwmTransition(hwnd)) {
+        UntrackEmergencyDwmHwnd(hwnd);
+        m_disabledDwmWindows.erase(it);
+        it = m_disabledDwmWindows.end();
+    }
+    if (it != m_disabledDwmWindows.end()) {
+        it->second = 0;  // 重新钉住直至本次动画结束
         return;
     }
-    RestoreNativeMinimizeTransition();
-    if (!hwnd || !IsWindow(hwnd)) return;
 
     DWORD selfPid = GetCurrentProcessId();
     DWORD winPid = 0;
     GetWindowThreadProcessId(hwnd, &winPid);
-    if (winPid == selfPid) return;
-
-    // 仅对已知跨进程改 DWM 过渡易卡死的 QQ/TIM（QQ NT 与老版 TXGuiFoundation）跳过 DWMWA_TRANSITIONS_FORCEDISABLED，
-    // 其余浏览器/微信/日常应用正常屏蔽 Windows 原生重影，确保神奇沙漏丝滑呈现！
     wchar_t cls[96]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+    if (winPid == selfPid && wcscmp(cls, L"MacDockSettingsWindow") != 0) return;
+    if (Launcher::IsElevatedWindow(hwnd)) return;
+
+    // 仅对已知跨进程改 DWM 过渡易卡死的 QQ/TIM/豆包跳过 DWMWA_TRANSITIONS_FORCEDISABLED，
+    // 其余浏览器/微信/日常应用与 MacDock 偏好设置窗正常屏蔽 Windows 原生重影，确保神奇沙漏丝滑呈现！
     if (wcscmp(cls, L"TXGuiFoundation") == 0) {
         return;
     }
     const std::wstring exeLow = Str::ToLower(workarea_logic::QueryProcessExeNameSafe(winPid));
-    if (exeLow == L"qq.exe" || exeLow == L"tim.exe") {
+    if (exeLow == L"qq.exe" || exeLow == L"tim.exe" || exeLow == L"doubao.exe") {
         return;
     }
 
-    BOOL alreadyDisabled = FALSE;
-    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
-                                        &alreadyDisabled, sizeof(alreadyDisabled))) &&
-        alreadyDisabled) {
-        return;
+    const bool handoff = hwnd == m_preSuppressedFgHwnd && OwnsDwmTransition(hwnd);
+    if (hwnd == m_preSuppressedFgHwnd) {
+        m_preSuppressedFgHwnd = nullptr;
+        if (!handoff) UntrackEmergencyDwmHwnd(hwnd);
     }
-
-    BOOL disable = TRUE;
-    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
-                                        &disable, sizeof(disable)))) {
-        m_dwmTransitionHwnd = hwnd;
+    if (!handoff) {
+        BOOL alreadyDisabled = FALSE;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                                            &alreadyDisabled, sizeof(alreadyDisabled))) &&
+            alreadyDisabled) return;
+        if (!DisableTrackedDwmTransition(key)) return;
+    }
+    m_disabledDwmWindows[hwnd] = 0;
+    if (!m_hwnd || !SetTimer(m_hwnd, kTimerGenieRestoreDwm, 80, nullptr)) {
+        RestoreTrackedDwmTransition(hwnd);
+        m_disabledDwmWindows.erase(hwnd);
+        m_activeDwmHwnd = nullptr;
     }
 }
 
-void GenieMinimizeOverlay::RestoreNativeMinimizeTransition() {
+void GenieMinimizeOverlay::RestoreAllNativeMinimizeTransitionsNow() {
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerGenieRestoreDwm);
     }
-    if (m_dwmTransitionHwnd && IsWindow(m_dwmTransitionHwnd)) {
-        BOOL disable = FALSE;
-        DwmSetWindowAttribute(m_dwmTransitionHwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
-                              &disable, sizeof(disable));
-    }
-    m_dwmTransitionHwnd = nullptr;
+    RestoreTrackedDwmTransition(m_preSuppressedFgHwnd);
+    m_preSuppressedFgHwnd = nullptr;
+    for (const auto& [hw, _] : m_disabledDwmWindows) RestoreTrackedDwmTransition(hw);
+    m_disabledDwmWindows.clear();
+    m_activeDwmHwnd = nullptr;
 }
 
-void GenieMinimizeOverlay::DeferRestoreNativeMinimizeTransition(UINT delayMs) {
-    if (!m_dwmTransitionHwnd || !IsWindow(m_dwmTransitionHwnd)) {
-        m_dwmTransitionHwnd = nullptr;
+void GenieMinimizeOverlay::PollExpiredDwmTransitionRestores() {
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = m_disabledDwmWindows.begin(); it != m_disabledDwmWindows.end();) {
+        const HWND hw = it->first;
+        const ULONGLONG deadline = it->second;
+        if (!OwnsDwmTransition(hw)) {
+            UntrackEmergencyDwmHwnd(hw);
+            if (m_activeDwmHwnd == hw) m_activeDwmHwnd = nullptr;
+            it = m_disabledDwmWindows.erase(it);
+        } else if (deadline != 0 && now >= deadline) {
+            RestoreTrackedDwmTransition(hw);
+            if (m_activeDwmHwnd == hw) m_activeDwmHwnd = nullptr;
+            it = m_disabledDwmWindows.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_disabledDwmWindows.empty() && m_hwnd) {
+        KillTimer(m_hwnd, kTimerGenieRestoreDwm);
+    }
+}
+
+void GenieMinimizeOverlay::DeferRestoreNativeMinimizeTransition(HWND hwnd, UINT delayMs) {
+    if (!hwnd) return;
+    auto it = m_disabledDwmWindows.find(hwnd);
+    if (it == m_disabledDwmWindows.end()) return;
+    if (!OwnsDwmTransition(hwnd)) {
+        UntrackEmergencyDwmHwnd(hwnd);
+        m_disabledDwmWindows.erase(it);
         return;
     }
-    if (m_hwnd && delayMs > 0) {
-        SetTimer(m_hwnd, kTimerGenieRestoreDwm, delayMs, nullptr);
-    } else {
-        RestoreNativeMinimizeTransition();
+    if (delayMs == 0 || !m_hwnd || !SetTimer(m_hwnd, kTimerGenieRestoreDwm, 80, nullptr)) {
+        RestoreTrackedDwmTransition(hwnd);
+        m_disabledDwmWindows.erase(it);
+        return;
     }
+    it->second = GetTickCount64() + static_cast<ULONGLONG>(delayMs);
 }
 
-IconBitmap GenieMinimizeOverlay::CaptureHwndFast(HWND hwnd, RECT& outRect, bool allowPrintWindowFallback) {
+IconBitmap GenieMinimizeOverlay::CaptureHwndFast(HWND hwnd, RECT& outRect, const PrintRequest* print,
+                                                 bool* outRoundedCorners, bool* outCanPrint) {
     IconBitmap bmp;
+    if (outCanPrint) *outCanPrint = false;
+    if (outRoundedCorners) *outRoundedCorners = false;
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return bmp;
 
     RECT wr{};
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
-        if (!GetWindowRect(hwnd, &wr)) return bmp;
-    }
+    if (!CurrentAnimationFrame(hwnd, wr) || (print && !print->Current(hwnd, wr))) return bmp;
     const int srcW = wr.right - wr.left;
     const int srcH = wr.bottom - wr.top;
     if (srcW < 40 || srcH < 40) return bmp;
     outRect = wr;
+    const bool isMaximized = (IsZoomed(hwnd) != FALSE);
+    if (outRoundedCorners) *outRoundedCorners = !isMaximized;
 
-    const float ratio = std::min(1.0f, static_cast<float>(kMaxCaptureSide) /
-                                           static_cast<float>(std::max(srcW, srcH)));
-    const int dstW = std::max(40, static_cast<int>(std::lround(srcW * ratio)));
-    const int dstH = std::max(30, static_cast<int>(std::lround(srcH * ratio)));
-
-    HDC hdcScreen = GetDC(nullptr);
-    if (!hdcScreen) return bmp;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = dstW;
-    bmi.bmiHeader.biHeight = -dstH;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP hbmDst = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!hbmDst || !bits) {
-        ReleaseDC(nullptr, hdcScreen);
-        return bmp;
+    // 模块3 #2：若前台窗口部分出屏，按与虚拟桌面交集后的 capW×capH 计算 dstW×dstH，彻底避免出屏窗口强行拉伸畸变！
+    const auto inFront = [&] {
+        const HWND fg = GetForegroundWindow();
+        return fg == hwnd || (fg && GetAncestor(fg, GA_ROOTOWNER) == hwnd);
+    };
+    int capL = wr.left, capT = wr.top, capR = wr.right, capB = wr.bottom;
+    bool useScreenBitBlt = false;
+    if (!print) {
+        if (!inFront()) {
+            if (outCanPrint) *outCanPrint = true;
+            return bmp;
+        }
+        const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int64_t vRight = static_cast<int64_t>(vLeft) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int64_t vBottom = static_cast<int64_t>(vTop) + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        capL = std::max<int>(wr.left, vLeft);
+        capT = std::max<int>(wr.top, vTop);
+        if (vRight <= vLeft || vBottom <= vTop) return bmp;
+        capR = static_cast<int>(std::min<int64_t>(wr.right, vRight));
+        capB = static_cast<int>(std::min<int64_t>(wr.bottom, vBottom));
+        if (!genie_geometry::ValidFrame(RECT{capL, capT, capR, capB})) return bmp;
+        useScreenBitBlt = true;
     }
+    const int effSrcW = useScreenBitBlt ? (capR - capL) : srcW;
+    const int effSrcH = useScreenBitBlt ? (capB - capT) : srcH;
+    const float ratio = std::min(1.0f, static_cast<float>(kMaxCaptureSide) /
+                                           static_cast<float>(std::max(effSrcW, effSrcH)));
+    const int dstW = std::max(40, static_cast<int>(std::lround(effSrcW * ratio)));
+    const int dstH = std::max(30, static_cast<int>(std::lround(effSrcH * ratio)));
 
-    HDC hdcDst = CreateCompatibleDC(hdcScreen);
-    HGDIOBJ oldDst = SelectObject(hdcDst, hbmDst);
-    // 关键性能修复：严禁在主 UI 线程对 2K/4K 桌面 DC 调用 HALFTONE（会触发整屏显存 CPU 回读与软件双三次插值，阻塞主线程 70~180ms！）；
-    // 统一采用极速 COLORONCOLOR 硬件位块缩放（<2ms），再由 D3D11 8x 各向异性纹理采样器完成丝滑抗锯齿过滤！
+    using Source = genie_capture::ScreenDC::Source;
+    const genie_capture::ScreenDC screen(print ? Source::Memory : Source::Screen);
+    const HDC hdcScreen = screen.get();
+    const genie_capture::Surface destination(hdcScreen, dstW, dstH);
+    const HDC hdcDst = destination.get();
+    const void* bits = destination.bits();
+    if (!hdcDst || !bits) return bmp;
     SetStretchBltMode(hdcDst, COLORONCOLOR);
     SetBrushOrgEx(hdcDst, 0, 0, nullptr);
 
     bool ok = false;
-    const HWND fg = GetForegroundWindow();
-    const bool isUnobscuredForeground = (fg == hwnd) || (GetAncestor(fg, GA_ROOTOWNER) == hwnd);
-    if (isUnobscuredForeground) {
-        const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int vRight = vLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        const int vBottom = vTop + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        // 问题 2 修复：窗口拖出屏幕边缘 >16px 时改为与虚拟桌面求交裁剪捕获，绝不再整窗拒捕跳过漏斗！
-        const int capL = std::max<int>(wr.left, vLeft);
-        const int capT = std::max<int>(wr.top, vTop);
-        const int capR = std::min<int>(wr.right, vRight);
-        const int capB = std::min<int>(wr.bottom, vBottom);
+    if (useScreenBitBlt) {
+        if (!inFront()) return bmp;
         const int capW = capR - capL;
         const int capH = capB - capT;
-        if (capW >= 40 && capH >= 30) {
-            if (dstW == capW && dstH == capH) {
-                ok = BitBlt(hdcDst, 0, 0, dstW, dstH, hdcScreen, capL, capT, SRCCOPY) != FALSE;
-            } else {
-                ok = StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcScreen, capL, capT, capW, capH, SRCCOPY) != FALSE;
+        if (dstW == capW && dstH == capH) {
+            ok = BitBlt(hdcDst, 0, 0, dstW, dstH, hdcScreen, capL, capT, SRCCOPY | CAPTUREBLT) != FALSE;
+        } else if (!genie_capture::FitsScratch(capW, capH)) {
+            // Scale very large spans directly. Never allocate a full virtual desktop bitmap.
+            ok = StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcScreen, capL, capT, capW, capH,
+                            SRCCOPY | CAPTUREBLT) != FALSE;
+        } else {
+            const genie_capture::Surface temp(hdcScreen, capW, capH, genie_capture::Format::Compatible);
+            const HDC hdcTmp = temp.get();
+            if (hdcTmp && BitBlt(hdcTmp, 0, 0, capW, capH, hdcScreen, capL, capT, SRCCOPY | CAPTUREBLT)) {
+                ok = StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcTmp, 0, 0, capW, capH, SRCCOPY) != FALSE;
             }
-            if (ok) {
-                outRect = {capL, capT, capR, capB};
-            }
+        }
+        if (ok) {
+            outRect = {capL, capT, capR, capB};
         }
     }
 
@@ -505,50 +792,48 @@ IconBitmap GenieMinimizeOverlay::CaptureHwndFast(HWND hwnd, RECT& outRect, bool 
     // 跨进程同步调用 PrintWindow(PW_RENDERFULLCONTENT)！该调用会冲刷重定向目标 GPU SwapChain，
     // 不仅经常抓出全黑帧导致点击任务栏图标瞬间闪黑屏，还会直接诱发 Chromium GPU 进程或 Qt 渲染器崩溃闪退！
     wchar_t capCls[96]{};
-    GetClassNameW(hwnd, capCls, ARRAYSIZE(capCls));
+    const bool knownClass = GetClassNameW(hwnd, capCls, ARRAYSIZE(capCls)) > 0;
     const bool isGpuUnsafeForPrintWindow =
         (wcscmp(capCls, L"Chrome_WidgetWin_1") == 0) ||
         (wcscmp(capCls, L"Chrome_WidgetWin_0") == 0) ||
         (wcscmp(capCls, L"TXGuiFoundation") == 0) ||
         (wcscmp(capCls, L"ApplicationFrameWindow") == 0) ||
         (wcscmp(capCls, L"mmui::MainWindow") == 0) ||
+        (wcscmp(capCls, L"OpusApp") == 0) || (wcscmp(capCls, L"XLMAIN") == 0) ||
+        (wcscmp(capCls, L"PPTFrameClass") == 0) ||
         (wcsncmp(capCls, L"Qt", 2) == 0) ||
         (wcsncmp(capCls, L"KSO", 3) == 0) ||
         (wcsstr(capCls, L"WPS") != nullptr) ||
         (wcsstr(capCls, L"CefBrowser") != nullptr);
 
     // 非前台或前台被临时菜单遮挡时，仅对传统 GDI/Win32 窗口使用 PrintWindow(PW_RENDERFULLCONTENT) 离屏补拍！
-    if (!ok && allowPrintWindowFallback && !isGpuUnsafeForPrintWindow && !IsHungAppWindow(hwnd)) {
-        BITMAPINFO fullBmi{};
-        fullBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        fullBmi.bmiHeader.biWidth = srcW;
-        fullBmi.bmiHeader.biHeight = -srcH;
-        fullBmi.bmiHeader.biPlanes = 1;
-        fullBmi.bmiHeader.biBitCount = 32;
-        fullBmi.bmiHeader.biCompression = BI_RGB;
-        void* fullBits = nullptr;
-        HBITMAP hbmFull = CreateDIBSection(hdcScreen, &fullBmi, DIB_RGB_COLORS, &fullBits, nullptr, 0);
-        if (hbmFull && fullBits) {
-            HDC hdcFull = CreateCompatibleDC(hdcScreen);
-            HGDIOBJ oldFull = SelectObject(hdcFull, hbmFull);
-            if (PrintWindow(hwnd, hdcFull, PW_RENDERFULLCONTENT) != FALSE) {
-                if (dstW == srcW && dstH == srcH) {
-                    ok = BitBlt(hdcDst, 0, 0, dstW, dstH, hdcFull, 0, 0, SRCCOPY) != FALSE;
-                } else {
-                    ok = StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcFull, 0, 0, srcW, srcH, SRCCOPY) != FALSE;
-                }
+    if (print && knownClass && !isGpuUnsafeForPrintWindow && !IsHungAppWindow(hwnd)) {
+        const genie_capture::Surface full(hdcScreen, srcW, srcH);
+        const HDC hdcFull = full.get();
+        if (hdcFull && print->Current(hwnd, wr) && !IsIconic(hwnd) &&
+            PrintWindow(hwnd, hdcFull, PW_RENDERFULLCONTENT) && print->Current(hwnd, wr)) {
+            if (dstW == srcW && dstH == srcH) {
+                ok = BitBlt(hdcDst, 0, 0, dstW, dstH, hdcFull, 0, 0, SRCCOPY) != FALSE;
+            } else {
+                ok = StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcFull, 0, 0, srcW, srcH, SRCCOPY) != FALSE;
             }
-            SelectObject(hdcFull, oldFull);
-            DeleteDC(hdcFull);
-            DeleteObject(hbmFull);
         }
     }
 
-    // 二次黑帧防线：过滤捕获到全黑帧（RGB 几乎全 0），避免将全黑纹理贴成顶层黑屏遮罩
-    if (ok && bits) {
+    // Defer only a genuine failed copy, not a black-frame rejection, stale
+    // foreground, or resource failure that formerly would not print anything.
+    if (!ok && !print && outCanPrint) *outCanPrint = true;
+    if (!ok || !GdiFlush() || (!print && !inFront())) return bmp;
+
+    // 二次黑帧防线：过滤捕获到全黑帧（RGB 几乎全 0），但豁免纯黑背景终端（CMD / PowerShell / Windows Terminal）并兼查标题栏行防误杀
+    const bool isTerminalWindow =
+        (wcscmp(capCls, L"ConsoleWindowClass") == 0) ||
+        (wcscmp(capCls, L"CASCADIA_HOSTING_WINDOW_CLASS") == 0) ||
+        (wcscmp(capCls, L"PseudoConsoleWindow") == 0);
+    if (!isTerminalWindow) {
         const auto* px = reinterpret_cast<const uint8_t*>(bits);
         const size_t totalPx = static_cast<size_t>(dstW) * dstH;
-        const size_t step = std::max<size_t>(1, totalPx / 256);
+        const size_t step = std::max<size_t>(1, totalPx / 512);
         size_t nonBlack = 0;
         for (size_t i = 0; i < totalPx; i += step) {
             const uint8_t b = px[i * 4 + 0];
@@ -559,22 +844,27 @@ IconBitmap GenieMinimizeOverlay::CaptureHwndFast(HWND hwnd, RECT& outRect, bool 
                 if (nonBlack >= 4) break;
             }
         }
-        if (nonBlack < 4) {
-            ok = false;
+        // 额外抽检顶部标题栏带（如纯黑 IDE/暗色窗标题栏），避免稀疏步长漏扫
+        if (nonBlack < 4 && dstH > 16) {
+            const int titleRow = std::min(12, dstH - 1);
+            const int colStep = std::max(1, dstW / 32);
+            for (int x = 0; x < dstW && nonBlack < 4; x += colStep) {
+                const size_t idx = (static_cast<size_t>(titleRow) * dstW + x) * 4;
+                if (px[idx] > 6 || px[idx + 1] > 6 || px[idx + 2] > 6) ++nonBlack;
+            }
         }
+        if (nonBlack < 4) return bmp;
     }
 
-    if (ok) {
-        bmp.width = dstW;
-        bmp.height = dstH;
+    try {
         bmp.bgra.resize(static_cast<size_t>(dstW) * dstH * 4);
-        std::memcpy(bmp.bgra.data(), bits, bmp.bgra.size());
+    } catch (const std::bad_alloc&) {
+        // Leave the original cache/synthesized animation fallback available.
+        return {};
     }
-
-    SelectObject(hdcDst, oldDst);
-    DeleteObject(hbmDst);
-    DeleteDC(hdcDst);
-    ReleaseDC(nullptr, hdcScreen);
+    bmp.width = dstW;
+    bmp.height = dstH;
+    std::memcpy(bmp.bgra.data(), bits, bmp.bgra.size());
     return bmp;
 }
 
@@ -584,7 +874,11 @@ IconBitmap GenieMinimizeOverlay::SynthesizeFallbackSnap(int width, int height) {
     const int h = std::clamp(height, 160, 320);
     bmp.width = w;
     bmp.height = h;
-    bmp.bgra.resize(static_cast<size_t>(w) * h * 4);
+    try {
+        bmp.bgra.resize(static_cast<size_t>(w) * h * 4);
+    } catch (const std::bad_alloc&) {
+        return {};  // no usable substitute image, fall back to the caller's native path
+    }
     for (int y = 0; y < h; ++y) {
         const float fy = static_cast<float>(y) / static_cast<float>(std::max(1, h - 1));
         const bool titleBar = (y < 28);
@@ -606,22 +900,103 @@ IconBitmap GenieMinimizeOverlay::SynthesizeFallbackSnap(int width, int height) {
     return bmp;
 }
 
+void GenieMinimizeOverlay::UpdatePreSuppressedForegroundWindow(HWND fgHwnd, bool enableGenie) {
+    if (!enableGenie) m_pendingPrint.reset();
+    auto releaseCurrentPreSuppressed = [&]() {
+        if (!m_preSuppressedFgHwnd) return;
+        const HWND oldHw = m_preSuppressedFgHwnd;
+        m_preSuppressedFgHwnd = nullptr;
+        if (m_disabledDwmWindows.find(oldHw) == m_disabledDwmWindows.end()) {
+            RestoreTrackedDwmTransition(oldHw);
+        }
+    };
+
+    if (!enableGenie || !fgHwnd || !IsWindow(fgHwnd) || !IsWindowVisible(fgHwnd) || IsIconic(fgHwnd)) {
+        releaseCurrentPreSuppressed();
+        return;
+    }
+    if (fgHwnd == m_preSuppressedFgHwnd && OwnsDwmTransition(fgHwnd)) {
+        return;
+    }
+
+    releaseCurrentPreSuppressed();
+
+    if (auto it = m_disabledDwmWindows.find(fgHwnd); it != m_disabledDwmWindows.end()) {
+        if (OwnsDwmTransition(fgHwnd)) return;
+        UntrackEmergencyDwmHwnd(fgHwnd);
+        m_disabledDwmWindows.erase(it);
+    }
+    const auto key = Launcher::CurrentWindowKey(fgHwnd);
+    if (!key) return;
+    if (IsHungAppWindow(fgHwnd) || Launcher::IsElevatedWindow(fgHwnd)) {
+        return;
+    }
+
+    wchar_t cls[96]{};
+    if (GetClassNameW(fgHwnd, cls, ARRAYSIZE(cls)) == 0) return;
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"#32768") == 0 || wcscmp(cls, L"TXGuiFoundation") == 0 ||
+        game_logic::IsKnownGameWindowClass(cls)) {
+        return;
+    }
+
+    DWORD winPid = 0;
+    GetWindowThreadProcessId(fgHwnd, &winPid);
+    if (winPid == GetCurrentProcessId()) {
+        if (wcscmp(cls, L"MacDockSettingsWindow") != 0) return;
+    }
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(fgHwnd, GWL_EXSTYLE);
+    if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return;
+    const LONG_PTR style = GetWindowLongPtrW(fgHwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0) return;
+    const bool canMinimize =
+        ((style & (WS_MINIMIZEBOX | WS_SYSMENU | WS_CAPTION | WS_THICKFRAME)) != 0) ||
+        (wcscmp(cls, L"Chrome_WidgetWin_1") == 0) ||
+        (wcscmp(cls, L"MacDockSettingsWindow") == 0);
+    if (!canMinimize) return;
+    RECT frame{};
+    if (!CurrentAnimationFrame(fgHwnd, frame)) return;
+
+    const std::wstring exeLow = Str::ToLower(workarea_logic::QueryProcessExeNameSafe(winPid));
+    if (exeLow == L"qq.exe" || exeLow == L"tim.exe" || exeLow == L"doubao.exe") {
+        return;
+    }
+    const CompatDecision compat = CompatRules::Evaluate(exeLow, cls);
+    if (compat.bypassGenieMinimize) {
+        return;
+    }
+
+    BOOL alreadyDisabled = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(fgHwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                                        &alreadyDisabled, sizeof(alreadyDisabled))) &&
+        alreadyDisabled) {
+        return;  // 尊重第三方应用自行禁用 DWM 动画的原始属性，绝不擅自接管或还原为 FALSE
+    }
+
+    if (DisableTrackedDwmTransition(key)) m_preSuppressedFgHwnd = fgHwnd;
+}
+
 void GenieMinimizeOverlay::CacheWindowSnapshot(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || m_active) return;
 
+    const auto key = Launcher::CurrentWindowKey(hwnd);
+    if (!key) return;
     // 窗口已正常处于桌面可见态：立即释放其旧最小化备份纹理，降低常驻内存占用
     m_minimizedSnaps.erase(hwnd);
 
     const ULONGLONG now = GetTickCount64();
-    if (hwnd == m_suppressExternalMinHwnd && (now - m_suppressExternalMinTickMs) < 550) return;
+    if (activation_policy::Same(m_suppressExternalMinKey, key) && (now - m_suppressExternalMinTickMs) < 550) return;
 
     RECT curWr{};
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &curWr, sizeof(curWr)))) {
-        if (!GetWindowRect(hwnd, &curWr)) return;
+    if (!CurrentAnimationFrame(hwnd, curWr)) {
+        m_cache.erase(hwnd);
+        return;
     }
 
     auto it = m_cache.find(hwnd);
-    if (it != m_cache.end() && !it->second.bmp.Empty()) {
+    if (it != m_cache.end() && activation_policy::Same(it->second.key, key) && it->second.bmp && !it->second.bmp->Empty()) {
         const bool sameBounds =
             (std::abs(curWr.left - it->second.lastRect.left) <= 4 &&
              std::abs(curWr.top - it->second.lastRect.top) <= 4 &&
@@ -634,10 +1009,13 @@ void GenieMinimizeOverlay::CacheWindowSnapshot(HWND hwnd) {
     }
 
     RECT wr{};
-    IconBitmap snap = CaptureHwndFast(hwnd, wr, false);
-    if (snap.Empty()) return;
+    bool rounded = true;
+    IconBitmap snap = CaptureHwndFast(hwnd, wr, nullptr, &rounded);
+    if (snap.Empty() || !activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd))) return;
 
-    m_cache[hwnd] = CachedSnap{std::move(snap), wr, now};
+    auto shared = ShareGenieSnapshot(std::move(snap));
+    if (!shared) return;
+    m_cache[hwnd] = CachedSnap{std::move(shared), wr, now, rounded, key};
 
     for (auto cur = m_cache.begin(); cur != m_cache.end();) {
         if (!IsWindow(cur->first) || (cur->first != hwnd && now - cur->second.tickMs > 45000)) {
@@ -648,14 +1026,52 @@ void GenieMinimizeOverlay::CacheWindowSnapshot(HWND hwnd) {
     }
     while (m_cache.size() > 6) {
         auto oldest = m_cache.begin();
-        for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
-            if (it->second.tickMs < oldest->second.tickMs) oldest = it;
+        for (auto curIt = m_cache.begin(); curIt != m_cache.end(); ++curIt) {
+            if (curIt->second.tickMs < oldest->second.tickMs) oldest = curIt;
         }
         m_cache.erase(oldest);
+    }
+    EnforceSnapshotMemoryQuota(hwnd);
+}
+
+void GenieMinimizeOverlay::EnforceSnapshotMemoryQuota(HWND protectedHwnd) {
+    auto calcBytes = [&]() -> size_t {
+        size_t total = 0;
+        for (const auto& [_, s] : m_cache) {
+            if (s.bmp) total += s.bmp->bgra.size();
+        }
+        for (const auto& [_, s] : m_minimizedSnaps) {
+            if (s.bmp) total += s.bmp->bgra.size();
+        }
+        return total;
+    };
+    while (calcBytes() > kMaxTotalSnapBytes) {
+        // 优先淘汰未受保护的最老 m_cache，再淘汰最老 m_minimizedSnaps
+        auto oldCache = m_cache.end();
+        for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+            if (it->first == protectedHwnd) continue;
+            if (oldCache == m_cache.end() || it->second.tickMs < oldCache->second.tickMs) oldCache = it;
+        }
+        if (oldCache != m_cache.end()) {
+            m_cache.erase(oldCache);
+            continue;
+        }
+        auto oldMin = m_minimizedSnaps.end();
+        for (auto it = m_minimizedSnaps.begin(); it != m_minimizedSnaps.end(); ++it) {
+            if (it->first == protectedHwnd) continue;
+            if (oldMin == m_minimizedSnaps.end() || it->second.tickMs < oldMin->second.tickMs) oldMin = it;
+        }
+        if (oldMin != m_minimizedSnaps.end()) {
+            m_minimizedSnaps.erase(oldMin);
+            continue;
+        }
+        break;
     }
 }
 
 float GenieMinimizeOverlay::ClampDurationSec(float seconds) {
+    // P1-4：遵循系统「减弱动态效果 (Reduce Motion)」无障碍设置，降级为 0.20s 轻淡出
+    if (mac_hig::a11y::ReducedMotion()) return 0.20f;
     if (!std::isfinite(seconds)) return 0.52f;
     return mathx::Clamp(seconds, 0.20f, 1.20f);
 }
@@ -670,23 +1086,22 @@ void GenieMinimizeOverlay::SetDurationSec(float seconds) {
 }
 
 bool GenieMinimizeOverlay::WasRecentlyRestoredByGenie(HWND hwnd) const {
-    if (!hwnd || hwnd != m_lastRestoredHwnd) return false;
+    if (!activation_policy::Same(m_lastRestoredKey, Launcher::CurrentWindowKey(hwnd))) return false;
     return (GetTickCount64() - m_lastRestoredTickMs) < 1200;
 }
 
 HMONITOR GenieMinimizeOverlay::SavedMonitorForHwnd(HWND hwnd) const {
     if (!hwnd) return nullptr;
-    if (auto it = m_minimizedSnaps.find(hwnd); it != m_minimizedSnaps.end()) {
-        return it->second.monitor;
+    if (auto it = m_minimizedSnaps.find(hwnd); it != m_minimizedSnaps.end() &&
+        activation_policy::Same(it->second.key, Launcher::CurrentWindowKey(hwnd))) {
+        MONITORINFO info{sizeof(info)};
+        if (it->second.monitor && GetMonitorInfoW(it->second.monitor, &info)) return it->second.monitor;
     }
     return nullptr;
 }
 
 void GenieMinimizeOverlay::OnDeviceLost() {
-    // 若设备重置发生在反向恢复动画期间，确保目标窗口立即激活不丢失
-    if (m_active && m_reverse && !m_waitingRestoreCommit && m_restoreTargetHwnd && IsWindow(m_restoreTargetHwnd)) {
-        Launcher::ActivateWindow(m_restoreTargetHwnd);
-    }
+    // A reset is not a new activation request. The first frame owns that request.
     StopAnimation();
     ReleaseGpuTargets();
     m_boundD3D = nullptr;
@@ -707,15 +1122,24 @@ RECT GenieMinimizeOverlay::ResolveRestoreTargetRect(HWND hwnd, const RECT& fallb
 
     WINDOWPLACEMENT wp{sizeof(wp)};
     if (GetWindowPlacement(hwnd, &wp)) {
-        HMONITOR mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
-        if (!mon) mon = fallbackMon ? fallbackMon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        // 模块3 #3：WINDOWPLACEMENT::rcNormalPosition 是相对主屏工作区原点的坐标，必须先转换为屏幕坐标再传 MonitorFromRect！
+        RECT normalScreenRc = wp.rcNormalPosition;
+        HMONITOR primaryMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO primaryMi{sizeof(primaryMi)};
+        if (primaryMon && GetMonitorInfoW(primaryMon, &primaryMi)) {
+            const int pOffX = primaryMi.rcWork.left - primaryMi.rcMonitor.left;
+            const int pOffY = primaryMi.rcWork.top - primaryMi.rcMonitor.top;
+            OffsetRect(&normalScreenRc, pOffX, pOffY);
+        }
+        HMONITOR mon = MonitorFromRect(&normalScreenRc, MONITOR_DEFAULTTONEAREST);
+        if (!mon) mon = fallbackMon ? fallbackMon : primaryMon;
         MONITORINFO mi{sizeof(mi)};
         if (GetMonitorInfoW(mon, &mi)) {
             if ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0 || wp.showCmd == SW_SHOWMAXIMIZED) {
+                MONITORINFO fbMi{sizeof(fbMi)};
+                if (fallbackMon && GetMonitorInfoW(fallbackMon, &fbMi)) return fbMi.rcWork;
                 return mi.rcWork;
             }
-            // 非最大化窗口优先使用最小化前精确记录的 DWMWA_EXTENDED_FRAME_BOUNDS 可视矩形（不含 Win11 两侧/底部 7px 隐形缩放边框），
-            // 彻底消除 wp.rcNormalPosition 比真实可见框宽 14px 引发的终帧跳缩抖动！
             const int fbW = fallbackRect.right - fallbackRect.left;
             const int fbH = fallbackRect.bottom - fallbackRect.top;
             if (fbW >= 120 && fbH >= 90) {
@@ -724,26 +1148,23 @@ RECT GenieMinimizeOverlay::ResolveRestoreTargetRect(HWND hwnd, const RECT& fallb
                     return fallbackRect;
                 }
             }
-            const int nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
-            const int nh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+            const int nw = normalScreenRc.right - normalScreenRc.left;
+            const int nh = normalScreenRc.bottom - normalScreenRc.top;
             if (nw >= 120 && nh >= 90) {
-                // WINDOWPLACEMENT::rcNormalPosition 为工作区坐标，需叠加工作区相对屏幕偏移
-                const int offX = mi.rcWork.left - mi.rcMonitor.left;
-                const int offY = mi.rcWork.top - mi.rcMonitor.top;
-                out = {wp.rcNormalPosition.left + offX, wp.rcNormalPosition.top + offY,
-                       wp.rcNormalPosition.right + offX, wp.rcNormalPosition.bottom + offY};
-                return out;
+                return normalScreenRc;
             }
         }
     }
     return out;
 }
 
-void GenieMinimizeOverlay::SaveMinimizedSnapshot(HWND hwnd, const IconBitmap& bmp, const RECT& screenRect,
-                                                 int dockX, int dockY, HMONITOR monitor) {
-    if (!hwnd || bmp.Empty()) return;
+void GenieMinimizeOverlay::SaveMinimizedSnapshot(HWND hwnd, activation_policy::WindowKey key,
+                                                 std::shared_ptr<const IconBitmap> bmp, const RECT& screenRect,
+                                                 int dockX, int dockY, HMONITOR monitor, bool roundedCorners) {
+    if (!activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd)) || !bmp || bmp->Empty() ||
+        !genie_geometry::ValidFrame(screenRect)) return;
     const ULONGLONG now = GetTickCount64();
-    m_minimizedSnaps[hwnd] = MinimizedSnap{bmp, screenRect, dockX, dockY, monitor, now};
+    m_minimizedSnaps[hwnd] = MinimizedSnap{std::move(bmp), screenRect, dockX, dockY, monitor, now, roundedCorners, key};
 
     for (auto it = m_minimizedSnaps.begin(); it != m_minimizedSnaps.end();) {
         if (!IsWindow(it->first) || (it->first != hwnd && !IsIconic(it->first) && now - it->second.tickMs > 5000)) {
@@ -759,178 +1180,230 @@ void GenieMinimizeOverlay::SaveMinimizedSnapshot(HWND hwnd, const IconBitmap& bm
         }
         m_minimizedSnaps.erase(oldest);
     }
+    EnforceSnapshotMemoryQuota(hwnd);
 }
 
 bool GenieMinimizeOverlay::MinimizeWindowWithGenie(HWND hwnd, int targetScreenX, int targetScreenY,
                                                    HMONITOR monitor) {
     if (!m_hwnd || !m_host || !m_gfx || !hwnd || !IsWindow(hwnd)) return false;
-    if (m_active && !m_reverse && m_lastAnimatedHwnd == hwnd) return true;
+    const auto key = Launcher::CurrentWindowKey(hwnd);
+    if (!key) return true;  // Do not issue a native fallback for an unidentifiable handle.
+    const auto current = [&] { return activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd)); };
+    if (m_active && !m_reverse && activation_policy::Same(m_lastAnimatedKey, key)) return true;
 
     RECT wr{};
-    IconBitmap snap = CaptureHwndFast(hwnd, wr, true);
-    if (snap.Empty()) {
+    if (!CurrentAnimationFrame(hwnd, wr)) {
+        LOG(L"GenieMinimize skip: invalid frame hwnd=0x%IX", reinterpret_cast<uintptr_t>(hwnd));
+        return !current();
+    }
+    bool rounded = true;
+    std::shared_ptr<const IconBitmap> snap;
+    bool canPrint = false;
+    IconBitmap fresh = CaptureHwndFast(hwnd, wr, nullptr, &rounded, &canPrint);
+    snap = ShareGenieSnapshot(std::move(fresh));
+    if (snap) {
+        m_cache.erase(hwnd);
+    } else {
         auto it = m_cache.find(hwnd);
-        if (it != m_cache.end() && !it->second.bmp.Empty()) {
+        if (it != m_cache.end() && activation_policy::Same(it->second.key, key) && it->second.bmp && !it->second.bmp->Empty()) {
             snap = std::move(it->second.bmp);
             wr = it->second.lastRect;
+            rounded = it->second.roundedCorners;
             m_cache.erase(it);
         }
-    } else {
-        m_cache.erase(hwnd);
     }
 
-    if (snap.Empty()) {
-        if (!GetWindowRect(hwnd, &wr) || (wr.right - wr.left) < 40 || (wr.bottom - wr.top) < 30) {
-            return false;
-        }
-        snap = SynthesizeFallbackSnap(wr.right - wr.left, wr.bottom - wr.top);
+    const bool needPrint = !snap || snap->Empty();
+    if (needPrint) {
+        if (!CurrentAnimationFrame(hwnd, wr)) {
+        LOG(L"GenieMinimize skip: invalid frame hwnd=0x%IX", reinterpret_cast<uintptr_t>(hwnd));
+        return !current();
+    }
+        rounded = (IsZoomed(hwnd) == FALSE);
+        snap = ShareGenieSnapshot(SynthesizeFallbackSnap(wr.right - wr.left, wr.bottom - wr.top));
+        if (!snap) return !current();
     }
     const ULONGLONG now = GetTickCount64();
-    SaveMinimizedSnapshot(hwnd, snap, wr, targetScreenX, targetScreenY, monitor);
-    m_lastAnimatedHwnd = hwnd;
-    m_lastAnimatedTickMs = now;
-    // 仅一次性屏蔽本次自身 ShowWindowAsync(SW_MINIMIZE) 引发的外部 EVENT_SYSTEM_MINIMIZESTART 回声
-    m_suppressExternalMinHwnd = hwnd;
-    m_suppressExternalMinTickMs = now;
-    return StartAnimation(std::move(snap), wr, targetScreenX, targetScreenY, monitor, hwnd, false, nullptr);
+    if (!current()) return true;  // superseded
+    SaveMinimizedSnapshot(hwnd, key, snap, wr, targetScreenX, targetScreenY, monitor, rounded);
+    auto pending = needPrint && canPrint ? QueuePrintFallback(key, wr, snap) : nullptr;
+    const bool started = StartAnimation(std::move(snap), wr, targetScreenX, targetScreenY, monitor,
+                                         key, false, nullptr, rounded);
+    if (!current()) return true;  // even failure must not send a fallback to a recycled handle
+    if (started && m_active) {
+        m_pendingPrint = std::move(pending);
+        m_lastAnimatedKey = key;
+        m_lastAnimatedTickMs = now;
+        m_suppressExternalMinKey = key;
+        m_suppressExternalMinTickMs = now;
+    }
+    return started;
 }
 
 bool GenieMinimizeOverlay::PlayGenieForMinimizedHwnd(HWND hwnd, int targetScreenX, int targetScreenY,
                                                      HMONITOR monitor) {
     if (!m_hwnd || !m_host || !m_gfx || !hwnd) return false;
+    if (Launcher::IsElevatedWindow(hwnd)) return false;
+    const auto key = Launcher::CurrentWindowKey(hwnd);
+    if (!key) return false;
 
     const ULONGLONG now = GetTickCount64();
-    // 精确消耗由 MinimizeWindowWithGenie 自发产生的外部最小化事件（绝不误杀后续恢复后的再次最小化！）
-    if (hwnd == m_suppressExternalMinHwnd && (now - m_suppressExternalMinTickMs) < 550) {
-        m_suppressExternalMinHwnd = nullptr;
+    if (activation_policy::Same(m_suppressExternalMinKey, key) && (now - m_suppressExternalMinTickMs) < 550) {
+        m_suppressExternalMinKey = {};
         return false;
     }
 
     auto it = m_cache.find(hwnd);
-    const bool hasCache = (it != m_cache.end() && !it->second.bmp.Empty() && (now - it->second.tickMs) <= 180000);
-    IconBitmap snap;
+    const bool hasCache = (it != m_cache.end() && activation_policy::Same(it->second.key, key) &&
+                           it->second.bmp && !it->second.bmp->Empty() && (now - it->second.tickMs) <= 180000);
+    std::shared_ptr<const IconBitmap> snap;
     RECT lastRect{};
+    bool rounded = true;
+    bool needPrint = false;
     if (hasCache) {
         snap = std::move(it->second.bmp);
         lastRect = it->second.lastRect;
+        rounded = it->second.roundedCorners;
         m_cache.erase(it);
     } else {
-        snap = CaptureHwndFast(hwnd, lastRect, true);
-        if (snap.Empty()) {
-            // 外部点击窗口最小化按钮时，EVENT_SYSTEM_MINIMIZESTART 到达瞬间窗口可能已进入 IsIconic 状态，
-            // 通过 GetWindowPlacement 还原最小化前真实矩形并生成轻量化过渡帧，确保 100% 播放神奇沙漏吸入动画！
+        bool canPrint = false;
+        snap = ShareGenieSnapshot(CaptureHwndFast(hwnd, lastRect, nullptr, &rounded, &canPrint));
+        if (!snap) {
             lastRect = ResolveRestoreTargetRect(hwnd, lastRect, monitor);
+            if (!genie_geometry::ValidFrame(lastRect)) return false;
             const int rw = lastRect.right - lastRect.left;
             const int rh = lastRect.bottom - lastRect.top;
             if (rw < 60 || rh < 45) return false;
-            snap = SynthesizeFallbackSnap(rw, rh);
+            snap = ShareGenieSnapshot(SynthesizeFallbackSnap(rw, rh));
+            if (!snap) return false;
+            needPrint = canPrint;
         }
     }
 
-    // 即使当前正在播放另一个窗口动画，也必须抢救转存至 m_minimizedSnaps，保证之后恢复必有反向漏斗动画！
-    SaveMinimizedSnapshot(hwnd, snap, lastRect, targetScreenX, targetScreenY, monitor);
+    if (!activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd))) return false;
+    SaveMinimizedSnapshot(hwnd, key, snap, lastRect, targetScreenX, targetScreenY, monitor, rounded);
     if (m_active) return false;
 
-    m_lastAnimatedHwnd = hwnd;
+    auto pending = needPrint ? QueuePrintFallback(key, lastRect, snap) : nullptr;
+    if (!StartAnimation(std::move(snap), lastRect, targetScreenX, targetScreenY, monitor,
+                        {}, false, nullptr, rounded)) return false;
+    m_pendingPrint = std::move(pending);
+    m_lastAnimatedKey = key;
     m_lastAnimatedTickMs = now;
     SuppressNativeMinimizeTransition(hwnd);
-    return StartAnimation(std::move(snap), lastRect, targetScreenX, targetScreenY, monitor, nullptr, false, nullptr);
+    return true;
 }
 
 bool GenieMinimizeOverlay::RestoreWindowWithGenie(HWND hwnd, int srcDockX, int srcDockY, HMONITOR monitor) {
     if (!m_hwnd || !m_host || !m_gfx || !hwnd || !IsWindow(hwnd) || !IsIconic(hwnd)) return false;
-    // 防重入守卫：反向吐出期间二次点击同一最小化图标直接沿用当前动画，绝不打断重播！
-    if (m_active && m_reverse && m_restoreTargetHwnd == hwnd) return true;
+    if (Launcher::IsElevatedWindow(hwnd)) return false;
+    const auto key = Launcher::CurrentWindowKey(hwnd);
+    if (!key) return false;
+    if (m_active && m_reverse && activation_policy::Same(m_restoreKey, key)) return true;
+    if (m_pendingPrint && activation_policy::Same(m_pendingPrint->key, key)) AdoptReadyPrint();
+    else m_pendingPrint.reset();
 
-    IconBitmap snap;
+    std::shared_ptr<const IconBitmap> snap;
     RECT fallbackRect{};
     int effDockX = srcDockX;
     int effDockY = srcDockY;
     HMONITOR effMon = monitor;
+    bool rounded = true;
 
-    if (auto it = m_minimizedSnaps.find(hwnd); it != m_minimizedSnaps.end() && !it->second.bmp.Empty()) {
-        snap = it->second.bmp;
+    if (auto it = m_minimizedSnaps.find(hwnd);
+        it != m_minimizedSnaps.end() && activation_policy::Same(it->second.key, key) &&
+        it->second.bmp && !it->second.bmp->Empty()) {
+        snap = it->second.bmp;  // 零拷贝共享只读快照
         fallbackRect = it->second.screenRect;
+        rounded = it->second.roundedCorners;
         if (effDockX == 0 && effDockY == 0) {
             effDockX = it->second.dockX;
             effDockY = it->second.dockY;
         }
         if (!effMon) effMon = it->second.monitor;
-    } else if (auto cit = m_cache.find(hwnd); cit != m_cache.end() && !cit->second.bmp.Empty()) {
+    } else if (auto cit = m_cache.find(hwnd); cit != m_cache.end() && activation_policy::Same(cit->second.key, key) &&
+               cit->second.bmp && !cit->second.bmp->Empty()) {
         snap = cit->second.bmp;
         fallbackRect = cit->second.lastRect;
+        rounded = cit->second.roundedCorners;
     }
 
     const RECT targetRect = ResolveRestoreTargetRect(hwnd, fallbackRect, effMon);
-    if (targetRect.right - targetRect.left < 60 || targetRect.bottom - targetRect.top < 45) {
+    if (!genie_geometry::ValidFrame(targetRect) || targetRect.right - targetRect.left < 60 ||
+        targetRect.bottom - targetRect.top < 45) {
         return false;
     }
-    if (snap.Empty()) {
-        // 对 MacDock 启动前即处于最小化的窗口生成轻量化毛玻璃卡片，确保 100% 播放连续反向漏斗吐出！
-        snap = SynthesizeFallbackSnap(targetRect.right - targetRect.left, targetRect.bottom - targetRect.top);
+    if (!snap || snap->Empty()) {
+        return false;
     }
 
-    // 一旦开始恢复，立即解除旧的外部最小化屏蔽，使恢复后马上再最小化 100% 触发漏斗
-    if (m_suppressExternalMinHwnd == hwnd) m_suppressExternalMinHwnd = nullptr;
-    m_lastRestoredHwnd = hwnd;
+    // 必须在反向神奇沙漏完全展开 1:1 覆盖目标区域后再激活恢复真实窗口（t >= 1.0f），
+    // 严禁在 t = 0 提前调用 ActivateIfCurrent，否则真实窗口会先瞬间弹出/闪白并叠加原生 DWM 缩放，造成严重的“呼出动画出现两次”！
+    const auto intent = Launcher::BeginIntent();
+    if (!intent.validInput || !intent.foreground) return false;
+    const auto current = [&] {
+        return activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd)) &&
+               Launcher::IntentCurrent(intent, hwnd);
+    };
+    if (activation_policy::Same(m_suppressExternalMinKey, key)) m_suppressExternalMinKey = {};
+    if (!StartAnimation(std::move(snap), targetRect, effDockX, effDockY, effMon, {}, true, hwnd, rounded)) {
+        // Only a still-current click is eligible for DockWindow's native fallback.
+        return !current();
+    }
+    if (!current()) {
+        StopAnimation();
+        return true;
+    }
+    m_restoreKey = key;
+    m_restoreOrigin = intent.foreground;
+    m_restoreTargetMonitor = effMon;
+    m_lastRestoredKey = key;
     m_lastRestoredTickMs = GetTickCount64();
-    // 彻底修复谷歌浏览器/现代 GPU 窗口恢复播放两次动画（放大到最大再缩小放大抖动）：
-    // 必须在反向沙漏开始及交棒 SC_RESTORE 前统一设置 DWMWA_TRANSITIONS_FORCEDISABLED（内部仅跳过 QQ/TIM），
-    // 阻断 Windows 11 原生 ~250ms 缩放恢复动画叠加在沙漏终帧之后！
     SuppressNativeMinimizeTransition(hwnd);
-    return StartAnimation(std::move(snap), targetRect, effDockX, effDockY, effMon, nullptr, true, hwnd);
+    return true;
 }
 
-bool GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenRect, int targetScreenX,
-                                          int targetScreenY, HMONITOR monitor,
-                                          HWND hwndToMinimizeAfterCapture, bool reverse,
-                                          HWND hwndToRestoreOnFinish) {
-    // 安全打断：若前一个反向吐出动画尚未把旧目标窗口真正激活，先立即激活它，杜绝连点两个图标吞掉第一个恢复！
-    if (m_active && m_reverse && !m_waitingRestoreCommit && m_restoreTargetHwnd &&
-        m_restoreTargetHwnd != hwndToRestoreOnFinish && IsWindow(m_restoreTargetHwnd)) {
-        Launcher::ActivateWindow(m_restoreTargetHwnd);
-    }
-    const HWND preservedDwmHwnd = m_dwmTransitionHwnd;
-    m_dwmTransitionHwnd = nullptr;
-    StopAnimation();
-    m_dwmTransitionHwnd = preservedDwmHwnd;
-
-    // 跨屏联合包围盒：合并源窗口屏与目标 Dock 屏（裁切至虚拟桌面），避免副屏窗口吸入主屏 Dock 被裁切消失！
-    HMONITOR dstMon = monitor ? monitor : MonitorFromPoint(POINT{targetScreenX, targetScreenY},
-                                                           MONITOR_DEFAULTTONEAREST);
-    HMONITOR srcMon = MonitorFromRect(&srcScreenRect, MONITOR_DEFAULTTONEAREST);
+bool GenieMinimizeOverlay::StartAnimation(std::shared_ptr<const IconBitmap> bmp, const RECT& srcScreenRect,
+                                          int targetScreenX, int targetScreenY, HMONITOR monitor,
+                                          activation_policy::WindowKey minimizeKey, bool reverse,
+                                          HWND hwndToRestoreOnFinish, bool roundedCorners) {
+    const HWND hwndToMinimizeAfterCapture = reinterpret_cast<HWND>(minimizeKey.hwnd);
+    const auto ownsTarget = [&] {
+        return !hwndToMinimizeAfterCapture ||
+               activation_policy::Same(minimizeKey, Launcher::CurrentWindowKey(hwndToMinimizeAfterCapture));
+    };
+    if (!ownsTarget() || !bmp || bmp->Empty() || !genie_geometry::ValidFrame(srcScreenRect)) return false;
+    POINT destination{targetScreenX, targetScreenY};
+    const HMONITOR dstMon = monitor ? monitor : MonitorFromPoint(destination, MONITOR_DEFAULTTONEAREST);
+    const HMONITOR srcMon = MonitorFromRect(&srcScreenRect, MONITOR_DEFAULTTONULL);
     MONITORINFO miDst{sizeof(miDst)}, miSrc{sizeof(miSrc)};
-    GetMonitorInfoW(dstMon, &miDst);
-    RECT boundRc = miDst.rcMonitor;
-    if (srcMon && srcMon != dstMon && GetMonitorInfoW(srcMon, &miSrc)) {
-        boundRc.left = std::min(boundRc.left, miSrc.rcMonitor.left);
-        boundRc.top = std::min(boundRc.top, miSrc.rcMonitor.top);
-        boundRc.right = std::max(boundRc.right, miSrc.rcMonitor.right);
-        boundRc.bottom = std::max(boundRc.bottom, miSrc.rcMonitor.bottom);
+    if (dstMon && GetMonitorInfoW(dstMon, &miDst)) {
+        // 若 Dock 边缘坐标因高 DPI 四舍五入略微超出显示器边界（160px 内），夹紧至屏幕可见边缘，防止 BuildPlan 静默取消动画
+        if (destination.x >= miDst.rcMonitor.left - 160 && destination.x <= miDst.rcMonitor.right + 160 &&
+            destination.y >= miDst.rcMonitor.top - 160 && destination.y <= miDst.rcMonitor.bottom + 160) {
+            destination.x = std::clamp(destination.x, miDst.rcMonitor.left, miDst.rcMonitor.right - 1);
+            destination.y = std::clamp(destination.y, miDst.rcMonitor.top, miDst.rcMonitor.bottom - 1);
+            targetScreenX = destination.x;
+            targetScreenY = destination.y;
+        }
     }
-
-    constexpr int kPad = 20;
-    const int boxL = std::max(static_cast<int>(boundRc.left),
-                              std::min(static_cast<int>(srcScreenRect.left), targetScreenX - 48) - kPad);
-    const int boxT = std::max(static_cast<int>(boundRc.top),
-                              std::min(static_cast<int>(srcScreenRect.top), targetScreenY - 48) - kPad);
-    const int boxR = std::min(static_cast<int>(boundRc.right),
-                              std::max(static_cast<int>(srcScreenRect.right), targetScreenX + 48) + kPad);
-    const int boxB = std::min(static_cast<int>(boundRc.bottom),
-                              std::max(static_cast<int>(srcScreenRect.bottom), targetScreenY + 48) + kPad);
-
-    m_boxLeft = boxL;
-    m_boxTop = boxT;
-    m_boxW = std::max(120, boxR - boxL);
-    m_boxH = std::max(120, boxB - boxT);
-
-    // 1:1 物理像素原生分辨率（仅在超宽 4K 包围盒时平滑封顶），彻底消除非整数缩放引起的边缘模糊与锯齿
-    const float clampScale = std::min(1.0f,
-                                      std::min(static_cast<float>(kMaxSurfaceW) / m_boxW,
-                                               static_cast<float>(kMaxSurfaceH) / m_boxH));
-    const float effScale = mathx::Clamp(clampScale, 0.5f, 1.0f);
-    m_surfW = std::max(64, static_cast<int>(std::lround(m_boxW * effScale)));
-    m_surfH = std::max(64, static_cast<int>(std::lround(m_boxH * effScale)));
+    genie_geometry::Plan plan;
+    if (!srcMon || !dstMon || !GetMonitorInfoW(dstMon, &miDst) || !GetMonitorInfoW(srcMon, &miSrc) ||
+        !genie_geometry::BuildPlan(srcScreenRect, destination, miSrc.rcMonitor, miDst.rcMonitor,
+                                   kMaxSurfaceW, kMaxSurfaceH, plan)) {
+        LOG(L"GenieStart skip: BuildPlan failed rev=%d src=[%ld,%ld,%ld,%ld] dst=[%ld,%ld]",
+            reverse ? 1 : 0, srcScreenRect.left, srcScreenRect.top, srcScreenRect.right, srcScreenRect.bottom,
+            destination.x, destination.y);
+        return false;
+    }
+    // Superseded effects have no pending foreground action to replay.
+    StopAnimation();
+    m_boxLeft = plan.box.left;
+    m_boxTop = plan.box.top;
+    m_boxW = plan.box.right - plan.box.left;
+    m_boxH = plan.box.bottom - plan.box.top;
+    m_surfW = plan.surface.cx;
+    m_surfH = plan.surface.cy;
     m_scaleX = static_cast<float>(m_surfW) / static_cast<float>(m_boxW);
     m_scaleY = static_cast<float>(m_surfH) / static_cast<float>(m_boxH);
 
@@ -943,14 +1416,9 @@ bool GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenR
     m_dstLocalX = static_cast<float>(targetScreenX - m_boxLeft);
     m_dstLocalY = static_cast<float>(targetScreenY - m_boxTop);
 
-    auto abortStart = [&]() -> bool {
+    // LOCAL-303: every command caller already has one native fallback on false.
+    auto abortStart = [this]() {
         StopAnimation();
-        if (hwndToMinimizeAfterCapture && IsWindow(hwndToMinimizeAfterCapture)) {
-            ShowWindowAsync(hwndToMinimizeAfterCapture, SW_MINIMIZE);
-        }
-        if (hwndToRestoreOnFinish && IsWindow(hwndToRestoreOnFinish)) {
-            Launcher::ActivateWindow(hwndToRestoreOnFinish);
-        }
         return false;
     };
 
@@ -958,49 +1426,80 @@ bool GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenR
         KillTimer(m_hwnd, kTimerGenieIdleTrim);
     }
 
-    if (!UploadSourceTextureWithMips(bmp) || !EnsureRenderTargets(m_surfW, m_surfH)) {
+    if (!UploadSourceTextureWithMips(*bmp) || !EnsureRenderTargets(m_surfW, m_surfH)) {
         return abortStart();
     }
 
+    UINT monDpiX = 96, monDpiY = 96;
+    if (srcMon && SUCCEEDED(GetDpiForMonitor(srcMon, MDT_EFFECTIVE_DPI, &monDpiX, &monDpiY))) {
+        m_currentCornerRadiusPx = 8.0f * (static_cast<float>(monDpiX) / 96.0f);
+    } else {
+        m_currentCornerRadiusPx = 8.0f;
+    }
+    m_currentRoundedCorners = roundedCorners;
+
     m_active = true;
     m_reverse = reverse;
-    m_restoreTargetHwnd = hwndToRestoreOnFinish;
+    // Until the first successful Present, even the device-loss path must leave fallback to the caller.
+    m_restoreTargetHwnd = nullptr;
     m_waitingRestoreCommit = false;
+    m_retriedRestoreFg = false;
     m_restoreCommitStartMs = 0;
+    m_restoreTargetMonitor = nullptr;
+    m_restoreKey = {};
+    m_restoreOrigin = {};
     m_durationSec = ClampDurationSec(m_durationSec);
     m_elapsedSec = 0.0f;
     m_frameCount = 0;
     m_frameMsAccum = 0.0;
 
+    // 模块3 #1：先将隐藏态窗口移动到新包围盒位置，再 Present 首帧像素并显示，彻底杜绝旧位置残影闪屏！
+    if (!ownsTarget() ||
+        !SetWindowPos(m_hwnd, HWND_TOPMOST, m_boxLeft, m_boxTop, m_boxW, m_boxH, SWP_NOACTIVATE)) {
+        return abortStart();
+    }
     try {
-        // 先提交首帧像素到 DirectComposition SwapChain 再显示窗口，彻底杜绝首帧空白闪屏！
-        RenderFrame(ComputeMeshProgress(0.0f, m_reverse));
+        if (!ownsTarget() || !RenderFrame(ComputeMeshProgress(0.0f, m_reverse)) || !m_active || !ownsTarget()) {
+            return abortStart();
+        }
     } catch (...) {
         return abortStart();
     }
-    SetWindowPos(m_hwnd, HWND_TOPMOST, m_boxLeft, m_boxTop, m_boxW, m_boxH,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) return abortStart();
+    m_restoreTargetHwnd = hwndToRestoreOnFinish;
 
-    if (!m_reverse && hwndToMinimizeAfterCapture && IsWindow(hwndToMinimizeAfterCapture)) {
+    if (!m_reverse && hwndToMinimizeAfterCapture) {
+        if (!ownsTarget()) return abortStart();
         SuppressNativeMinimizeTransition(hwndToMinimizeAfterCapture);
+        if (!ownsTarget()) return abortStart();
         // UX-23：统一走 Launcher::MinimizeWindow（对标准窗口使用 WM_SYSCOMMAND SC_MINIMIZE，保护部分客户端内部状态机）
-        Launcher::MinimizeWindow(hwndToMinimizeAfterCapture);
+        if (!Launcher::MinimizeWindow(hwndToMinimizeAfterCapture)) {
+            StopAnimation();
+            return true;  // already attempted; no duplicate native request or phantom animation
+        }
     }
 
     QueryPerformanceCounter(&m_startQpc);
     m_lastStepQpc = m_startQpc;
+    const ULONGLONG nowWall = GetTickCount64();
+    m_animStartWallMs = nowWall;
+    m_lastStepWallMs = nowWall;
+    if (m_hwnd) {
+        SetTimer(m_hwnd, kTimerGenieWatchdog, 120, nullptr);
+    }
     if (m_onWake) m_onWake();
     return true;
 }
 
-void GenieMinimizeOverlay::RenderFrame(float t) {
-    if (!m_active || !m_srcSrv || !m_swapChain || !m_host || !m_gfx) return;
+bool GenieMinimizeOverlay::RenderFrame(float t) {
+    if (!m_active || !m_srcSrv || !m_swapChain || !m_host || !m_gfx) return false;
 
     ID3D11Device* d3d = m_gfx->D3DDevice();
-    if (!d3d || d3d != m_boundD3D) return;
+    if (!d3d || d3d != m_boundD3D) return false;
     winrt::com_ptr<ID3D11DeviceContext> d3dCtx;
     d3d->GetImmediateContext(d3dCtx.put());
-    if (!d3dCtx) return;
+    if (!d3dCtx) return false;
 
     LARGE_INTEGER f0{}, f1{};
     QueryPerformanceCounter(&f0);
@@ -1018,7 +1517,8 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
     const float dstY = m_dstLocalY * m_scaleY;
     const float srcCenterX = (srcL + srcR) * 0.5f;
     const float srcCenterY = (srcT + srcB) * 0.5f;
-    const bool horizontalSuction = std::fabs(dstX - srcCenterX) > std::fabs(dstY - srcCenterY) * 1.35f;
+    // 模块3 #3：由 Dock 实际停靠方向决定主轴（底/顶 Dock 恒定纵向漏斗，左/右 Dock 恒定横向漏斗），杜绝带鱼屏底部 Dock 误走横向侧吸！
+    const bool horizontalSuction = m_dockVertical;
 
     // 预计算横/纵半波正弦查找表，消除每帧千次 std::sin 调用
     static const std::array<float, kMeshCols + 1> kSinCol = []() {
@@ -1037,7 +1537,14 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
     }();
 
     D3D11_MAPPED_SUBRESOURCE mappedVb{};
-    if (FAILED(d3dCtx->Map(m_vb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedVb))) return;
+    const HRESULT mapVbHr = d3dCtx->Map(m_vb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedVb);
+    if (FAILED(mapVbHr)) {
+        if (mapVbHr == DXGI_ERROR_DEVICE_REMOVED || mapVbHr == DXGI_ERROR_DEVICE_RESET) {
+            OnDeviceLost();
+            if (m_onDeviceLost) m_onDeviceLost();
+        }
+        return false;
+    }
     auto* verts = static_cast<GenieVertex*>(mappedVb.pData);
 
     const float skewPow = 1.0f + 0.22f * slidePhase;
@@ -1127,21 +1634,48 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
         cb->invSurfH = 1.0f / static_cast<float>(std::max(1, m_surfH));
         cb->globalOpacity = fadeAlpha;
         cb->funnelPhase = funnelPhase;
+        const float srcPixW = std::max(40.0f, static_cast<float>(m_srcLocal.right - m_srcLocal.left));
+        const float srcPixH = std::max(30.0f, static_cast<float>(m_srcLocal.bottom - m_srcLocal.top));
+        if (m_currentRoundedCorners) {
+            cb->cornerRadiusU = mathx::Clamp(m_currentCornerRadiusPx / srcPixW, 0.0f, 0.12f);
+            cb->cornerRadiusV = mathx::Clamp(m_currentCornerRadiusPx / srcPixH, 0.0f, 0.12f);
+        } else {
+            cb->cornerRadiusU = 0.0f;
+            cb->cornerRadiusV = 0.0f;
+        }
+        if (horizontalSuction) {
+            cb->shadeDirX = (dstX >= srcCenterX) ? 1.0f : -1.0f;
+            cb->shadeDirY = 0.0f;
+        } else {
+            cb->shadeDirX = 0.0f;
+            cb->shadeDirY = (dstY >= srcCenterY) ? 1.0f : -1.0f;
+        }
         d3dCtx->Unmap(m_cb.get(), 0);
+    } else {
+        return false;  // Never reuse constants from a previous window or display.
     }
 
     winrt::com_ptr<ID3D11Texture2D> backBuf;
-    if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuf.put()))) || !backBuf) return;
+    const HRESULT bufHr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuf.put()));
+    if (FAILED(bufHr) || !backBuf) {
+        if (bufHr == DXGI_ERROR_DEVICE_REMOVED || bufHr == DXGI_ERROR_DEVICE_RESET) {
+            OnDeviceLost();
+            if (m_onDeviceLost) m_onDeviceLost();
+        }
+        return false;
+    }
 
-    winrt::com_ptr<ID3D11RenderTargetView> directBackRtv;
     ID3D11RenderTargetView* rtv = nullptr;
     if (m_msaaSamples > 1 && m_msaaRtv) {
         rtv = m_msaaRtv.get();
     } else {
-        if (FAILED(d3d->CreateRenderTargetView(backBuf.get(), nullptr, directBackRtv.put())) || !directBackRtv) {
-            return;
+        if (!m_directBackRtv) {
+            if (FAILED(d3d->CreateRenderTargetView(backBuf.get(), nullptr, m_directBackRtv.put())) ||
+                !m_directBackRtv) {
+                return false;
+            }
         }
-        rtv = directBackRtv.get();
+        rtv = m_directBackRtv.get();
     }
 
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1191,34 +1725,72 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
         d3dCtx->ResolveSubresource(backBuf.get(), 0, m_msaaTex.get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
     }
 
-    // 零 D2D 拷贝直出 DirectComposition 翻转队列（SyncInterval=0，外层 FrameClock 统一 VSync 节拍）
-    m_swapChain->Present(0, 0);
+    // 零 D2D 拷贝直出 DirectComposition 翻转队列，检测 DXGI_ERROR_DEVICE_REMOVED/RESET 立即触发设备恢复自愈！
+    const HRESULT presentHr = m_swapChain->Present(0, 0);
+    if (presentHr == DXGI_ERROR_DEVICE_REMOVED || presentHr == DXGI_ERROR_DEVICE_RESET) {
+        OnDeviceLost();
+        if (m_onDeviceLost) m_onDeviceLost();
+        return false;
+    }
 
-    QueryPerformanceCounter(&f1);
-    const double ms = static_cast<double>(f1.QuadPart - f0.QuadPart) * 1000.0 /
-                      static_cast<double>(std::max<LONGLONG>(1, m_qpcFreq.QuadPart));
-    m_frameMsAccum += ms;
-    ++m_frameCount;
+    if (FAILED(presentHr)) {
+        LOG(L"GenieRender fail: Present hr=0x%08lX rev=%d", static_cast<unsigned long>(presentHr), m_reverse ? 1 : 0);
+        return false;
+    }
+    // DXGI_STATUS_OCCLUDED (0x087A0001) 是非错误状态（窗口刚从 SW_HIDE 首帧预渲染尚未 SWP_SHOWWINDOW 时常出现），
+    // 绝不可据此中止整个最小化/恢复沙漏动画！
+    if (presentHr != DXGI_STATUS_OCCLUDED) {
+        QueryPerformanceCounter(&f1);
+        const double ms = static_cast<double>(f1.QuadPart - f0.QuadPart) * 1000.0 /
+                          static_cast<double>(std::max<LONGLONG>(1, m_qpcFreq.QuadPart));
+        m_frameMsAccum += ms;
+        ++m_frameCount;
+    }
+    return true;
 }
 
 bool GenieMinimizeOverlay::Step() {
     if (!m_active) return false;
+    m_lastStepWallMs = GetTickCount64();
 
-    if (m_waitingRestoreCommit) {
-        const ULONGLONG waited = GetTickCount64() - m_restoreCommitStartMs;
-        const bool targetReady = (!m_restoreTargetHwnd || !IsWindow(m_restoreTargetHwnd) ||
-                                  (!IsIconic(m_restoreTargetHwnd) && IsWindowVisible(m_restoreTargetHwnd)));
-        if ((targetReady && waited >= 85) || waited >= 240) {
-            if (m_restoreTargetHwnd) {
-                m_minimizedSnaps.erase(m_restoreTargetHwnd);
-            }
-            if (m_frameCount > 0) {
-                m_lastAvgFrameMs = static_cast<float>(m_frameMsAccum / m_frameCount);
-            }
+    if (m_reverse && m_restoreTargetHwnd && m_restoreKey) {
+        if (!activation_policy::Same(m_restoreKey, Launcher::CurrentWindowKey(m_restoreTargetHwnd))) {
             StopAnimation();
             return false;
         }
-        return true;
+        const HWND fg = GetForegroundWindow();
+        const auto foreground = Launcher::CurrentWindowKey(fg);
+        const bool focused = activation_policy::OwnsFocus(
+            m_restoreKey, foreground, Launcher::CurrentWindowKey(fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr));
+        if (m_waitingRestoreCommit) {
+            const ULONGLONG waited = GetTickCount64() - m_restoreCommitStartMs;
+            const bool isUnminimized = (!IsIconic(m_restoreTargetHwnd) && IsWindowVisible(m_restoreTargetHwnd));
+            if (isUnminimized && !focused && waited >= 90 && waited < 140 && !m_retriedRestoreFg) {
+                if (foreground && foreground.pid != GetCurrentProcessId() &&
+                    m_restoreOrigin && !activation_policy::Same(foreground, m_restoreOrigin)) {
+                    StopAnimation();
+                    return false;
+                }
+                m_retriedRestoreFg = true;
+                SwitchToThisWindow(m_restoreTargetHwnd, TRUE);
+            }
+            if ((isUnminimized && focused && waited >= 65) || (isUnminimized && waited >= 165) || waited >= 260) {
+                if (isUnminimized) {
+                    m_minimizedSnaps.erase(m_restoreTargetHwnd);
+                }
+                if (m_frameCount > 0) m_lastAvgFrameMs = static_cast<float>(m_frameMsAccum / m_frameCount);
+                StopAnimation();
+                return false;
+            }
+            return true;
+        }
+        // 动画展开期间若用户主动切到了另一个无关第三方窗口（Alt+Tab 等），立刻取消避免抢焦点；
+        // 忽略瞬态空前台或 MacDock 自身窗口以免误杀正常呼出动画。
+        if (!focused && foreground && foreground.pid != GetCurrentProcessId() &&
+            m_restoreOrigin && !activation_policy::Same(foreground, m_restoreOrigin)) {
+            StopAnimation();
+            return false;
+        }
     }
 
     LARGE_INTEGER now{};
@@ -1230,40 +1802,66 @@ bool GenieMinimizeOverlay::Step() {
     m_elapsedSec += mathx::Clamp(rawDt, 0.0005f, 0.033f);
     const float t = mathx::Clamp(m_elapsedSec / m_durationSec, 0.0f, 1.0f);
 
+    auto failFrame = [this]() {
+        if (m_active) StopAnimation();
+        return false;
+    };
     if (t >= 1.0f) {
         if (m_reverse && m_restoreTargetHwnd && IsWindow(m_restoreTargetHwnd)) {
-            // 反向吐出最后一帧 1:1 盖住目标区域，确保 DWM 过渡仍在禁用态下激活恢复真实窗口，零二次缩放抖动！
-            RenderFrame(0.0f);
+            // 反向吐出最后一帧 1:1 盖住目标区域，在 DWM 过渡禁用态下无缝唤醒真实窗口，彻底杜绝双动画与白屏闪现！
+            if (!RenderFrame(0.0f) || !m_active) return failFrame();
+            if (!activation_policy::Same(m_restoreKey, Launcher::CurrentWindowKey(m_restoreTargetHwnd))) {
+                return failFrame();
+            }
             SuppressNativeMinimizeTransition(m_restoreTargetHwnd);
-            m_lastRestoredHwnd = m_restoreTargetHwnd;
+            m_lastRestoredKey = m_restoreKey;
             m_lastRestoredTickMs = GetTickCount64();
-            Launcher::ActivateWindow(m_restoreTargetHwnd);
+            Launcher::ActivateWindow(m_restoreTargetHwnd, m_restoreTargetMonitor);
             m_waitingRestoreCommit = true;
+            m_retriedRestoreFg = false;
             m_restoreCommitStartMs = GetTickCount64();
             return true;
         }
         if (m_frameCount > 0) {
             m_lastAvgFrameMs = static_cast<float>(m_frameMsAccum / m_frameCount);
         }
+        AdoptReadyPrint();
         StopAnimation();
         return false;
     }
 
-    RenderFrame(ComputeMeshProgress(t, m_reverse));
+    if (!RenderFrame(ComputeMeshProgress(t, m_reverse))) return failFrame();
     return true;
 }
 
 void GenieMinimizeOverlay::StopAnimation() {
+    m_pendingPrint.reset();
     m_active = false;
     m_reverse = false;
     m_waitingRestoreCommit = false;
+    m_retriedRestoreFg = false;
     m_restoreCommitStartMs = 0;
+    m_restoreTargetMonitor = nullptr;
+    m_restoreKey = {};
+    m_restoreOrigin = {};
     m_restoreTargetHwnd = nullptr;
-    // 延迟 280ms 再解除目标窗口 DWMWA_TRANSITIONS_FORCEDISABLED，确保 Windows 11 DWM 恢复提交彻底落地，绝不补播二次缩放！
-    DeferRestoreNativeMinimizeTransition(280);
+    // P0-10：将当前活跃窗口（及全部钉住句柄）加入 280ms 延迟恢复队列，绝不覆盖或丢失其他窗口的恢复计划
+    if (m_activeDwmHwnd) {
+        DeferRestoreNativeMinimizeTransition(m_activeDwmHwnd, 280);
+        m_activeDwmHwnd = nullptr;
+    }
+    const ULONGLONG fallbackDeadline = GetTickCount64() + 280ULL;
+    for (auto& [hw, deadline] : m_disabledDwmWindows) {
+        if (deadline == 0) deadline = fallbackDeadline;
+    }
+    if (!m_disabledDwmWindows.empty() && m_hwnd) {
+        SetTimer(m_hwnd, kTimerGenieRestoreDwm, 80, nullptr);
+    }
     if (m_hwnd) {
+        KillTimer(m_hwnd, kTimerGenieWatchdog);
         ShowWindow(m_hwnd, SW_HIDE);
-        // 8 秒空闲后自动回收临时交换链显存（连续最小化/恢复免分配零卡顿，长时静止显存归零！）
+        SetWindowPos(m_hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         SetTimer(m_hwnd, kTimerGenieIdleTrim, kGenieIdleTrimMs, nullptr);
     }
     m_srcSrv = nullptr;
@@ -1277,11 +1875,52 @@ LRESULT CALLBACK GenieMinimizeOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wPara
     }
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (msg == WM_TIMER && wParam == kTimerGenieRestoreDwm) {
-        KillTimer(hwnd, kTimerGenieRestoreDwm);
+        if (auto* self = reinterpret_cast<GenieMinimizeOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+            // P0-10：队列非空绝不提前 KillTimer，逐项核查到期时间并无损恢复
+            self->PollExpiredDwmTransitionRestores();
+        } else {
+            KillTimer(hwnd, kTimerGenieRestoreDwm);
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == kTimerGenieWatchdog) {
         if (auto* self = reinterpret_cast<GenieMinimizeOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
             if (!self->m_active) {
-                self->RestoreNativeMinimizeTransition();
+                KillTimer(hwnd, kTimerGenieWatchdog);
+                if (IsWindowVisible(hwnd)) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            } else {
+                const ULONGLONG nowMs = GetTickCount64();
+                const ULONGLONG maxWallMs = static_cast<ULONGLONG>(
+                    std::max(1000.0f, self->m_durationSec * 2200.0f + 450.0f));
+                if (self->m_animStartWallMs != 0 && (nowMs - self->m_animStartWallMs) >= maxWallMs) {
+                    // 硬性墙钟超时兜底：防止半截漏斗永久残留空中；若为反向呼出尚未交接，必须补调恢复避免目标永久最小化！
+                    const bool needRestore = self->m_reverse && !self->m_waitingRestoreCommit &&
+                                             self->m_restoreTargetHwnd && IsWindow(self->m_restoreTargetHwnd);
+                    const HWND pendingHwnd = needRestore ? self->m_restoreTargetHwnd : nullptr;
+                    const auto pendingKey = needRestore ? self->m_restoreKey : activation_policy::WindowKey{};
+                    const HMONITOR pendingMon = needRestore ? self->m_restoreTargetMonitor : nullptr;
+                    const auto pendingOrigin = needRestore ? self->m_restoreOrigin : activation_policy::WindowKey{};
+                    self->StopAnimation();
+                    if (pendingHwnd && IsIconic(pendingHwnd) &&
+                        activation_policy::Same(pendingKey, Launcher::CurrentWindowKey(pendingHwnd))) {
+                        const HWND fgNow = GetForegroundWindow();
+                        const auto fgKey = Launcher::CurrentWindowKey(fgNow);
+                        const bool switchedAway = fgKey && fgKey.pid != GetCurrentProcessId() &&
+                                                  pendingOrigin && !activation_policy::Same(fgKey, pendingOrigin) &&
+                                                  !activation_policy::OwnsFocus(pendingKey, fgKey,
+                                                      Launcher::CurrentWindowKey(fgNow ? GetAncestor(fgNow, GA_ROOTOWNER) : nullptr));
+                        if (!switchedAway) {
+                            Launcher::ActivateWindow(pendingHwnd, pendingMon);
+                        }
+                    }
+                } else if (self->m_lastStepWallMs != 0 && (nowMs - self->m_lastStepWallMs) >= 160ULL) {
+                    self->Step();
+                }
             }
+        } else {
+            KillTimer(hwnd, kTimerGenieWatchdog);
         }
         return 0;
     }

@@ -13,6 +13,7 @@ struct CompatRuleEntry {
     bool bypassGenieRestore = false;
     bool preferScRestore = false;
     bool ignoreFloatingWindow = false;
+    bool stageCompanion = false;              // 台前调度伴生/OLE嵌入编辑进程（如 MathType.exe）：启动时不自动收起原前台宿主应用
 };
 
 struct CompatDecision {
@@ -21,6 +22,7 @@ struct CompatDecision {
     bool bypassGenieRestore = false;
     bool preferScRestore = false;
     bool ignoreFloatingWindow = false;
+    bool stageCompanion = false;
 };
 
 class CompatRules {

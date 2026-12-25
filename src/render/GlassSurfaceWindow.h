@@ -23,7 +23,8 @@ public:
     // 专用于菜单栏：支持全透明无底色、智能吸取最大化页面顶部颜色与 0%~85% 连续无断层毛玻璃三种形态！
     void ConfigureMenuBar(int widthPx, int heightPx, float dpiScale, const Theme& theme,
                           float barOpacity = 0.16f);
-    void SetMenuBarBackdropState(bool enableBlur, RgbaColor tint, float barOpacity = -1.0f);
+    void SetMenuBarBackdropState(bool enableBlur, RgbaColor tint, float barOpacity = -1.0f,
+                                 float customBlurSigmaDip = -1.0f);
     void ReapplyWindowBlurAccent();
 
     void ApplyTheme(const Theme& theme, float tintAlphaOverride = -1.0f);
@@ -85,6 +86,7 @@ private:
     bool m_wcaBlurActive = false;
     bool m_menuBarHasCustomState = false;
     bool m_menuBarCustomBlur = false;
+    float m_menuBarCustomSigmaDip = -1.0f;
     RgbaColor m_menuBarCustomTint{};
     Theme m_theme{};
     float m_dpiScale = 1.0f;

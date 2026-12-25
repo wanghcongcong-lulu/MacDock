@@ -28,6 +28,7 @@ struct ClipboardItem {
     std::wstring signature;               // 去重指纹
     bool pinned = false;
     uint64_t timestampMs = 0;
+    size_t originalFileCount = 0; // 旧记录缺失时为 0，实际可回写项数以 filePaths 为准
 };
 
 inline std::wstring ToLowerCopy(const std::wstring& s) {
@@ -144,6 +145,14 @@ inline ClipboardCategory ParseCategoryKey(const std::wstring& key) {
     return ClipboardCategory::All;
 }
 
+// 把不完整的数量放在标题开头，窄列表截断文件名时仍能看到提示。
+inline std::wstring FileSelectionTitle(const std::wstring& firstName, size_t stored, size_t total) {
+    if (stored < total) {
+        return L"已截取 " + std::to_wstring(stored) + L"/" + std::to_wstring(total) + L" 项 · " + firstName;
+    }
+    return stored == 1 ? firstName : firstName + L" 等 " + std::to_wstring(stored) + L" 项";
+}
+
 // 插入/去重（若同指纹条目已存在，保留置顶状态并更新时间戳置顶到非置顶区首部），并保持置顶项优先排序。
 // 返回被去重替换或因超出 maxItems 被淘汰的旧条目列表，供调用方清理孤儿 PNG 与缩略图缓存。
 inline std::vector<ClipboardItem> UpsertClipboardItem(std::vector<ClipboardItem>& items,
@@ -152,7 +161,9 @@ inline std::vector<ClipboardItem> UpsertClipboardItem(std::vector<ClipboardItem>
     std::vector<ClipboardItem> evicted;
     if (!incoming.signature.empty()) {
         for (auto it = items.begin(); it != items.end(); ++it) {
-            if (it->signature == incoming.signature && it->category == incoming.category) {
+            // 兼容旧版按 TrimCopy 生成的指纹。正文仍须逐字相等，不能替换不同缩进的置顶内容。
+            if (it->signature == incoming.signature && it->category == incoming.category &&
+                it->text == incoming.text) {
                 incoming.pinned = incoming.pinned || it->pinned;
                 if (incoming.imageCachePath.empty() && !it->imageCachePath.empty()) {
                     incoming.imageCachePath = it->imageCachePath;

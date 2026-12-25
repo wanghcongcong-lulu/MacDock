@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "render/LiquidGlass.h"
 
 #include "core/MathUtil.h"
 #include "render/CompositionHost.h"
@@ -12,7 +13,6 @@
 namespace {
 constexpr wchar_t kMissionClass[] = L"MacDockMissionControl";
 constexpr UINT_PTR kTimerCloseVerify = 731;
-constexpr size_t kTilesPerPage = 18;
 }
 
 MissionControlWindow::~MissionControlWindow() {
@@ -56,12 +56,9 @@ void MissionControlWindow::UnregisterThumbnails() {
 }
 
 void MissionControlWindow::RelayoutCurrentTiles() {
-    const float padX = 56.0f;
-    const float padTop = 78.0f;
-    const float padBot = 92.0f;
-    const auto rects = MissionControlLayout::ComputeGrid(
-        m_tiles.size(), padX, padTop, std::max(200.0f, m_widthDip - padX * 2.0f),
-        std::max(160.0f, m_heightDip - padTop - padBot), 22.0f);
+    using namespace MissionControlLayout;
+    const auto rects = ComputeGrid(m_tiles.size(), kPadX, kPadTop, std::max(21.0f, m_widthDip - kPadX * 2.0f),
+                                   std::max(21.0f, m_heightDip - kPadTop - kPadBottom), kGap);
     const float s = m_dpiScale;
     for (size_t i = 0; i < m_tiles.size() && i < rects.size(); ++i) {
         auto& t = m_tiles[i];
@@ -103,14 +100,21 @@ void MissionControlWindow::RelayoutCurrentTiles() {
 }
 
 void MissionControlWindow::RebuildVisiblePage() {
+    m_pressActive = false;
+    m_pressedIndex = -1;
+    m_pressedStagePill = false;
+    if (GetCapture() == m_hwnd) ReleaseCapture();
     UnregisterThumbnails();
     m_tiles.clear();
     m_hoverIndex = -1;
     m_hoverClose = false;
-    const int totalPages = std::max(1, static_cast<int>((m_allEntries.size() + kTilesPerPage - 1) / kTilesPerPage));
+    const size_t first = static_cast<size_t>(m_page) * m_tilesPerPage;
+    m_tilesPerPage = MissionControlLayout::PageCapacity(m_widthDip, m_heightDip);
+    m_page = static_cast<int>(first / m_tilesPerPage);
+    const int totalPages = std::max(1, static_cast<int>((m_allEntries.size() + m_tilesPerPage - 1) / m_tilesPerPage));
     m_page = std::clamp(m_page, 0, totalPages - 1);
-    const size_t start = static_cast<size_t>(m_page) * kTilesPerPage;
-    const size_t end = std::min(m_allEntries.size(), start + kTilesPerPage);
+    const size_t start = static_cast<size_t>(m_page) * m_tilesPerPage;
+    const size_t end = std::min(m_allEntries.size(), start + m_tilesPerPage);
     for (size_t i = start; i < end; ++i) {
         m_tiles.push_back(m_allEntries[i]);
         m_tiles.back().thumb = nullptr;
@@ -133,16 +137,25 @@ void MissionControlWindow::Toggle(const std::vector<TrackedApp>& apps, HMONITOR 
     m_page = 0;
     m_closeVerifyTries = 0;
     m_hoverIndex = -1;
+    m_pressedIndex = -1;
     m_hoverClose = false;
     m_hoverStagePill = false;
+    m_pressedStagePill = false;
 
     m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
-
     HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    float targetDpi = std::max(1.0f, dpiScale);
+    UINT monDpiX = 96, monDpiY = 96;
+    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &monDpiX, &monDpiY)) && monDpiX > 0) {
+        targetDpi = std::max(1.0f, static_cast<float>(monDpiX) / 96.0f);
+    }
+    m_dpiScale = targetDpi;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) {
+        mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+    }
 
     const int winW = std::max(320, static_cast<int>(mi.rcMonitor.right - mi.rcMonitor.left));
     const int winH = std::max(240, static_cast<int>(mi.rcMonitor.bottom - mi.rcMonitor.top));
@@ -177,13 +190,14 @@ void MissionControlWindow::Toggle(const std::vector<TrackedApp>& apps, HMONITOR 
 void MissionControlWindow::Hide() {
     if (!m_visible) return;
     m_visible = false;
+    m_pressActive = false;
+    if (GetCapture() == m_hwnd) ReleaseCapture();
     if (m_hwnd) KillTimer(m_hwnd, kTimerCloseVerify);
     UnregisterThumbnails();
     m_allEntries.clear();
     m_tiles.clear();
     ShowWindow(m_hwnd, SW_HIDE);
     m_glass.ReleaseSurfaces();
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
 void MissionControlWindow::Redraw() {
@@ -193,19 +207,19 @@ void MissionControlWindow::Redraw() {
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        winrt::com_ptr<ID2D1SolidColorBrush> whiteB, dimB, cardBg, cardHover, accentB, redB, pillBg;
+        winrt::com_ptr<ID2D1SolidColorBrush> whiteB, dimB, cardBg, cardHover, accentB, accentPressB, redB;
         ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.96f), whiteB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.65f), dimB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.10f), cardBg.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.20f), cardHover.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.21f), cardHover.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), accentB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.42f, 0.88f, 0.98f), accentPressB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.95f), redB.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.16f), pillBg.put());
 
         // 顶部调度中心标题栏
         if (m_headerFmt) {
             const int totalPages =
-                std::max(1, static_cast<int>((m_allEntries.size() + kTilesPerPage - 1) / kTilesPerPage));
+                std::max(1, static_cast<int>((m_allEntries.size() + m_tilesPerPage - 1) / m_tilesPerPage));
             std::wstring header =
                 L"调度中心 (Mission Control)  ·  " + std::to_wstring(m_allEntries.size()) + L" 个窗口";
             if (totalPages > 1) {
@@ -213,17 +227,21 @@ void MissionControlWindow::Redraw() {
                           L" 页（滚轮翻页）";
             }
             header += L"  ·  按 Esc 返回";
+            if (m_widthDip < 840.0f) {
+                header = L"调度中心  " + std::to_wstring(m_page + 1) + L"/" + std::to_wstring(totalPages);
+                if (totalPages > 1) header += L"  ·  滚轮翻页";
+            }
             ctx->DrawTextW(header.c_str(), static_cast<UINT32>(header.size()), m_headerFmt.get(),
-                           D2D1::RectF(180.0f * s, 36.0f * s, (m_widthDip - 180.0f) * s, 66.0f * s),
+                           D2D1::RectF((m_widthDip < 840.0f ? 12.0f : 180.0f) * s, 36.0f * s,
+                                       (m_widthDip - 180.0f) * s, 66.0f * s),
                            whiteB.get());
         }
 
-        // 右上角快捷台前调度胶囊
+        // 右上角快捷台前调度胶囊（区分常态 / 悬停 / 按下 / 已开启选中四态）
         const auto& pr = m_stagePillRect;
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(pr.x * s, pr.y * s, (pr.x + pr.w) * s, (pr.y + pr.h) * s),
-                              15.0f * s, 15.0f * s),
-            stageOn ? accentB.get() : (m_hoverStagePill ? cardHover.get() : pillBg.get()));
+        const D2D1_RECT_F pillRc = D2D1::RectF(pr.x * s, pr.y * s, (pr.x + pr.w) * s, (pr.y + pr.h) * s);
+        LiquidGlass::DrawGlassPill(ctx, pillRc, 15.0f * s, m_hoverStagePill, stageOn,
+                                   D2D1::ColorF(0x0878fc), true, s, m_pressedStagePill);
         if (m_pillFmt) {
             const wchar_t* label = stageOn ? L"台前调度：已开启" : L"开启台前调度";
             ctx->DrawTextW(label, static_cast<UINT32>(wcslen(label)), m_pillFmt.get(),
@@ -243,14 +261,13 @@ void MissionControlWindow::Redraw() {
         for (size_t i = 0; i < m_tiles.size(); ++i) {
             const auto& t = m_tiles[i];
             const bool hov = (static_cast<int>(i) == m_hoverIndex);
+            const bool prs = (static_cast<int>(i) == m_pressedIndex);
             const D2D1_RECT_F rc =
                 D2D1::RectF(t.rect.x * s, t.rect.y * s, (t.rect.x + t.rect.w) * s, (t.rect.y + t.rect.h) * s);
             const float cr = 12.0f * s;
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, cr, cr), hov ? cardHover.get() : cardBg.get());
-            if (hov || t.win.foreground) {
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(rc, cr, cr), accentB.get(),
-                                          (hov ? 2.2f : 1.3f) * s);
-            }
+            // The thumbnail already has a visible edge. Emphasise the active title area with colour.
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, cr, cr),
+                prs ? accentPressB.get() : t.win.foreground ? accentB.get() : hov ? cardHover.get() : cardBg.get());
 
             if (m_titleFmt) {
                 const std::wstring title = t.win.title.empty() ? t.appName : t.win.title;
@@ -334,7 +351,7 @@ LRESULT MissionControlWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
 
         case WM_MOUSEWHEEL: {
             const int totalPages =
-                std::max(1, static_cast<int>((m_allEntries.size() + kTilesPerPage - 1) / kTilesPerPage));
+                std::max(1, static_cast<int>((m_allEntries.size() + m_tilesPerPage - 1) / m_tilesPerPage));
             if (totalPages > 1) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 const int nextPage = std::clamp(m_page + (delta < 0 ? 1 : -1), 0, totalPages - 1);
@@ -371,17 +388,85 @@ LRESULT MissionControlWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             }
             break;
 
-        case WM_LBUTTONUP: {
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+            if (m_pressActive) {
+                m_pressActive = false;
+                m_pressedIndex = -1;
+                m_pressedStagePill = false;
+                if (msg == WM_CANCELMODE && GetCapture() == hwnd) ReleaseCapture();
+                Redraw();
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             const auto& pr = m_stagePillRect;
-            if (dipX >= pr.x && dipX <= pr.x + pr.w && dipY >= pr.y && dipY <= pr.y + pr.h) {
+            m_pressedStagePill = (dipX >= pr.x && dipX <= pr.x + pr.w && dipY >= pr.y && dipY <= pr.y + pr.h);
+            bool hitClose = false;
+            m_pressedIndex = m_pressedStagePill ? -1 : HitTestTile(dipX, dipY, hitClose);
+            m_pressedHwnd = m_pressedIndex >= 0 ? m_tiles[m_pressedIndex].win.hwnd : HWND{};
+            m_pressedClose = hitClose;
+            m_pressActive = true;
+            SetCapture(hwnd);
+            Redraw();
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            const float newDpi = std::max(1.0f, static_cast<float>(HIWORD(wParam)) / 96.0f);
+            if (m_visible && std::fabs(newDpi - m_dpiScale) > 0.01f) {
+                m_dpiScale = newDpi;
+                if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                    const int winW = std::max(320, static_cast<int>(suggested->right - suggested->left));
+                    const int winH = std::max(240, static_cast<int>(suggested->bottom - suggested->top));
+                    m_widthDip = static_cast<float>(winW) / m_dpiScale;
+                    m_heightDip = static_cast<float>(winH) / m_dpiScale;
+                    m_stagePillRect = {m_widthDip - 178.0f, 36.0f, 134.0f, 30.0f};
+                    m_glass.ConfigureFullWindow(winW, winH, m_dpiScale, m_theme, 26.0f, 0.56f);
+                    m_headerFmt = m_glass.CreateTextFormat(15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                           DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    m_titleFmt = m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_MEDIUM,
+                                                          DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    m_pillFmt = m_glass.CreateTextFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                         DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    RebuildVisiblePage();
+                    Redraw();
+                    SetWindowPos(hwnd, HWND_TOPMOST, suggested->left, suggested->top, winW, winH, SWP_NOACTIVATE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (!m_pressActive) return 0;
+            const int pressed = m_pressedIndex;
+            const bool pressedPill = m_pressedStagePill;
+            m_pressActive = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            m_pressedIndex = -1;
+            m_pressedStagePill = false;
+            const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
+            const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+            const auto& pr = m_stagePillRect;
+            const bool hitPill = dipX >= pr.x && dipX <= pr.x + pr.w && dipY >= pr.y && dipY <= pr.y + pr.h;
+            if (hitPill != pressedPill) {
+                Redraw();
+                return 0;
+            }
+            if (hitPill) {
                 if (m_callbacks.onToggleStageManager) m_callbacks.onToggleStageManager();
                 Redraw();
                 return 0;
             }
             bool hitClose = false;
             const int hit = HitTestTile(dipX, dipY, hitClose);
+            if (hit != pressed || hitClose != m_pressedClose ||
+                (hit >= 0 && m_tiles[hit].win.hwnd != m_pressedHwnd)) {
+                Redraw();
+                return 0;
+            }
             if (hit >= 0 && static_cast<size_t>(hit) < m_tiles.size()) {
                 HWND target = m_tiles[hit].win.hwnd;
                 if (hitClose) {

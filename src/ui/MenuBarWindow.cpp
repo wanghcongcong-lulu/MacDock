@@ -1,6 +1,11 @@
 #include "pch.h"
 
+#include "core/Log.h"
+#include "shell/DesktopRecovery.h"
+
 #include <dbt.h>
+#include <roapi.h>
+#include <utility>
 
 #include "app/Config.h"
 #include "core/MathUtil.h"
@@ -12,6 +17,7 @@
 #include "render/LiquidGlass.h"
 #include "shell/AppResolver.h"
 #include "shell/ImeHelper.h"
+#include "shell/IslandIpc.h"
 #include "shell/Launcher.h"
 #include "shell/SystemControl.h"
 #include "shell/TaskbarController.h"
@@ -39,9 +45,16 @@ constexpr UINT_PTR kTimerAutoHide = 102;
 constexpr UINT_PTR kTimerTrayBlink = 103;
 constexpr UINT_PTR kTimerIme = 104;
 constexpr UINT_PTR kTimerNetSpeed = 105;
+constexpr UINT_PTR kTimerClockSeconds = 106;
+constexpr UINT_PTR kTimerNativeTrayMenu = 107;
+constexpr UINT_PTR kTimerAfterTrayMenu = 108;
+constexpr UINT_PTR kTimerImeRefresh = 109;
+constexpr UINT_PTR kTimerTrayClick = 110;
 constexpr UINT kTopAppBarCallbackMsg = WM_APP + 31;
 constexpr UINT kBgAppsReadyMsg = WM_APP + 32;
 constexpr UINT kExternalDrivesReadyMsg = WM_APP + 33;
+constexpr UINT kAdaptiveColorReadyMsg = WM_APP + 34;
+constexpr UINT kNetworkReadyMsg = WM_APP + 35;
 
 bool SampleHorizontalStripColor(int leftPx, int sampleYPx, int widthPx, uint8_t& outR, uint8_t& outG,
                                 uint8_t& outB) {
@@ -203,23 +216,36 @@ bool FindTopMaximizedAppSampleY(HMONITOR mon, const MONITORINFO& mi, int barHeig
     return false;
 }
 
-std::wstring FormatMacClock(bool compactVertical = false) {
+std::wstring FormatMacClock(const menu_clock::MenuBarClockOptions& opt, bool compactVertical = false) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t buf[64]{};
-    if (compactVertical) {
-        swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
-        return buf;
-    }
-    static const wchar_t* kDays[] = {L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"};
-    const wchar_t* day = kDays[std::clamp<int>(st.wDayOfWeek, 0, 6)];
-    swprintf_s(buf, L"%u月%u日 %s %02u:%02u", st.wMonth, st.wDay, day, st.wHour, st.wMinute);
-    return buf;
+    return menu_clock::FormatMenuBarClock(st, opt, compactVertical);
 }
 
 std::wstring NormalizeBarPos(const std::wstring& pos) {
     if (pos == L"left" || pos == L"right") return pos;
     return L"top";
+}
+
+bool TryParseHexRgbColor(const std::wstring& hex, D2D1_COLOR_F& outCol, float& outLum) {
+    if (hex.size() != 7 || hex[0] != L'#') return false;
+    auto hexNib = [](wchar_t ch) -> int {
+        if (ch >= L'0' && ch <= L'9') return ch - L'0';
+        if (ch >= L'a' && ch <= L'f') return 10 + (ch - L'a');
+        if (ch >= L'A' && ch <= L'F') return 10 + (ch - L'A');
+        return -1;
+    };
+    int vals[6]{};
+    for (int i = 0; i < 6; ++i) {
+        vals[i] = hexNib(hex[i + 1]);
+        if (vals[i] < 0) return false;
+    }
+    const float r = static_cast<float>((vals[0] << 4) | vals[1]) / 255.0f;
+    const float g = static_cast<float>((vals[2] << 4) | vals[3]) / 255.0f;
+    const float b = static_cast<float>((vals[4] << 4) | vals[5]) / 255.0f;
+    outCol = D2D1::ColorF(r, g, b, 0.98f);
+    outLum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    return true;
 }
 
 }  // namespace
@@ -229,9 +255,21 @@ MenuBarWindow::~MenuBarWindow() {
 }
 
 void MenuBarWindow::Shutdown() {
+    m_enabled = false;
+    m_trayLifetime->store(false);
+    CancelImeRefresh();
+    CancelTrayMenuRequest();
+    m_trayPress.Cancel();
+    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
+    if (m_hwnd) KillTimer(m_hwnd, kTimerAfterTrayMenu);
+    m_asyncNetwork.Stop();
+    m_asyncDrives.Stop();
+    if (m_asyncColorGen) m_asyncColorGen->fetch_add(1, std::memory_order_acq_rel);
+    m_adaptiveColorRetryPending = false;
     UnregisterTopAppBar();
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerClock);
+        KillTimer(m_hwnd, kTimerClockSeconds);
         KillTimer(m_hwnd, kTimerAutoHide);
         KillTimer(m_hwnd, kTimerTrayBlink);
         KillTimer(m_hwnd, kTimerIme);
@@ -243,6 +281,10 @@ void MenuBarWindow::Shutdown() {
 
 void MenuBarWindow::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx,
                                ContextMenuWindow& contextMenu, Callbacks callbacks) {
+    m_trayLifetime->store(false);
+    m_trayLifetime = std::make_shared<std::atomic<bool>>(true);
+    m_asyncBgBusy = std::make_shared<std::atomic<bool>>(false);
+    m_asyncBgPending = std::make_shared<std::vector<BackgroundTrayApp>>();
     m_gfx = &gfx;
     m_contextMenu = &contextMenu;
     m_callbacks = std::move(callbacks);
@@ -260,6 +302,9 @@ void MenuBarWindow::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsD
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         kMenuBarClass, L"MacDockMenuBar", WS_POPUP, 0, 0, 1280, 28, nullptr, nullptr, hInst, this);
     if (!m_hwnd) return;
+    m_asyncNetwork = {};
+    m_asyncDrives = {};
+    m_lastNetworkRequestMs = 0;
     // 解绑菜单栏 IME 上下文，避免菜单栏重绘/悬停干扰前台应用输入法候选窗定位
     ImmAssociateContext(m_hwnd, nullptr);
 
@@ -297,7 +342,9 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
     if (!m_hwnd) return;
 
     if (!m_enabled) {
+        CancelImeRefresh();
         KillTimer(m_hwnd, kTimerClock);
+        KillTimer(m_hwnd, kTimerClockSeconds);
         KillTimer(m_hwnd, kTimerAutoHide);
         KillTimer(m_hwnd, kTimerIme);
         KillTimer(m_hwnd, kTimerNetSpeed);
@@ -373,10 +420,18 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
             SetWindowPos(m_hwnd, HWND_TOPMOST, m_barLeftPx, m_barTopPx, m_widthPx, m_heightPx,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        if (m_reserveTop && !m_fullscreenHidden) {
-            m_lastAppBarRect = {};
-            RegisterTopAppBar();
+        if (m_reserveTop) {
+            if (!m_fullscreenHidden) {
+                m_pendingAppBarReregister = false;
+                m_lastAppBarRect = {};
+                RegisterTopAppBar();
+            } else {
+                // BUG-1 修复：低分辨率独占全屏游戏退出切回桌面分辨率触发 WM_DISPLAYCHANGE 时，m_fullscreenHidden 仍为 true；
+                // 严禁在此刻调用 UnregisterTopAppBar() 自毁 AppBar 注册态，改为标记待重注册，退出全屏瞬间立刻按新分辨率校准工作区！
+                m_pendingAppBarReregister = true;
+            }
         } else {
+            m_pendingAppBarReregister = false;
             UnregisterTopAppBar();
         }
     }
@@ -388,8 +443,9 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
     PollInputMethodFast();
     m_clockText.clear();
     RefreshStatus();
-    // 顶部栏时钟精确到分钟，3000ms 刷新兼顾分钟准时切换与极低空载功耗（BUG-11）
+    // 顶部栏常规状态 3000ms 刷新；若开启秒数显示则由轻量级 250ms kTimerClockSeconds 独立更新文字（零网络/电量/托盘开销）
     SetTimer(m_hwnd, kTimerClock, 3000, nullptr);
+    SyncClockSecondTimer();
     SetTimer(m_hwnd, kTimerIme, 480, nullptr);
     if (!IsSystemItemHidden(L"net_speed")) {
         SystemAudio::SampleNetworkSpeed();  // 预热基线，1 秒后即可呈现真实瞬时吞吐
@@ -531,6 +587,82 @@ void MenuBarWindow::SetOpacity(float opacity) {
     RefreshAdaptiveColor(true);
 }
 
+void MenuBarWindow::SetVisualPersonalization(float blurRadiusDip, const std::wstring& textColorMode,
+                                             const std::wstring& customTextColorHex, float borderOpacity) {
+    const float nextBlur = mathx::Clamp(blurRadiusDip, 0.0f, 60.0f);
+    std::wstring nextMode = L"auto";
+    if (textColorMode == L"dark" || textColorMode == L"light" || textColorMode == L"custom") {
+        nextMode = textColorMode;
+    }
+    std::wstring nextHex = (customTextColorHex.size() == 7 && customTextColorHex[0] == L'#')
+                               ? customTextColorHex
+                               : L"#FFFFFF";
+    const float nextBorder = mathx::Clamp(borderOpacity, 0.0f, 1.0f);
+
+    const bool changed = (std::fabs(nextBlur - m_customBlurRadiusDip) > 0.05f) ||
+                         (nextMode != m_textColorMode) ||
+                         (nextHex != m_customTextColorHex) ||
+                         (std::fabs(nextBorder - m_borderOpacity) > 0.004f);
+    m_customBlurRadiusDip = nextBlur;
+    m_textColorMode = std::move(nextMode);
+    m_customTextColorHex = std::move(nextHex);
+    m_borderOpacity = nextBorder;
+    if (changed && m_enabled && m_hwnd) {
+        m_lastAdaptiveSampleMs = 0;
+        RefreshAdaptiveColor(true);
+    }
+}
+
+void MenuBarWindow::SyncClockSecondTimer() {
+    if (!m_hwnd) return;
+    if (m_enabled && !IsVertical() && !IsSystemItemHidden(L"clock") &&
+        menu_clock::NeedsFastSecondTimer(m_clockOptions)) {
+        SetTimer(m_hwnd, kTimerClockSeconds, 250, nullptr);
+    } else {
+        KillTimer(m_hwnd, kTimerClockSeconds);
+    }
+}
+
+void MenuBarWindow::RefreshClockOnlyFast() {
+    if (!m_enabled || m_fullscreenHidden || IsSystemItemHidden(L"clock")) return;
+    const std::wstring newClock = FormatMacClock(m_clockOptions, IsVertical());
+    if (newClock == m_clockText) return;
+    const bool lenChanged = (newClock.size() != m_clockText.size());
+    m_clockText = newClock;
+    if (lenChanged || m_items.empty()) {
+        RebuildLayout();
+    } else {
+        bool updatedInPlace = false;
+        for (auto& it : m_items) {
+            if (it.id == BarItemId::Clock) {
+                it.text = m_clockText;
+                updatedInPlace = true;
+                break;
+            }
+        }
+        if (!updatedInPlace) RebuildLayout();
+    }
+    Redraw();
+}
+
+void MenuBarWindow::SetClockFormat(const menu_clock::MenuBarClockOptions& opt) {
+    menu_clock::MenuBarClockOptions norm;
+    norm.dateStyle = menu_clock::NormalizeDateStyle(opt.dateStyle);
+    norm.weekdayStyle = menu_clock::NormalizeWeekdayStyle(opt.weekdayStyle);
+    norm.use24Hour = opt.use24Hour;
+    norm.amPmStyle = menu_clock::NormalizeAmPmStyle(opt.amPmStyle);
+    norm.showSeconds = opt.showSeconds;
+    norm.customFormat = menu_clock::SanitizeCustomClockFormat(opt.customFormat);
+    if (norm == m_clockOptions) return;
+    m_clockOptions = std::move(norm);
+    SyncClockSecondTimer();
+    if (m_enabled && m_hwnd) {
+        m_clockText = FormatMacClock(m_clockOptions, IsVertical());
+        RebuildLayout();
+        Redraw();
+    }
+}
+
 void MenuBarWindow::SetBarStyle(const std::wstring& barStyle) {
     const std::wstring norm = (barStyle == L"transparent" || barStyle == L"glass") ? barStyle : L"adaptive";
     if (m_barStyle == norm) return;
@@ -554,6 +686,7 @@ void MenuBarWindow::SyncHiddenSystemItems(const std::vector<std::wstring>& hidde
         } else {
             KillTimer(m_hwnd, kTimerNetSpeed);
         }
+        SyncClockSecondTimer();
         RebuildLayout();
         Redraw();
     }
@@ -565,7 +698,7 @@ bool MenuBarWindow::IsSystemItemHidden(const wchar_t* key) const {
 }
 
 void MenuBarWindow::EnsureTopmostAboveNormalWindows() {
-    if (!m_enabled || !m_hwnd || m_fullscreenHidden || EffectiveAutoHide()) return;
+    if (!m_enabled || !m_hwnd || m_fullscreenHidden || EffectiveAutoHide() || m_tempPassThrough) return;
     const RECT barRc{m_barLeftPx, m_barTopPx, m_barLeftPx + m_widthPx, m_barTopPx + m_heightPx};
     bool needRaise = false;
     for (HWND prev = GetWindow(m_hwnd, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
@@ -579,9 +712,13 @@ void MenuBarWindow::EnsureTopmostAboveNormalWindows() {
 
         wchar_t cls[96]{};
         if (!GetClassNameW(prev, cls, ARRAYSIZE(cls))) continue;
+        // BUG-19B：遇到现代微信 4.x / QQ NT / Snipaste 2.x / PixPin / 系统截图遮罩窗时严禁反超抢置顶！
+        if (workarea_logic::IsScreenshotWindowClass(cls) || workarea_logic::IsLiveScreenshotOverlayWindow(prev)) {
+            return;
+        }
         if (wcsncmp(cls, L"MacDock", 7) == 0 || wcscmp(cls, L"#32768") == 0 ||
             wcscmp(cls, L"tooltips_class32") == 0 || wcscmp(cls, L"SysShadow") == 0 ||
-            wcscmp(cls, L"QWindowPopupSaveBits") == 0 || workarea_logic::IsScreenshotWindowClass(cls)) {
+            wcscmp(cls, L"QWindowPopupSaveBits") == 0) {
             continue;
         }
         RECT wr{}, inter{};
@@ -594,7 +731,7 @@ void MenuBarWindow::EnsureTopmostAboveNormalWindows() {
     if (needRaise) {
         SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        if (HWND hIsland = FindWindowW(L"MacDockStandaloneIslandWindow", nullptr);
+        if (HWND hIsland = island_ipc::FindManagedIslandWindow();
             hIsland && IsWindowVisible(hIsland)) {
             SetWindowPos(hIsland, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -603,6 +740,47 @@ void MenuBarWindow::EnsureTopmostAboveNormalWindows() {
             SetWindowPos(m_contextMenu->Hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
+    }
+}
+
+void MenuBarWindow::ApplyAdaptiveVisualState(bool wantBlur, RgbaColor wantTint, bool wantDark, bool hideScrim,
+                                             bool forceRedraw) {
+    // Item 12：支持独立背景模糊半径（menuBarBlurRadius）与文字/边框对比度个性化
+    // When the compositor cannot sample the wallpaper, pair the fallback
+    // tint with the matching text colour. Respect the explicit clear mode.
+    if ((!m_theme.transparency || !m_gfx || !m_gfx->CanSampleBackdrop()) &&
+        (wantBlur || wantTint.a || !m_theme.transparency)) {
+        wantDark=m_theme.dark;
+        const uint8_t a=!m_theme.transparency ? 255 : static_cast<uint8_t>(std::clamp(100+wantTint.a/2,112,224));
+        wantTint=wantDark ? RgbaColor{23,25,32,a} : RgbaColor{245,249,255,a};
+        hideScrim=true;
+        wantBlur=false;
+    }
+    const bool allowBlurByRadius = wantBlur && (m_customBlurRadiusDip > 0.5f);
+    const bool tintChanged = forceRedraw ||
+                             (allowBlurByRadius != m_lastAppliedBlur) ||
+                             (wantTint.r != m_lastAppliedTint.r) ||
+                             (wantTint.g != m_lastAppliedTint.g) ||
+                             (wantTint.b != m_lastAppliedTint.b) ||
+                             (wantTint.a != m_lastAppliedTint.a) ||
+                             (std::fabs(m_barOpacity - m_lastAppliedOpacity) > 0.002f) ||
+                             (std::fabs(m_customBlurRadiusDip - m_lastAppliedBlurSigma) > 0.1f) ||
+                             (m_theme.transparency != m_lastAppliedTransparency);
+    const bool fgChanged = (wantDark != m_effectiveDark) || (hideScrim != m_hideScrimAndSep);
+
+    if (tintChanged) {
+        m_lastAppliedBlur = allowBlurByRadius;
+        m_lastAppliedTint = wantTint;
+        m_lastAppliedOpacity = m_barOpacity;
+        m_lastAppliedBlurSigma = m_customBlurRadiusDip;
+        m_lastAppliedTransparency = m_theme.transparency;
+        m_glass.SetMenuBarBackdropState(allowBlurByRadius, wantTint, m_barOpacity, m_customBlurRadiusDip);
+    }
+    m_effectiveDark = wantDark;
+    m_hideScrimAndSep = hideScrim;
+
+    if (forceRedraw || fgChanged || tintChanged) {
+        Redraw();
     }
 }
 
@@ -629,118 +807,252 @@ void MenuBarWindow::RefreshAdaptiveColor(bool forceRedraw) {
         return;
     }
 
-    bool wantBlur = false;
-    RgbaColor wantTint{0, 0, 0, 0};
-    bool wantDark = m_theme.dark;
-    bool hideScrim = true;
-
-    // 关键修复（需求1）：消除 2% -> 4% 时切换分支 + DWM 暗底 + 12% 遮罩突变，
-    // 仅在 0%（<= 0.002f）时作为完全无底模式，1%~90% 全程走同一条连续平滑 HostBackdrop 曲线！
+    // 关键修复：仅在 0%（<= 0.002f）时作为完全无底模式，1%~90% 全程走同一条连续平滑 HostBackdrop 曲线！
     const bool pureTransRequested = (m_barStyle == L"transparent") ||
                                     (m_barStyle == L"glass" && m_barOpacity <= 0.002f);
 
-    auto sampleWallpaperOrEdge = [&](uint8_t& sr, uint8_t& sg, uint8_t& sb) -> bool {
-        if (IsVertical()) {
-            const int sampleX = (m_position == L"right") ? (m_barLeftPx - 3) : (m_barLeftPx + m_widthPx + 3);
-            return SampleVerticalStripColor(sampleX, m_monTopPx, m_heightPx, sr, sg, sb);
-        }
-        const int transparentSampleY = (!m_lastAppliedBlur && m_lastAppliedTint.a == 0)
-                                           ? (static_cast<int>(mi.rcMonitor.top) + 1)
-                                           : (static_cast<int>(mi.rcMonitor.top) + m_heightPx + 3);
-        return SampleHorizontalStripColor(m_monLeftPx, transparentSampleY, m_widthPx, sr, sg, sb);
-    };
-
-    if (pureTransRequested) {
-        wantBlur = false;
-        wantTint = {0, 0, 0, 0};
-        hideScrim = true;
-        uint8_t sr = 0, sg = 0, sb = 0;
-        if (sampleWallpaperOrEdge(sr, sg, sb)) {
-            wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, true);
-        }
-    } else if (m_barStyle == L"adaptive") {
-        int maxWinSampleY = 0;
-        if (!IsVertical() && FindTopMaximizedAppSampleY(m_monitor, mi, m_heightPx, m_dpiScale, maxWinSampleY)) {
-            uint8_t sr = 24, sg = 28, sb = 36;
-            if (SampleHorizontalStripColor(m_monLeftPx, maxWinSampleY, m_widthPx, sr, sg, sb)) {
-                wantBlur = false;
-                wantTint = {sr, sg, sb, 248};
-                wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, false);
-                hideScrim = true;
-            }
-        } else {
-            wantBlur = false;
-            wantTint = {0, 0, 0, 0};
-            hideScrim = true;
-            uint8_t sr = 0, sg = 0, sb = 0;
-            if (sampleWallpaperOrEdge(sr, sg, sb)) {
-                wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, true);
-            }
-        }
-    } else {
-        wantBlur = true;
+    // 经典毛玻璃（>= 22% 浓度）无需任何屏幕读回，直接在 UI 线程零阻塞即时生效
+    if (!pureTransRequested && m_barStyle != L"adaptive") {
         const float effAlpha = mathx::Clamp(m_barOpacity, 0.0f, 0.90f);
         const auto a = static_cast<uint8_t>(std::lround(effAlpha * 255.0f));
-        wantTint = m_theme.dark ? RgbaColor{22, 26, 36, a} : RgbaColor{250, 252, 255, a};
-        if (effAlpha < 0.22f) {
-            uint8_t sr = m_theme.dark ? 40 : 236;
-            uint8_t sg = m_theme.dark ? 44 : 240;
-            uint8_t sb = m_theme.dark ? 52 : 246;
-            sampleWallpaperOrEdge(sr, sg, sb);
-            uint8_t effR = sr, effG = sg, effB = sb;
-            launchpad_logic::CompositeTintOverBackground(
-                sr, sg, sb, wantTint.r, wantTint.g, wantTint.b, effAlpha, effR, effG, effB);
-            wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(effR, effG, effB, true);
-        } else {
-            wantDark = m_theme.dark;
+        const RgbaColor wantTint = m_theme.dark ? RgbaColor{22, 26, 36, a} : RgbaColor{250, 252, 255, a};
+        if (effAlpha >= 0.22f) {
+            m_asyncColorGen->fetch_add(1, std::memory_order_acq_rel);
+            m_adaptiveColorRetryPending = false;
+            ApplyAdaptiveVisualState(true, wantTint, m_theme.dark, false, forceRedraw);
+            return;
         }
-        hideScrim = false;
+        // 低浓度毛玻璃拖动滑块时先即时刷新透明度（0ms 响应），后台线程随后补精确前景色反差
+        if (forceRedraw) {
+            ApplyAdaptiveVisualState(true, wantTint, m_effectiveDark, false, true);
+        }
+    } else if (pureTransRequested && forceRedraw) {
+        ApplyAdaptiveVisualState(false, {0, 0, 0, 0}, m_effectiveDark, true, true);
     }
 
-    // 1% 级高精度响应：同时同步透明度、透明能力与强制刷新状态，避免 m_glass.m_tintAlphaOverride 停留在过期旧值
-    const bool tintChanged = forceRedraw ||
-                             (wantBlur != m_lastAppliedBlur) ||
-                             (wantTint.r != m_lastAppliedTint.r) ||
-                             (wantTint.g != m_lastAppliedTint.g) ||
-                             (wantTint.b != m_lastAppliedTint.b) ||
-                             (wantTint.a != m_lastAppliedTint.a) ||
-                             (std::fabs(m_barOpacity - m_lastAppliedOpacity) > 0.002f) ||
-                             (m_theme.transparency != m_lastAppliedTransparency);
-    const bool fgChanged = (wantDark != m_effectiveDark) || (hideScrim != m_hideScrimAndSep);
+    // v4.0.3 P2 性能精修：彻底移除 UI 主线程同步 GetDC(nullptr)+StretchBlt 读回，
+    // 统一在低优先级后台线程异步取样并通过 kAdaptiveColorReadyMsg 投递结果，消除 HDR/VRR/游戏切窗 GPU 冲刷毛刺！
+    const bool isVertical = IsVertical();
+    const bool hasMaxApp = (!pureTransRequested && m_barStyle == L"adaptive" && !isVertical);
+    int maxWinSampleY = 0;
+    const bool foundMaxApp =
+        hasMaxApp && FindTopMaximizedAppSampleY(m_monitor, mi, m_heightPx, m_dpiScale, maxWinSampleY);
 
-    if (tintChanged) {
-        m_lastAppliedBlur = wantBlur;
-        m_lastAppliedTint = wantTint;
-        m_lastAppliedOpacity = m_barOpacity;
-        m_lastAppliedTransparency = m_theme.transparency;
-        m_glass.SetMenuBarBackdropState(wantBlur, wantTint, m_barOpacity);
-    }
-    m_effectiveDark = wantDark;
-    m_hideScrimAndSep = hideScrim;
+    const int edgeSampleX = (m_position == L"right") ? (m_barLeftPx - 3) : (m_barLeftPx + m_widthPx + 3);
+    const int edgeSampleY = (!m_lastAppliedBlur && m_lastAppliedTint.a == 0)
+                                ? (static_cast<int>(mi.rcMonitor.top) + 1)
+                                : (static_cast<int>(mi.rcMonitor.top) + m_heightPx + 3);
 
-    if (forceRedraw || fgChanged || tintChanged) {
-        Redraw();
+    const uint64_t gen = m_asyncColorGen->fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (m_asyncColorBusy->exchange(true, std::memory_order_acq_rel)) {
+        m_adaptiveColorRetryPending = true;
+        return;
     }
+    m_adaptiveColorRetryPending = false;
+
+    const HWND targetHwnd = m_hwnd;
+    const std::wstring barStyle = m_barStyle;
+    const float barOpacity = m_barOpacity;
+    const float customBlur = m_customBlurRadiusDip;
+    const bool themeDark = m_theme.dark;
+    const int monLeftPx = m_monLeftPx;
+    const int monTopPx = m_monTopPx;
+    const int widthPx = m_widthPx;
+    const int heightPx = m_heightPx;
+
+    auto mu = m_asyncColorMutex;
+    auto pending = m_asyncColorPending;
+    auto busy = m_asyncColorBusy;
+    auto genAtom = m_asyncColorGen;
+
+    std::thread([targetHwnd, mu, pending, busy, genAtom, gen, forceRedraw, pureTransRequested, barStyle, barOpacity,
+                 customBlur, themeDark, isVertical, foundMaxApp, maxWinSampleY, edgeSampleX, edgeSampleY, monLeftPx,
+                 monTopPx, widthPx, heightPx]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        AdaptiveSampleResult res{};
+        res.gen = gen;
+        res.forceRedraw = forceRedraw;
+        res.wantDark = themeDark;
+
+        auto sampleEdge = [&](uint8_t& sr, uint8_t& sg, uint8_t& sb) -> bool {
+            if (isVertical) {
+                return SampleVerticalStripColor(edgeSampleX, monTopPx, heightPx, sr, sg, sb);
+            }
+            return SampleHorizontalStripColor(monLeftPx, edgeSampleY, widthPx, sr, sg, sb);
+        };
+
+        if (pureTransRequested) {
+            res.wantBlur = false;
+            res.wantTint = {0, 0, 0, 0};
+            res.hideScrim = true;
+            uint8_t sr = 0, sg = 0, sb = 0;
+            if (sampleEdge(sr, sg, sb)) {
+                res.wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, true);
+            }
+            res.valid = true;
+        } else if (barStyle == L"adaptive") {
+            if (foundMaxApp) {
+                uint8_t sr = 24, sg = 28, sb = 36;
+                if (SampleHorizontalStripColor(monLeftPx, maxWinSampleY, widthPx, sr, sg, sb)) {
+                    res.wantBlur = false;
+                    res.wantTint = {sr, sg, sb, 248};
+                    res.wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, false);
+                    res.hideScrim = true;
+                    res.valid = true;
+                }
+            }
+            if (!res.valid) {
+                // 模块5 #3：adaptive 桌面态尊重用户的模糊半径滑块（>0.5px 即开启通透液态背景模糊折射）
+                res.wantBlur = (customBlur > 0.5f);
+                res.wantTint = {0, 0, 0, 0};
+                res.hideScrim = true;
+                uint8_t sr = 0, sg = 0, sb = 0;
+                if (sampleEdge(sr, sg, sb)) {
+                    res.wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(sr, sg, sb, true);
+                }
+                res.valid = true;
+            }
+        } else {
+            res.wantBlur = true;
+            const float effAlpha = mathx::Clamp(barOpacity, 0.0f, 0.90f);
+            const auto a = static_cast<uint8_t>(std::lround(effAlpha * 255.0f));
+            res.wantTint = themeDark ? RgbaColor{22, 26, 36, a} : RgbaColor{250, 252, 255, a};
+            uint8_t sr = themeDark ? 40 : 236;
+            uint8_t sg = themeDark ? 44 : 240;
+            uint8_t sb = themeDark ? 52 : 246;
+            sampleEdge(sr, sg, sb);
+            uint8_t effR = sr, effG = sg, effB = sb;
+            launchpad_logic::CompositeTintOverBackground(sr, sg, sb, res.wantTint.r, res.wantTint.g, res.wantTint.b,
+                                                         effAlpha, effR, effG, effB);
+            res.wantDark = launchpad_logic::ShouldUseWhiteMenuBarForeground(effR, effG, effB, true);
+            res.hideScrim = false;
+            res.valid = true;
+        }
+
+        if (gen == genAtom->load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(*mu);
+            *pending = res;
+        }
+        busy->store(false, std::memory_order_release);
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, kAdaptiveColorReadyMsg, 0, 0);
+        }
+    }).detach();
 }
 
 void MenuBarWindow::SetFullscreenHidden(bool hidden) {
     if (m_fullscreenHidden == hidden) return;
     m_fullscreenHidden = hidden;
     if (!m_enabled || !m_hwnd) return;
-    // UX-03：全屏视频/游戏本身覆盖物理屏 rcMonitor（不受 rcWork 限制），
-    // 进出全屏仅隐藏/显示菜单栏窗口本身，严禁反复注销/重建 AppBar 或广播 SPI_SETWORKAREA 导致桌面图标重排！
+    // UX-03 & BUG-1：普通未切分辨率全屏进出仅隐藏/显示窗口不抖动工作区；
+    // 但若在低分辨率独占全屏期间发生了 WM_DISPLAYCHANGE / Explorer 重置工作区导致边缘预留丢失或未注册，
+    // 退出全屏瞬间必须立即调用 EnsureWorkAreaReserved() 自动补注册并恢复边缘工作区！
     if (hidden) {
+        CancelImeRefresh();
         ShowWindow(m_hwnd, SW_HIDE);
     } else if (EffectiveAutoHide()) {
+        m_pendingAppBarReregister = false;
         m_autoHideRevealed = false;
         m_autoHideSlide = 1.0f;
         ShowWindow(m_hwnd, SW_HIDE);
         SetTimer(m_hwnd, kTimerAutoHide, 65, nullptr);
     } else {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, m_barLeftPx, m_barTopPx, m_widthPx, m_heightPx,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        const HWND zTarget = m_tempPassThrough ? HWND_NOTOPMOST : HWND_TOPMOST;
+        SetWindowPos(m_hwnd, zTarget, m_barLeftPx, m_barTopPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | (m_tempPassThrough ? SWP_NOZORDER : 0));
+        if (m_reserveTop) {
+            if (m_pendingAppBarReregister || !m_appBarRegistered) {
+                m_pendingAppBarReregister = false;
+                m_lastAppBarRect = {};
+            }
+            EnsureWorkAreaReserved();
+        }
         m_glass.ReapplyWindowBlurAccent();
         RefreshAdaptiveColor(true);
+    }
+}
+
+void MenuBarWindow::HandleTaskbarCreated() {
+    // Explorer's registration table belongs to its process, not to this HWND.
+    ++m_appBarEpoch;
+    m_appBarRetryCount = 0;
+    m_appBarRegistered=false;
+    m_lastAppBarRect={};
+    m_lastAppBarCallbackMs=0;
+    m_pendingAppBarReregister=m_enabled && m_reserveTop && !EffectiveAutoHide();
+}
+
+void MenuBarWindow::RetryPendingAppBar() {
+    if (!m_hwnd || m_inAppBarUpdate || m_fullscreenHidden) return;
+    if (!m_pendingAppBarRemoval && !m_pendingAppBarReregister && !m_appBarRegistered) return;
+    const auto shell = AppBarExplorer::Current();
+    if (!shell.Ready()) return;
+    if (m_appBarRegistered && shell != m_registeredExplorer) HandleTaskbarCreated();
+    if (!m_pendingAppBarRemoval && !m_pendingAppBarReregister) return;
+    if (m_appBarRetryCount >= 3) return;
+    ++m_appBarRetryCount;
+    EnsureWorkAreaReserved();
+}
+
+void MenuBarWindow::EnsureWorkAreaReserved() {
+    if (m_inAppBarUpdate || !m_hwnd) return;
+    if (m_pendingAppBarRemoval) {
+        UnregisterTopAppBar();
+        if (m_pendingAppBarRemoval) return;
+    }
+    if (!IsOccupyingWorkArea()) return;
+    if (m_pendingAppBarReregister) m_lastAppBarRect = {};
+    RegisterTopAppBar();
+}
+
+void MenuBarWindow::SetTemporaryInputPassThrough(bool passThrough, HWND belowOverlayHwnd) {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        m_tempPassThrough = passThrough;
+        return;
+    }
+    if (passThrough) {
+        if (!m_tempPassThrough) {
+            m_tempPassThrough = true;
+            m_dropStaleUntilPress = true;
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            CancelTrayMenuRequest();
+            m_bgDragDetached = false;
+            m_hoverIndex = m_pressedBgItemIdx = m_pressedHitIndex = -1;
+            m_pressedBgPinKey.clear();
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            if (!m_hwnd || !IsWindow(m_hwnd) || !m_tempPassThrough) return;
+        }
+        const LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+        if ((ex & WS_EX_TRANSPARENT) == 0) {
+            SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+        }
+        if (belowOverlayHwnd && IsWindow(belowOverlayHwnd)) {
+            SetWindowPos(m_hwnd, belowOverlayHwnd, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            if (HWND hIsland = island_ipc::FindManagedIslandWindow();
+                hIsland && IsWindowVisible(hIsland) && m_monitor &&
+                MonitorFromWindow(hIsland, MONITOR_DEFAULTTONULL) == m_monitor) {
+                SetWindowPos(hIsland, belowOverlayHwnd, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            }
+        }
+    } else if (m_tempPassThrough) {
+        m_tempPassThrough = false;
+        const LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+        if ((ex & WS_EX_TRANSPARENT) != 0) {
+            SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+        }
+        if (m_enabled && !m_fullscreenHidden && !EffectiveAutoHide()) {
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            if (HWND hIsland = island_ipc::FindManagedIslandWindow();
+                hIsland && IsWindowVisible(hIsland) && m_monitor &&
+                MonitorFromWindow(hIsland, MONITOR_DEFAULTTONULL) == m_monitor) {
+                SetWindowPos(hIsland, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        }
     }
 }
 
@@ -851,12 +1163,16 @@ std::vector<std::wstring> ResolveMatchingTrayPinKeys(const std::vector<Backgroun
             }
             const std::wstring bgExeLow = AppResolver::NormalizeLower(bg.exePath);
             const std::wstring bgNameLow = AppResolver::NormalizeLower(bg.name);
+            // Item 10D 修复：禁止 2 字符短名（如 "qq"）做模糊子串匹配误伤 "qq音乐"/"qq浏览器"/"qq拼音"！
+            const bool safeNameMatch =
+                !nameLow.empty() && !bgNameLow.empty() &&
+                (bgNameLow == nameLow ||
+                 (bgNameLow.size() >= 3 && nameLow.size() >= 3 &&
+                  (nameLow.find(bgNameLow) != std::wstring::npos ||
+                   bgNameLow.find(nameLow) != std::wstring::npos)));
             if ((!exeLow.empty() && !bgExeLow.empty() && bgExeLow == exeLow) ||
                 (!exeStemLow.empty() && bg.pinKey == exeStemLow) ||
-                (!idLow.empty() && bg.pinKey == idLow) ||
-                (!nameLow.empty() && !bgNameLow.empty() &&
-                 (bgNameLow == nameLow || nameLow.find(bgNameLow) != std::wstring::npos ||
-                  bgNameLow.find(nameLow) != std::wstring::npos))) {
+                (!idLow.empty() && bg.pinKey == idLow) || safeNameMatch) {
                 addUnique(bg.pinKey);
                 continue;
             }
@@ -882,6 +1198,7 @@ void MenuBarWindow::TriggerTrayAppAttention(const std::wstring& appName, const s
                                             const std::wstring& exeLower, DWORD pid) {
     if (m_bgApps.empty()) {
         m_bgApps = TrayBridge::GetCachedBackgroundApps();
+        m_trayMenuRequest.ObserveRows(m_bgApps);
     }
     const auto keys = ResolveMatchingTrayPinKeys(m_bgApps, appName, appId, exeLower, pid);
     if (keys.empty()) return;
@@ -967,11 +1284,26 @@ void MenuBarWindow::SetActiveAppName(const std::wstring& appName) {
     }
 }
 
+void MenuBarWindow::RefreshNetworkAsync(bool force) {
+    if (!m_hwnd) return;
+    const auto now = GetTickCount64();
+    if (!force && m_lastNetworkRequestMs && now - m_lastNetworkRequestMs < 2000) return;
+    m_lastNetworkRequestMs = now;
+    // Keep the window thread out of profile/WLAN/route calls, including cold start and wake.
+    m_asyncNetwork.Request(force, [](bool fresh) {
+        struct Apartment {
+            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+            ~Apartment() { if (SUCCEEDED(hr)) RoUninitialize(); }
+        } apartment;
+        return SystemAudio::QueryNetworkStatus(fresh);
+    }, [target = m_hwnd] { PostMessageW(target, kNetworkReadyMsg, 0, 0); });
+}
+
 void MenuBarWindow::RefreshStatus(bool forceNetRefresh) {
     if (!m_enabled || m_fullscreenHidden) return;
     RefreshAdaptiveColor(false);
-    const std::wstring newClock = FormatMacClock(IsVertical());
-    const NetworkStatusInfo newNet = SystemAudio::QueryNetworkStatus(forceNetRefresh);
+    const std::wstring newClock = FormatMacClock(m_clockOptions, IsVertical());
+    RefreshNetworkAsync(forceNetRefresh);
     float newVol = m_volumeLevel;
     bool newMuted = m_volumeMuted;
     SystemAudio::GetVolume(newVol, newMuted);
@@ -983,44 +1315,14 @@ void MenuBarWindow::RefreshStatus(bool forceNetRefresh) {
         auto cached = TrayBridge::GetCachedBackgroundApps();
         if (!cached.empty()) {
             m_bgApps = std::move(cached);
+            m_trayMenuRequest.ObserveRows(m_bgApps);
         }
     }
-    // 需求 7 优化：每 2 次 ≈ 6s 同步一次后台托盘图标，避免已退出软件残留滞后
-    if (m_bgApps.empty() || (++m_bgRefreshCounter % 2 == 0)) {
-        bool expected = false;
-        if (m_asyncBgBusy->compare_exchange_strong(expected, true)) {
-            HWND targetHwnd = m_hwnd;
-            auto mtx = m_asyncBgMutex;
-            auto outVec = m_asyncBgPending;
-            auto busyFlag = m_asyncBgBusy;
-            std::thread([targetHwnd, mtx, outVec, busyFlag]() {
-                try {
-                    struct ComInitGuard {
-                        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                        ~ComInitGuard() {
-                            if (SUCCEEDED(hr)) CoUninitialize();
-                        }
-                    } comGuard;
-                    auto fresh = TrayBridge::EnumerateBackgroundApps(96);
-                    {
-                        std::lock_guard<std::mutex> lk(*mtx);
-                        *outVec = std::move(fresh);
-                    }
-                } catch (...) {
-                }
-                busyFlag->store(false);
-                if (targetHwnd && IsWindow(targetHwnd)) {
-                    PostMessageW(targetHwnd, kBgAppsReadyMsg, 0, 0);
-                }
-            }).detach();
-        }
-    }
+    // 每 3s 同步一次后台托盘图标；若刚发生过托盘点击/右键菜单交互则强制跳过 UIA 缓存，确保退出后迅速消失
+    ++m_bgRefreshCounter;
+    RefreshTrayAsync(TrayBridge::IsWithinUserTrayClickSuppressionWindow(6000));
 
-    const bool changed = (newClock != m_clockText) || (newNet.connected != m_netStatus.connected) ||
-                         (newNet.hasWifiAdapter != m_netStatus.hasWifiAdapter) ||
-                         (newNet.wifiConnected != m_netStatus.wifiConnected) ||
-                         (newNet.ethernetConnected != m_netStatus.ethernetConnected) ||
-                         (newNet.wifiSignal != m_netStatus.wifiSignal) ||
+    const bool changed = (newClock != m_clockText) ||
                          (std::fabs(newVol - m_volumeLevel) > 0.02f) || (newMuted != m_volumeMuted) ||
                          (newBat.hasBattery != m_battery.hasBattery) ||
                          (newBat.percent != m_battery.percent) || (newBat.charging != m_battery.charging) ||
@@ -1028,7 +1330,6 @@ void MenuBarWindow::RefreshStatus(bool forceNetRefresh) {
                          (newUnread != m_unreadNotifs);
 
     m_clockText = newClock;
-    m_netStatus = newNet;
     m_volumeLevel = newVol;
     m_volumeMuted = newMuted;
     m_battery = newBat;
@@ -1040,135 +1341,182 @@ void MenuBarWindow::RefreshStatus(bool forceNetRefresh) {
     }
 }
 
-void MenuBarWindow::RegisterTopAppBar() {
-    if (!m_hwnd || !m_monitor || m_inAppBarUpdate) return;
-    HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (primary && IsHungAppWindow(primary)) return;
+void MenuBarWindow::SyncVolumeState(float level, bool muted) {
+    auto waveTier = [](float v, bool m) -> int {
+        if (m || v <= 0.005f) return 0;
+        if (v < 0.34f) return 1;
+        if (v < 0.67f) return 2;
+        return 3;
+    };
+    const float clamped = mathx::Clamp(level, 0.0f, 1.0f);
+    const int prevTier = waveTier(m_volumeLevel, m_volumeMuted);
+    const int nextTier = waveTier(clamped, muted);
+    const bool deltaSignificant = (std::fabs(clamped - m_volumeLevel) >= 0.06f) || (muted != m_volumeMuted);
+    m_volumeLevel = clamped;
+    m_volumeMuted = muted;
+    if (m_enabled && !m_fullscreenHidden && (prevTier != nextTier || deltaSignificant)) {
+        Redraw();
+    }
+}
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(m_monitor, &mi)) return;
+void MenuBarWindow::RegisterTopAppBar() {
+    m_pendingAppBarReregister = true;
+    if (m_inAppBarUpdate) {
+        ++m_appBarRevision;
+        return;
+    }
+    if (!m_hwnd || !m_monitor || !IsOccupyingWorkArea()) return;
+    if (m_pendingAppBarRemoval) {
+        UnregisterTopAppBar();
+        m_pendingAppBarReregister = true;
+        if (m_pendingAppBarRemoval || !m_hwnd || !IsOccupyingWorkArea()) return;
+    }
+    const auto revision = ++m_appBarRevision;
+    const auto shell = AppBarExplorer::Current();
+    if (!shell.Ready()) return;
+    if (m_registeredExplorer != shell || m_registeredOwner != m_hwnd) {
+        m_appBarRegistered = false;
+        m_registeredOwner = nullptr;
+        m_lastAppBarRect = {};
+    }
+    const auto epoch = m_appBarEpoch;
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(m_monitor,&mi)) return;
 
     m_inAppBarUpdate = true;
-    APPBARDATA abd{};
-    abd.cbSize = sizeof(abd);
-    abd.hWnd = m_hwnd;
-    abd.uCallbackMessage = kTopAppBarCallbackMsg;
-    if (!m_appBarRegistered) {
-        if (!SHAppBarMessage(ABM_NEW, &abd)) {
-            m_inAppBarUpdate = false;
-            return;
-        }
-        m_appBarRegistered = true;
-    }
-
-    const UINT edge = Edge();
-    abd.uEdge = edge;
-    abd.rc = mi.rcMonitor;
-    if (edge == ABE_LEFT) {
-        abd.rc.right = abd.rc.left + m_widthPx;
-    } else if (edge == ABE_RIGHT) {
-        abd.rc.left = abd.rc.right - m_widthPx;
-    } else {
-        abd.rc.bottom = abd.rc.top + m_heightPx;
-    }
-
-    // 关键自愈：不仅比对 m_lastAppBarRect，更要核查真实系统 mi.rcWork 是否已被 Explorer/隐藏任务栏/全屏退出刷回 0！
-    bool workAreaLost = false;
-    if (edge == ABE_TOP && mi.rcWork.top < mi.rcMonitor.top + m_heightPx - 1) {
-        workAreaLost = true;
-    } else if (edge == ABE_LEFT && mi.rcWork.left < mi.rcMonitor.left + m_widthPx - 1) {
-        workAreaLost = true;
-    } else if (edge == ABE_RIGHT && mi.rcWork.right > mi.rcMonitor.right - m_widthPx + 1) {
-        workAreaLost = true;
-    }
-
-    if (!EqualRect(&abd.rc, &m_lastAppBarRect) || workAreaLost) {
-        SHAppBarMessage(ABM_QUERYPOS, &abd);
-        if (edge == ABE_LEFT) {
-            abd.rc.right = abd.rc.left + m_widthPx;
-        } else if (edge == ABE_RIGHT) {
-            abd.rc.left = abd.rc.right - m_widthPx;
-        } else {
-            abd.rc.bottom = abd.rc.top + m_heightPx;
-        }
-        SHAppBarMessage(ABM_SETPOS, &abd);
-        m_lastAppBarRect = abd.rc;
-
-        // 二次核查：SPI_SETWORKAREA 在 Win32 中仅作用于主显示器！严禁对副屏调用（否则副屏 rcWork 永不匹配，
-        // 会触发 650ms 自激循环广播 WM_SETTINGCHANGE + SetWindowPos 风暴，导致副屏浏览器指针冻结与闪烁！）
-        MONITORINFO miAfter{sizeof(miAfter)};
-        if (GetMonitorInfoW(m_monitor, &miAfter) && ((miAfter.dwFlags & MONITORINFOF_PRIMARY) != 0)) {
-            RECT fixedWork = miAfter.rcWork;
-            bool needForceWork = false;
-            if (edge == ABE_TOP && fixedWork.top < miAfter.rcMonitor.top + m_heightPx) {
-                fixedWork.top = miAfter.rcMonitor.top + m_heightPx;
-                needForceWork = true;
-            } else if (edge == ABE_LEFT && fixedWork.left < miAfter.rcMonitor.left + m_widthPx) {
-                fixedWork.left = miAfter.rcMonitor.left + m_widthPx;
-                needForceWork = true;
-            } else if (edge == ABE_RIGHT && fixedWork.right > miAfter.rcMonitor.right - m_widthPx) {
-                fixedWork.right = miAfter.rcMonitor.right - m_widthPx;
-                needForceWork = true;
+    const auto ready = [&] {
+        return revision == m_appBarRevision && epoch == m_appBarEpoch &&
+               m_hwnd && IsOccupyingWorkArea() && shell.Ready();
+    };
+    const auto update = [&]() -> bool {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = m_hwnd;
+        abd.uCallbackMessage = kTopAppBarCallbackMsg;
+        if (!ready()) return false;
+        if (!m_appBarRegistered) {
+            const bool added = SHAppBarMessage(ABM_NEW,&abd) != 0;
+            if (added) {
+                m_registeredExplorer = shell;
+                m_registeredOwner = abd.hWnd;
+                m_appBarRegistered = epoch == m_appBarEpoch;
+            } else if (m_registeredOwner == abd.hWnd && shell == m_registeredExplorer && ready()) {
+                // A delayed TaskbarCreated may arrive after a successful rebind.
+                // Only withdraw our own previously confirmed registration once.
+                m_registeredOwner = nullptr;
+                if (!SHAppBarMessage(ABM_REMOVE,&abd))
+                    LOG(L"MenuBarWindow: duplicate AppBar cleanup refused");
             }
-            if (needForceWork) {
-                SystemParametersInfoW(SPI_SETWORKAREA, 0, &fixedWork, 0);
-                SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
-                m_manualWorkAreaApplied = true;
-                m_manualWorkAreaEdge = edge;
+            if (!added || !ready()) return false;
+        }
+        const UINT edge=Edge();
+        const auto extent=[&] {
+            if (edge==ABE_LEFT) abd.rc.right=abd.rc.left+m_widthPx;
+            else if (edge==ABE_RIGHT) abd.rc.left=abd.rc.right-m_widthPx;
+            else abd.rc.bottom=abd.rc.top+m_heightPx;
+        };
+        abd.uEdge=edge;
+        abd.rc=mi.rcMonitor;
+        extent();
+        const RECT requested=abd.rc;
+        const auto lost=[&](const RECT& work,const RECT& bar) {
+            if (edge==ABE_LEFT) return work.left<bar.right;
+            if (edge==ABE_RIGHT) return work.right>bar.left;
+            return work.top<bar.bottom;
+        };
+        if (EqualRect(&requested,&m_lastAppBarRect) && !lost(mi.rcWork,requested)) return true;
+        if (!SHAppBarMessage(ABM_QUERYPOS,&abd) || !ready()) return false;
+        extent();
+        if (!SHAppBarMessage(ABM_SETPOS,&abd) || !ready()) return false;
+        m_lastAppBarRect = requested;
+        MONITORINFO after{sizeof(after)};
+        if (GetMonitorInfoW(m_monitor,&after) && (after.dwFlags&MONITORINFOF_PRIMARY) &&
+            desktop_recovery::SameRect(after.rcMonitor,mi.rcMonitor) && lost(after.rcWork,abd.rc)) {
+            RECT fixed=after.rcWork;
+            LONG& limit=edge==ABE_LEFT ? fixed.left : edge==ABE_RIGHT ? fixed.right : fixed.top;
+            const LONG previous=limit;
+            limit=edge==ABE_LEFT ? abd.rc.right : edge==ABE_RIGHT ? abd.rc.left : abd.rc.bottom;
+            if (desktop_recovery::SetPrimaryArea(fixed)) {
+                if (!m_manualWorkAreaApplied || m_manualWorkAreaEdge!=edge || m_manualAfter!=previous ||
+                    !desktop_recovery::SameRect(after.rcMonitor,m_manualMonitor)) m_manualBefore=previous;
+                m_manualWorkAreaApplied=true;
+                m_manualWorkAreaEdge=edge;
+                m_manualMonitor=after.rcMonitor;
+                m_manualAfter=limit;
+                if (!ready()) return false;
+                SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+            } else {
+                return false;
             }
         }
+        if (!ready()) return false;
         TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
-    }
+        return ready();
+    };
+    const bool committed = update();
     m_inAppBarUpdate = false;
+    if (m_pendingAppBarRemoval) {
+        const bool reapply = m_pendingAppBarReregister;
+        UnregisterTopAppBar();
+        if (reapply && ShouldOccupyWorkAreaWhenNotFullscreen()) m_pendingAppBarReregister = true;
+    } else {
+        m_pendingAppBarReregister = !committed && ShouldOccupyWorkAreaWhenNotFullscreen();
+        if (committed) m_appBarRetryCount = 0;
+        else m_lastAppBarRect = {};
+    }
 }
 
 void MenuBarWindow::UnregisterTopAppBar() {
-    if (!m_appBarRegistered || !m_hwnd) return;
+    ++m_appBarRevision;
+    m_pendingAppBarReregister = false;
+    if (m_inAppBarUpdate) {
+        m_pendingAppBarRemoval = true;
+        return;
+    }
+    m_pendingAppBarRemoval = false;
+    if (!m_appBarRegistered && !m_manualWorkAreaApplied) return;
     m_inAppBarUpdate = true;
-    APPBARDATA abd{};
-    abd.cbSize = sizeof(abd);
-    abd.hWnd = m_hwnd;
-    SHAppBarMessage(ABM_REMOVE, &abd);
-    m_appBarRegistered = false;
+    if (m_appBarRegistered && m_registeredOwner) {
+        const auto shell = AppBarExplorer::Current();
+        if (m_registeredOwner != m_hwnd || (shell.hwnd && shell != m_registeredExplorer)) {
+            m_registeredOwner = nullptr;
+        } else if (shell.Ready()) {
+            APPBARDATA abd{};
+            abd.cbSize = sizeof(abd);
+            abd.hWnd = m_registeredOwner;
+            if (SHAppBarMessage(ABM_REMOVE,&abd)) m_registeredOwner = nullptr;
+        }
+    }
+    m_appBarRegistered = m_appBarRegistered && m_registeredOwner != nullptr;
     m_lastAppBarRect = {};
-
-    const bool restoreManual = m_manualWorkAreaApplied;
-    const UINT prevEdge = m_manualWorkAreaEdge;
-    m_manualWorkAreaApplied = false;
-    if (restoreManual && m_monitor) {
-        MONITORINFO miAfter{sizeof(miAfter)};
-        if (GetMonitorInfoW(m_monitor, &miAfter) && ((miAfter.dwFlags & MONITORINFOF_PRIMARY) != 0)) {
-            RECT restored = miAfter.rcWork;
-            bool needRestore = false;
-            APPBARDATA tb{};
-            tb.cbSize = sizeof(tb);
-            const bool hasTaskbarPos = (SHAppBarMessage(ABM_GETTASKBARPOS, &tb) != 0);
-            if (prevEdge == ABE_TOP && restored.top > miAfter.rcMonitor.top) {
-                if (!hasTaskbarPos || tb.uEdge != ABE_TOP) {
-                    restored.top = miAfter.rcMonitor.top;
-                    needRestore = true;
+    if (m_manualWorkAreaApplied) {
+        MONITORINFO mi{};
+        if (desktop_recovery::PrimaryInfo(mi)) {
+            const auto owned=desktop_recovery::Snapshot().area;
+            const auto edge=m_manualWorkAreaEdge;
+            RECT restored=mi.rcWork;
+            LONG& limit=edge==ABE_LEFT ? restored.left : edge==ABE_RIGHT ? restored.right : restored.top;
+            if (owned.pending) {
+                // Let a nested SPI update finish before checking its result.
+            } else if (limit!=m_manualAfter || !desktop_recovery::SameRect(mi.rcMonitor,m_manualMonitor) ||
+                !desktop_recovery::OwnsArea(owned,mi)) {
+                // The shell, monitor layout or another appbar has taken over.
+                m_manualWorkAreaApplied=false;
+            } else {
+                limit=m_manualBefore;
+                if (desktop_recovery::SetPrimaryArea(restored)) {
+                    m_manualWorkAreaApplied=false;
+                    SendNotifyMessageW(HWND_BROADCAST,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
                 }
-            } else if (prevEdge == ABE_LEFT && restored.left > miAfter.rcMonitor.left) {
-                if (!hasTaskbarPos || tb.uEdge != ABE_LEFT) {
-                    restored.left = miAfter.rcMonitor.left;
-                    needRestore = true;
-                }
-            } else if (prevEdge == ABE_RIGHT && restored.right < miAfter.rcMonitor.right) {
-                if (!hasTaskbarPos || tb.uEdge != ABE_RIGHT) {
-                    restored.right = miAfter.rcMonitor.right;
-                    needRestore = true;
-                }
-            }
-            if (needRestore) {
-                SystemParametersInfoW(SPI_SETWORKAREA, 0, &restored, 0);
-                SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
             }
         }
     }
-
+    m_pendingAppBarRemoval = m_appBarRegistered || m_manualWorkAreaApplied;
     m_inAppBarUpdate = false;
-    if (m_monitor) TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+    if (!m_pendingAppBarRemoval) {
+        m_appBarRetryCount = 0;
+        if (m_monitor) TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+    }
 }
 
 void MenuBarWindow::RebuildLayout() {
@@ -1278,7 +1626,7 @@ void MenuBarWindow::RebuildLayout() {
         if (!m_gfx || !fmt || txt.empty()) return 40.0f * sc;
         winrt::com_ptr<IDWriteTextLayout> layout;
         if (SUCCEEDED(m_gfx->DWriteFactory()->CreateTextLayout(
-                txt.c_str(), static_cast<UINT32>(txt.size()), fmt, 360.0f * m_dpiScale * sc,
+                txt.c_str(), static_cast<UINT32>(txt.size()), fmt, 440.0f * m_dpiScale * sc,
                 m_heightDip * m_dpiScale, layout.put())) &&
             layout) {
             DWRITE_TEXT_METRICS tm{};
@@ -1334,8 +1682,8 @@ void MenuBarWindow::RebuildLayout() {
     };
 
     if (!IsSystemItemHidden(L"clock")) {
-        const float clockW = mathx::Clamp(measureTextDip(m_clockText, m_regFmt.get()) + 24.0f * sc,
-                                          122.0f * sc, 210.0f * sc);
+        const float clockW = mathx::Clamp(measureTextDip(m_clockText, m_regFmt.get()) + 22.0f * sc,
+                                          52.0f * sc, 340.0f * sc);
         pushRight(BarItemId::Clock, -1, clockW, m_clockText);
     }
     if (!IsSystemItemHidden(L"control_center")) {
@@ -1447,27 +1795,46 @@ void MenuBarWindow::Redraw() {
 
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        const bool darkFg = m_effectiveDark;
+        // Item 12：支持顶部 Finder 栏字体颜色模式（auto / dark / light / custom #RRGGBB）
+        bool darkFg = m_effectiveDark;
+        D2D1_COLOR_F fgTextCol = darkFg ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.98f)
+                                        : D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.98f);
+        if (m_textColorMode == L"dark") {
+            darkFg = false;
+            fgTextCol = D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.98f);
+        } else if (m_textColorMode == L"light") {
+            darkFg = true;
+            fgTextCol = D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.99f);
+        } else if (m_textColorMode == L"custom") {
+            D2D1_COLOR_F parsedCol{};
+            float parsedLum = 1.0f;
+            if (TryParseHexRgbColor(m_customTextColorHex, parsedCol, parsedLum)) {
+                fgTextCol = parsedCol;
+                darkFg = (parsedLum >= 0.48f);
+            }
+        }
 
         winrt::com_ptr<ID2D1SolidColorBrush> textB, textShadowB, dimB, hoverB, sepB, accentB, greenB, redB,
             amberB, ringB, batNumDarkB, batNumLightB;
+        ctx->CreateSolidColorBrush(fgTextCol, textB.put());
+        // Item 12：浅色壁纸深色字体下取消旧 +1px 乳白叠影，消除浅色壁纸文字发灰重影
         ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.98f)
-                   : D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.96f),
-            textB.put());
-        ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(0.0f, 0.0f, 0.0f, m_hideScrimAndSep ? 0.62f : 0.42f)
-                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f),
+            darkFg ? D2D1::ColorF(0.0f, 0.0f, 0.0f, m_hideScrimAndSep ? 0.56f : 0.36f)
+                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f),
             textShadowB.put());
         ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(1, 1, 1, 0.54f) : D2D1::ColorF(0, 0, 0, 0.48f), dimB.put());
+            darkFg ? D2D1::ColorF(1, 1, 1, 0.58f) : D2D1::ColorF(0.05f, 0.07f, 0.12f, 0.54f), dimB.put());
         ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.09f), hoverB.put());
+            darkFg ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.11f), hoverB.put());
 
-        const float sepAlpha = darkFg ? std::min(0.16f, m_barOpacity * 0.45f)
-                                      : std::min(0.08f, m_barOpacity * 0.28f);
+        const float sepAlpha =
+            (m_barStyle == L"transparent" && m_borderOpacity <= 0.005f)
+                ? 0.0f
+                : mathx::Clamp(m_borderOpacity * 0.85f, 0.0f, 0.85f);
         ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(1, 1, 1, sepAlpha) : D2D1::ColorF(0, 0, 0, sepAlpha), sepB.put());
+            darkFg ? D2D1::ColorF(1.0f, 1.0f, 1.0f, sepAlpha)
+                   : D2D1::ColorF(0.06f, 0.09f, 0.16f, sepAlpha),
+            sepB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.95f), accentB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(48 / 255.0f, 209 / 255.0f, 88 / 255.0f, 0.96f), greenB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.96f), redB.put());
@@ -1497,17 +1864,18 @@ void MenuBarWindow::Redraw() {
                     D2D1::LinearGradientBrushProperties(pStart, pEnd), scCol.get(), scGrad.put()))) {
                 ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, wPx, hPx), scGrad.get());
             }
-            if (sepAlpha > 0.004f) {
-                if (m_position == L"left") {
-                    ctx->DrawLine(D2D1::Point2F(wPx - line * 0.5f, 0.0f),
-                                  D2D1::Point2F(wPx - line * 0.5f, hPx), sepB.get(), line);
-                } else if (m_position == L"right") {
-                    ctx->DrawLine(D2D1::Point2F(line * 0.5f, 0.0f),
-                                  D2D1::Point2F(line * 0.5f, hPx), sepB.get(), line);
-                } else {
-                    ctx->DrawLine(D2D1::Point2F(0.0f, hPx - line * 0.5f),
-                                  D2D1::Point2F(wPx, hPx - line * 0.5f), sepB.get(), line);
-                }
+        }
+        // Item 12：独立可控的 Finder 栏边框对比度线（支持在自适应透明/浅色壁纸下清晰界定顶部栏边界）
+        if (sepAlpha > 0.005f && sepB) {
+            if (m_position == L"left") {
+                ctx->DrawLine(D2D1::Point2F(wPx - line * 0.5f, 0.0f),
+                              D2D1::Point2F(wPx - line * 0.5f, hPx), sepB.get(), line);
+            } else if (m_position == L"right") {
+                ctx->DrawLine(D2D1::Point2F(line * 0.5f, 0.0f),
+                              D2D1::Point2F(line * 0.5f, hPx), sepB.get(), line);
+            } else {
+                ctx->DrawLine(D2D1::Point2F(0.0f, hPx - line * 0.5f),
+                              D2D1::Point2F(wPx, hPx - line * 0.5f), sepB.get(), line);
             }
         }
 
@@ -1516,11 +1884,40 @@ void MenuBarWindow::Redraw() {
             if (!fmt || txt.empty()) return;
             const D2D1_RECT_F snapped{std::round(rc.left), std::round(rc.top), std::round(rc.right),
                                       std::round(rc.bottom)};
-            const float shY = std::max(1.0f, std::round(0.9f * d));
-            const D2D1_RECT_F shRc{snapped.left, snapped.top + shY, snapped.right, snapped.bottom + shY};
-            ctx->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, shRc, textShadowB.get());
+            if (darkFg) {
+                const float shY = std::max(1.0f, std::round(0.9f * d));
+                const D2D1_RECT_F shRc{snapped.left, snapped.top + shY, snapped.right, snapped.bottom + shY};
+                ctx->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, shRc, textShadowB.get());
+            }
             ctx->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, snapped,
                            fgBrush ? fgBrush : textB.get());
+        };
+
+        const int activePanelMode =
+            m_callbacks.getActiveControlPanelMode ? m_callbacks.getActiveControlPanelMode() : -1;
+        const bool notifOpen =
+            m_callbacks.isNotificationCenterOpen && m_callbacks.isNotificationCenterOpen();
+        const bool trayDrawerOpen =
+            m_callbacks.isTrayDrawerOpen && m_callbacks.isTrayDrawerOpen();
+        const bool menuOpen =
+            (m_contextMenu && m_contextMenu->IsVisibleFor(ContextMenuSource::MenuBar));
+        auto isItemSelected = [&](const BarHitItem& item) -> bool {
+            if (menuOpen && m_openDropdownItem == item.id && item.id != BarItemId::None &&
+                item.id != BarItemId::BgApp) {
+                return true;
+            }
+            switch (item.id) {
+                case BarItemId::ControlCenter: return activePanelMode == static_cast<int>(ControlPanelMode::Main);
+                case BarItemId::Wifi: return activePanelMode == static_cast<int>(ControlPanelMode::Wifi);
+                case BarItemId::Bluetooth: return activePanelMode == static_cast<int>(ControlPanelMode::Bluetooth);
+                case BarItemId::Display: return activePanelMode == static_cast<int>(ControlPanelMode::Display);
+                case BarItemId::Volume: return activePanelMode == static_cast<int>(ControlPanelMode::Sound);
+                case BarItemId::Battery: return activePanelMode == static_cast<int>(ControlPanelMode::Battery);
+                case BarItemId::NetSpeed: return activePanelMode == static_cast<int>(ControlPanelMode::NetSpeed);
+                case BarItemId::Clock: return notifOpen;
+                case BarItemId::TrayQuick: return trayDrawerOpen;
+                default: return false;
+            }
         };
 
         const auto bmpProps = D2D1::BitmapProperties1(
@@ -1536,10 +1933,13 @@ void MenuBarWindow::Redraw() {
             const float cx = (x0 + x1) * 0.5f;
             const float cy = (y0 + y1) * 0.5f;
 
-            if (static_cast<int>(i) == m_hoverIndex && it.id != BarItemId::BgCollapse) {
+            const bool hov = (static_cast<int>(i) == m_hoverIndex);
+            const bool prs = (static_cast<int>(i) == m_pressedHitIndex);
+            const bool sel = isItemSelected(it);
+            if ((hov || prs || sel) && it.id != BarItemId::BgCollapse) {
                 LiquidGlass::DrawGlassPill(
-                    ctx, D2D1::RectF(x0 + 1.0f * d, y0 + 2.5f * d, x1 - 1.0f * d, y1 - 2.5f * d), 6.5f * d, true,
-                    false, D2D1::ColorF(0, 0, 0, 0), darkFg, d);
+                    ctx, D2D1::RectF(x0 + 1.0f * d, y0 + 2.5f * d, x1 - 1.0f * d, y1 - 2.5f * d), 6.5f * d, hov,
+                    sel, D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.36f), darkFg, d, prs, m_borderOpacity);
             }
 
             switch (it.id) {
@@ -1608,30 +2008,49 @@ void MenuBarWindow::Redraw() {
                         const auto& app = m_bgApps[it.bgIndex];
                         const bool isFlashing =
                             !app.pinKey.empty() && (m_flashingPinKeys.count(app.pinKey) > 0);
-                        // 若菜单栏处于深色背景，且彩色图标本身是极暗单色轮廓（如开源小工具黑色矢量托盘图标），自动切换白底单色版防隐形！
-                        auto isNearlyInvisibleDarkIcon = [](const IconBitmap& bmp) -> bool {
-                            if (bmp.Empty()) return false;
-                            double lumSum = 0.0;
-                            size_t vis = 0;
-                            for (size_t px = 0; px + 3 < bmp.bgra.size(); px += 4) {
-                                const uint8_t a = bmp.bgra[px + 3];
-                                if (a < 40) continue;
-                                const double invA = 255.0 / static_cast<double>(a);
-                                const double b = std::min(255.0, bmp.bgra[px] * invA);
-                                const double g = std::min(255.0, bmp.bgra[px + 1] * invA);
-                                const double r = std::min(255.0, bmp.bgra[px + 2] * invA);
-                                lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                                ++vis;
+                        // 模块5 #3：按 (pinKey, exePath, iconRevision) 缓存深色图标检测结果，彻底消除每帧 Redraw() 对全部 96x96 托盘图标的 CPU 逐像素扫描！
+                        bool isDarkColorIcon = false;
+                        bool isLightColorIcon = false;
+                        if (!app.colorIcon.Empty() &&
+                            ((darkFg && !app.monoWhiteIcon.Empty()) || (!darkFg && !app.monoDarkIcon.Empty()))) {
+                            const std::wstring lumKey =
+                                app.pinKey + L"|" + app.exePath + L"|" + std::to_wstring(app.iconRevision) +
+                                (darkFg ? L"|d" : L"|l");
+                            auto itDark = m_bgIconDarkCache.find(lumKey);
+                            if (itDark != m_bgIconDarkCache.end()) {
+                                if (darkFg) isDarkColorIcon = itDark->second;
+                                else isLightColorIcon = itDark->second;
+                            } else {
+                                double lumSum = 0.0;
+                                size_t vis = 0;
+                                const auto& bmp = app.colorIcon;
+                                for (size_t px = 0; px + 3 < bmp.bgra.size(); px += 4) {
+                                    const uint8_t a = bmp.bgra[px + 3];
+                                    if (a < 40) continue;
+                                    const double invA = 255.0 / static_cast<double>(a);
+                                    const double b = std::min(255.0, bmp.bgra[px] * invA);
+                                    const double g = std::min(255.0, bmp.bgra[px + 1] * invA);
+                                    const double r = std::min(255.0, bmp.bgra[px + 2] * invA);
+                                    lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                                    ++vis;
+                                }
+                                const double avgLum = (vis > 8) ? (lumSum / static_cast<double>(vis)) : 128.0;
+                                const bool hitExtreme = (vis > 8) && (darkFg ? (avgLum < 38.0) : (avgLum > 222.0));
+                                m_bgIconDarkCache[lumKey] = hitExtreme;
+                                if (darkFg) isDarkColorIcon = hitExtreme;
+                                else isLightColorIcon = hitExtreme;
                             }
-                            return vis > 8 && (lumSum / static_cast<double>(vis)) < 38.0;
-                        };
-                        const bool forceMonoWhite = darkFg && !app.colorIcon.Empty() && !app.monoWhiteIcon.Empty() &&
-                                                    isNearlyInvisibleDarkIcon(app.colorIcon);
+                        }
+                        const bool forceMonoWhite = isDarkColorIcon;
+                        const bool forceMonoDark = isLightColorIcon;
                         const wchar_t* icoVariant = L"|col";
                         const IconBitmap* icoPtr = nullptr;
                         if (forceMonoWhite) {
                             icoPtr = &app.monoWhiteIcon;
                             icoVariant = L"|mw";
+                        } else if (forceMonoDark) {
+                            icoPtr = &app.monoDarkIcon;
+                            icoVariant = L"|md";
                         } else if (!app.colorIcon.Empty()) {
                             icoPtr = &app.colorIcon;
                             icoVariant = L"|col";
@@ -1691,8 +2110,9 @@ void MenuBarWindow::Redraw() {
                 case BarItemId::BgCollapse: {
                     const D2D1_RECT_F pillRc =
                         D2D1::RectF(x0 + 1.5f * d, y0 + 3.0f * d, x1 - 1.5f * d, y1 - 3.0f * d);
-                    LiquidGlass::DrawGlassPill(ctx, pillRc, 6.0f * d, static_cast<int>(i) == m_hoverIndex,
-                                               false, D2D1::ColorF(0, 0, 0, 0), darkFg, d);
+                    LiquidGlass::DrawGlassPill(ctx, pillRc, 6.0f * d, hov, m_trayCollapsed,
+                                               D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.36f), darkFg, d, prs,
+                                               m_borderOpacity);
                     const float chv = 3.2f * s;
                     if (vertical) {
                         const float dir = m_trayCollapsed ? -1.0f : 1.0f;
@@ -1805,17 +2225,14 @@ void MenuBarWindow::Redraw() {
                 }
 
                 case BarItemId::Wifi: {
-                    if (!m_netStatus.hasWifiAdapter ||
-                        (!m_netStatus.wifiConnected && m_netStatus.ethernetConnected)) {
-                        // 无 Wi-Fi 硬件模块或当前仅通过有线以太网联网：显示 macOS 风格联网地球标志而非 Wi-Fi 扇形图标
+                    const auto icon = network_route::BarIcon(m_netStatus);
+                    if (icon.kind == NetworkIconKind::WiredNetwork) {
+                        // Keep the R3 globe glyph for Ethernet / generic non-WLAN links.
                         MacIcons::DrawEthernetNetwork(ctx, cx, cy, 15.0f * s, textB.get(), dimB.get(),
-                                                      !m_netStatus.connected);
+                                                      icon.disconnected);
                     } else {
-                        const int bars = m_netStatus.wifiConnected
-                                             ? (m_netStatus.wifiSignal >= 70 ? 3 : (m_netStatus.wifiSignal >= 35 ? 2 : 1))
-                                             : (m_netStatus.connected ? 3 : 0);
-                        MacIcons::DrawWifi(ctx, cx, cy, 15.0f * s, textB.get(), dimB.get(), bars,
-                                           !m_netStatus.connected);
+                        MacIcons::DrawWifi(ctx, cx, cy, 15.0f * s, textB.get(), dimB.get(), icon.bars,
+                                           icon.disconnected);
                     }
                     break;
                 }
@@ -1934,6 +2351,22 @@ void MenuBarWindow::Redraw() {
     });
 }
 
+MenuBarWindow::BarBinding MenuBarWindow::BindBar(int hit) const {
+    BarBinding key{};
+    key.monitor = m_monitor; key.position = m_position;
+    key.left = m_barLeftPx; key.top = m_barTopPx;
+    key.width = m_widthPx; key.height = m_heightPx; key.dpi = m_dpiScale;
+    // The blank-area context menu also requires its own matching press.
+    if (hit < 0 || static_cast<size_t>(hit) >= m_items.size()) return key;
+    const auto& item = m_items[hit];
+    key.slot = hit; key.id = item.id;
+    key.x = item.xDip; key.y = item.yDip; key.w = item.wDip; key.h = item.hDip;
+    if (item.id == BarItemId::ActiveApp) key.app = item.text;
+    if (item.id == BarItemId::BgCollapse) key.toggle = m_trayCollapsed;
+    if (item.id == BarItemId::InputMethod) key.toggle = m_imeNativeMode;
+    return key;
+}
+
 int MenuBarWindow::HitTest(float dipX, float dipY) const {
     for (size_t i = 0; i < m_items.size(); ++i) {
         const auto& it = m_items[i];
@@ -1947,47 +2380,32 @@ int MenuBarWindow::HitTest(float dipX, float dipY) const {
 
 void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
     if (!m_contextMenu) return;
-    const bool tbHidden = m_callbacks.isNativeTaskbarHidden && m_callbacks.isNativeTaskbarHidden();
-    const bool deskIcons = SystemControl::AreDesktopIconsVisible();
-    const std::wstring ver = kMacDockVersionW;
-    const std::wstring acctTitle = L"关于 MacDock v" + ver + L" (" + m_userProfile.displayName + L")";
+    // 保留 7 项免确认直达设计，并将「退出 MacDock」移至中间常规区（中性色）、重启/关机独立隔离于底端，防手滑误关机
     std::vector<ContextMenuItem> menu = {
-        {1, acctTitle, true, false, false, false},
-        {2, L"偏好设置…", true, false, false, false},
-        {21, L"超清壁纸中心与动态轮换…", true, false, false, false},
-        {22, L"iPhone 屏幕镜像 (AirPlay / USB)…", true, false, false, false},
-        {26, L"提交 Bug 反馈与建议…", true, false, false, false},
-        {23, L"检查官网更新与开发者日志 (v" + ver + L")…", true, false, false, false},
-        {24, L"赞助打赏支持作者…", true, false, false, false},
+        {1, L"关于 MacDock", true, false, false, false},
+        {2, L"偏好设置", true, false, false, false},
         ContextMenuItem::Separator(),
-        {25, L"关闭 Finder 菜单栏（可在 Dock 右键恢复）", true, false, false, false},
-        {9, deskIcons ? L"隐藏桌面图标（纯净壁纸模式）" : L"恢复显示桌面图标", true, !deskIcons, false, false},
-        {5, tbHidden ? L"恢复显示 Windows 任务栏" : L"隐藏 Windows 任务栏（防底部唤起）", true, tbHidden, false,
-         false},
-        {3, L"Windows 系统设置", true, false, false, false},
-        {4, L"活动监视器 (任务管理器)", true, false, false, false},
+        {4, L"任务管理器", true, false, false, false},
+        {5, L"资源管理器", true, false, false, false},
+        {8, L"退出 MacDock", true, false, false, false},
         ContextMenuItem::Separator(),
-        {6, L"锁定屏幕", true, false, false, false},
-        {7, L"睡眠", true, false, false, false},
-        {10, L"注销当前账户", true, false, false, false},
-        {11, L"重新启动…", true, false, true, false},
-        {12, L"关机…", true, false, true, false},
-        ContextMenuItem::Separator(),
-        {8, L"退出 MacDock", true, false, true, false},
+        {11, L"重启", true, false, true, false},
+        {12, L"关机", true, false, true, false},
     };
+    m_openDropdownItem = BarItemId::Logo;
+    Redraw();
     m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale, [this](int id) {
+        m_openDropdownItem = BarItemId::None;
+        Redraw();
         switch (id) {
             case 1: {
                 const std::wstring cap = std::wstring(L"关于 MacDock v") + kMacDockVersionW;
                 const std::wstring body =
                     std::wstring(L"MacDock v") + kMacDockVersionW +
-                    L" 最终正式版 — 原生 C++20 / DirectComposition macOS 液态玻璃桌面套件\n"
-                    L"开发者与署名：爱运动的Cc\n\n"
-                    L"v" + kMacDockVersionW + L" 最终正式版旗舰升级：\n"
-                    L"• 全新物理液态玻璃图标与 Apple 旗舰风图形安装/覆盖升级程序（自动保留用户设置）\n"
-                    L"• 顶栏流量统一苹果字体/字色并新增各软件实时流量排行弹窗；Dock 新增可开关时钟与农历日历\n"
-                    L"• 新增「航空仪表盘」桌面小组件（同步玻璃透明度）、专注计时提示音与启动台隐藏应用名称模式\n"
-                    L"• 全面修复 TUN 模式 Wi-Fi、蓝牙真连接同步、QQ/拼多多唤起、台前调度联动与微信长周期通知";
+                    L" 内部测试候选 — 原生 C++20 桌面工具\n爱运动的Cc\n\n"
+                    L"程序坞、菜单栏、台前调度和灵动岛\n"
+                    L"快搜支持文件、剪贴板、计算和单位换算。\n"
+                    L"打开偏好设置，按 Ctrl+F 可快速查找选项。";
                 MessageBoxW(nullptr, body.c_str(), cap.c_str(),
                             MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
                 break;
@@ -1995,50 +2413,25 @@ void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
             case 2:
                 if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
                 break;
-            case 21:
-                if (m_callbacks.onOpenPreferencesTab) m_callbacks.onOpenPreferencesTab(3);
-                else if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
-                break;
-            case 22:
-                if (m_callbacks.onOpenIPhoneMirror) m_callbacks.onOpenIPhoneMirror();
-                break;
-            case 26:
-                if (m_callbacks.onOpenPreferencesTab) m_callbacks.onOpenPreferencesTab(9);
-                else if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
-                break;
-            case 23:
-                if (m_callbacks.onOpenPreferencesTab) m_callbacks.onOpenPreferencesTab(7);
-                else if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
-                break;
-            case 24:
-                if (m_callbacks.onOpenPreferencesTab) m_callbacks.onOpenPreferencesTab(8);
-                else if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
-                break;
-            case 25:
-                if (m_callbacks.onHideMenuBar) m_callbacks.onHideMenuBar();
-                break;
-            case 3:
-                Launcher::Launch(L"ms-settings:");
-                break;
             case 4:
                 Launcher::Launch(L"%WINDIR%\\System32\\Taskmgr.exe");
                 break;
             case 5:
-                if (m_callbacks.onToggleNativeTaskbar) m_callbacks.onToggleNativeTaskbar();
+                Launcher::Launch(L"shell:MyComputerFolder");
                 break;
-            case 6: {
+            case 11: {
                 std::wstring err;
-                if (!SystemAudio::LockScreen(&err)) {
-                    const std::wstring msg = L"无法锁定屏幕：\n" + err;
+                if (!SystemAudio::RestartSystem(&err)) {
+                    const std::wstring msg = L"重启失败（请检查权限或组策略）：\n" + err;
                     MessageBoxW(nullptr, msg.c_str(), L"MacDock 电源控制失败",
                                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
                 }
                 break;
             }
-            case 7: {
+            case 12: {
                 std::wstring err;
-                if (!SystemAudio::SleepSystem(&err)) {
-                    const std::wstring msg = L"无法使电脑进入睡眠：\n" + err;
+                if (!SystemAudio::ShutdownSystem(&err)) {
+                    const std::wstring msg = L"关机失败（请检查权限或组策略）：\n" + err;
                     MessageBoxW(nullptr, msg.c_str(), L"MacDock 电源控制失败",
                                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
                 }
@@ -2047,46 +2440,6 @@ void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
             case 8:
                 if (m_callbacks.onQuit) m_callbacks.onQuit();
                 break;
-            case 9:
-                if (m_callbacks.onToggleDesktopIcons) m_callbacks.onToggleDesktopIcons();
-                else SystemControl::ToggleDesktopIcons();
-                break;
-            case 10:
-                if (MessageBoxW(nullptr, L"确定要注销当前 Windows 登录账户吗？", L"注销确认",
-                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) ==
-                    IDYES) {
-                    std::wstring err;
-                    if (!SystemAudio::SignOutUser(&err)) {
-                        const std::wstring msg = L"注销失败：\n" + err;
-                        MessageBoxW(nullptr, msg.c_str(), L"MacDock 电源控制失败",
-                                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-                    }
-                }
-                break;
-            case 11:
-                if (MessageBoxW(nullptr, L"确定要立即重新启动电脑吗？未保存的工作可能会丢失。", L"重新启动",
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) ==
-                    IDYES) {
-                    std::wstring err;
-                    if (!SystemAudio::RestartSystem(&err)) {
-                        const std::wstring msg = L"重启失败（请检查权限或组策略）：\n" + err;
-                        MessageBoxW(nullptr, msg.c_str(), L"MacDock 电源控制失败",
-                                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-                    }
-                }
-                break;
-            case 12:
-                if (MessageBoxW(nullptr, L"确定要立即关闭电脑吗？未保存的工作可能会丢失。", L"关机确认",
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) ==
-                    IDYES) {
-                    std::wstring err;
-                    if (!SystemAudio::ShutdownSystem(&err)) {
-                        const std::wstring msg = L"关机失败（请检查权限或组策略）：\n" + err;
-                        MessageBoxW(nullptr, msg.c_str(), L"MacDock 电源控制失败",
-                                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-                    }
-                }
-                break;
         }
     }, ContextMenuSource::MenuBar);
 }
@@ -2094,10 +2447,12 @@ void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
 void MenuBarWindow::ShowAppMenu(int screenX, int screenY) {
     if (!m_contextMenu) return;
     HWND fg = m_callbacks.getForegroundWindow ? m_callbacks.getForegroundWindow() : nullptr;
-    const bool hasFg = (fg && IsWindow(fg) && !IsIconic(fg));
+    const auto fgProof = Launcher::CurrentWindowKey(fg);
+    const bool hasFg = (fgProof && IsWindow(fg) && !IsIconic(fg));
     const bool isMax = hasFg && (IsZoomed(fg) != FALSE);
     HWND restorable = m_callbacks.getRestorableWindow ? m_callbacks.getRestorableWindow() : nullptr;
-    const bool hasRestorable = (restorable && IsWindow(restorable) && IsIconic(restorable));
+    const auto restoreProof = Launcher::CurrentWindowKey(restorable);
+    const bool hasRestorable = (restoreProof && IsWindow(restorable) && IsIconic(restorable));
     std::vector<ContextMenuItem> menu = {
         {5, L"恢复已最小化窗口", hasRestorable, false, false, false},
         {1, L"最小化当前窗口", hasFg, false, false, false},
@@ -2106,16 +2461,23 @@ void MenuBarWindow::ShowAppMenu(int screenX, int screenY) {
         ContextMenuItem::Separator(),
         {3, L"MacDock 偏好设置…", true, false, false, false},
     };
-    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale, [this, fg, restorable, isMax](int id) {
-        if (id == 5 && restorable && IsWindow(restorable)) {
+    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale,
+                        [this, fg, restorable, fgProof, restoreProof, isMax](int id) {
+        const bool sameForegroundTarget = activation_policy::Same(fgProof, Launcher::CurrentWindowKey(fg));
+        if (id == 5 && activation_policy::Same(restoreProof, Launcher::CurrentWindowKey(restorable))) {
             if (m_callbacks.onRestoreWindow) m_callbacks.onRestoreWindow(restorable);
             else Launcher::ActivateWindow(restorable);
-        } else if (id == 1 && fg && IsWindow(fg)) {
-            Launcher::MinimizeWindow(fg);
-        } else if (id == 4 && fg && IsWindow(fg)) {
-            ShowWindowAsync(fg, isMax ? SW_RESTORE : SW_MAXIMIZE);
-            Launcher::ActivateWindow(fg);
-        } else if (id == 2 && fg && IsWindow(fg)) {
+        } else if (id == 1 && sameForegroundTarget) {
+            if (m_callbacks.onMinimizeWindow) m_callbacks.onMinimizeWindow(fg);
+            else Launcher::MinimizeWindow(fg);
+        } else if (id == 4 && sameForegroundTarget) {
+            if (isMax) {
+                ShowWindowAsync(fg, SW_RESTORE);
+                Launcher::ActivateWindow(fg);
+            } else {
+                Launcher::ActivateWindow(fg, nullptr, true);
+            }
+        } else if (id == 2 && sameForegroundTarget) {
             Launcher::CloseWindowGracefully(fg);
         } else if (id == 3 && m_callbacks.onOpenPreferences) {
             m_callbacks.onOpenPreferences();
@@ -2126,9 +2488,11 @@ void MenuBarWindow::ShowAppMenu(int screenX, int screenY) {
 void MenuBarWindow::ShowWindowMenu(int screenX, int screenY) {
     if (!m_contextMenu) return;
     HWND fg = m_callbacks.getForegroundWindow ? m_callbacks.getForegroundWindow() : nullptr;
-    const bool hasFg = (fg && IsWindow(fg) && !IsIconic(fg));
+    const auto fgProof = Launcher::CurrentWindowKey(fg);
+    const bool hasFg = (fgProof && IsWindow(fg) && !IsIconic(fg));
     HWND restorable = m_callbacks.getRestorableWindow ? m_callbacks.getRestorableWindow() : nullptr;
-    const bool hasRestorable = (restorable && IsWindow(restorable) && IsIconic(restorable));
+    const auto restoreProof = Launcher::CurrentWindowKey(restorable);
+    const bool hasRestorable = (restoreProof && IsWindow(restorable) && IsIconic(restorable));
     const bool stageOn = m_callbacks.isStageManagerEnabled && m_callbacks.isStageManagerEnabled();
     const bool boxesOn = m_callbacks.isDesktopBoxesEnabled && m_callbacks.isDesktopBoxesEnabled();
     std::vector<ContextMenuItem> menu = {
@@ -2144,17 +2508,22 @@ void MenuBarWindow::ShowWindowMenu(int screenX, int screenY) {
         {6, L"台前调度 (Stage Manager)", true, stageOn, false, false},
         {7, L"调度中心 (Mission Control)", true, false, false, false},
     };
-    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale, [this, fg, restorable](int id) {
-        if (id == 9 && restorable && IsWindow(restorable)) {
+    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale,
+                        [this, fg, restorable, fgProof, restoreProof](int id) {
+        const bool sameForegroundTarget = activation_policy::Same(fgProof, Launcher::CurrentWindowKey(fg));
+        if (id == 9 && activation_policy::Same(restoreProof, Launcher::CurrentWindowKey(restorable))) {
             if (m_callbacks.onRestoreWindow) m_callbacks.onRestoreWindow(restorable);
             else Launcher::ActivateWindow(restorable);
         }
-        else if (id == 1 && fg && IsWindow(fg)) Launcher::TileWindow(fg, 0);
-        else if (id == 2 && fg && IsWindow(fg)) Launcher::TileWindow(fg, 1);
-        else if (id == 3 && fg && IsWindow(fg)) Launcher::TileWindow(fg, 2);
-        else if (id == 4 && fg && IsWindow(fg)) Launcher::TileWindow(fg, 3);
-        else if (id == 5 && fg && IsWindow(fg)) Launcher::MinimizeWindow(fg);
-        else if (id == 10 && fg && IsWindow(fg)) Launcher::CloseWindowGracefully(fg);
+        else if (id == 1 && sameForegroundTarget) Launcher::TileWindow(fg, 0);
+        else if (id == 2 && sameForegroundTarget) Launcher::TileWindow(fg, 1);
+        else if (id == 3 && sameForegroundTarget) Launcher::TileWindow(fg, 2);
+        else if (id == 4 && sameForegroundTarget) Launcher::TileWindow(fg, 3);
+        else if (id == 5 && sameForegroundTarget) {
+            if (m_callbacks.onMinimizeWindow) m_callbacks.onMinimizeWindow(fg);
+            else Launcher::MinimizeWindow(fg);
+        }
+        else if (id == 10 && sameForegroundTarget) Launcher::CloseWindowGracefully(fg);
         else if (id == 6 && m_callbacks.onToggleStageManager) m_callbacks.onToggleStageManager();
         else if (id == 7 && m_callbacks.onToggleMissionControl) m_callbacks.onToggleMissionControl();
         else if (id == 8 && m_callbacks.onToggleDesktopBoxes) m_callbacks.onToggleDesktopBoxes();
@@ -2222,44 +2591,22 @@ void MenuBarWindow::ShowGoMenu(int screenX, int screenY) {
     }, ContextMenuSource::MenuBar);
 }
 
+static void RequestDriveSnapshot(const DeviceRefreshQueue<std::vector<ExternalDriveInfo>>& queue, HWND target) {
+    if (!target) return;
+    queue.Request(true, [](bool) {
+        return SystemAudio::EnumerateExternalDrives();
+    }, [target] { PostMessageW(target, kExternalDrivesReadyMsg, 0, 0); });
+}
+
 void MenuBarWindow::RefreshExternalDrivesAsync() {
-    bool expected = false;
-    if (!m_asyncDriveBusy->compare_exchange_strong(expected, true)) return;
-    HWND targetHwnd = m_hwnd;
-    auto mtx = m_asyncDriveMutex;
-    auto outVec = m_asyncDrivePending;
-    auto busyFlag = m_asyncDriveBusy;
-    std::thread([targetHwnd, mtx, outVec, busyFlag]() {
-        try {
-            auto drives = SystemAudio::EnumerateExternalDrives();
-            {
-                std::lock_guard<std::mutex> lk(*mtx);
-                *outVec = std::move(drives);
-            }
-        } catch (...) {
-        }
-        busyFlag->store(false);
-        if (targetHwnd && IsWindow(targetHwnd)) {
-            PostMessageW(targetHwnd, kExternalDrivesReadyMsg, 0, 0);
-        }
-    }).detach();
+    RequestDriveSnapshot(m_asyncDrives, m_hwnd);
 }
 
 void MenuBarWindow::EjectExternalDriveAsync(wchar_t driveLetter, const std::wstring& label) {
-    HWND targetHwnd = m_hwnd;
-    auto mtx = m_asyncDriveMutex;
-    auto outVec = m_asyncDrivePending;
-    std::thread([targetHwnd, mtx, outVec, driveLetter, label]() {
+    std::thread([targetHwnd = m_hwnd, queue = m_asyncDrives, driveLetter, label]() {
         std::wstring err;
         const bool ok = SystemAudio::EjectExternalDrive(driveLetter, &err);
-        auto fresh = SystemAudio::EnumerateExternalDrives();
-        {
-            std::lock_guard<std::mutex> lk(*mtx);
-            *outVec = std::move(fresh);
-        }
-        if (targetHwnd && IsWindow(targetHwnd)) {
-            PostMessageW(targetHwnd, kExternalDrivesReadyMsg, 0, 0);
-        }
+        RequestDriveSnapshot(queue, targetHwnd);
         if (!ok) {
             const std::wstring msg = L"无法安全弹出 " + label + L" (" + std::wstring(1, driveLetter) + L":)\n" +
                                      (err.empty() ? L"请确认没有文件正在使用该设备。" : err);
@@ -2302,16 +2649,25 @@ void MenuBarWindow::ShowExternalDriveMenu(int screenX, int screenY, bool include
         menu.push_back({302, L"在 Finder 栏中隐藏「外接存储图标」", true, false, false, false});
     }
 
-    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale, [this, drivesSnap](int id) {
+    m_contextMenu->Show(screenX, screenY, menu, m_theme, m_dpiScale,
+                        [this, drivesSnap, live = m_trayLifetime](int id) {
+        if (!live->load()) return;
         if (id >= 100 && id < 100 + static_cast<int>(drivesSnap.size())) {
             Launcher::Launch(drivesSnap[id - 100].rootPath);
         } else if (id >= 200 && id < 200 + static_cast<int>(drivesSnap.size())) {
             const auto& d = drivesSnap[id - 200];
             EjectExternalDriveAsync(d.driveLetter, d.volumeLabel);
         } else if (id == 300) {
-            for (const auto& d : drivesSnap) {
-                EjectExternalDriveAsync(d.driveLetter, d.volumeLabel);
-            }
+            // 按物理磁盘号去重后串行弹出全部，完成后刷新外接盘图标状态（通过 UI 线程 RefreshExternalDrivesAsync）
+            HWND selfHwnd = m_hwnd;
+            auto alive = m_trayLifetime;
+            std::thread([selfHwnd, alive]() {
+                std::wstring err;
+                SystemAudio::EjectAllExternalDrives(&err);
+                if (alive->load() && selfHwnd && IsWindow(selfHwnd)) {
+                    PostMessageW(selfHwnd, kExternalDrivesReadyMsg, 1, 0);
+                }
+            }).detach();
         } else if (id == 301) {
             RefreshExternalDrivesAsync();
         } else if (id == 302) {
@@ -2331,6 +2687,20 @@ void MenuBarWindow::PollNetworkSpeedFast() {
         m_netSpeedDownText = nextDn;
         Redraw();
     }
+}
+
+void MenuBarWindow::RequestImeRefresh() {
+    // Keep the existing prompt repaint, but own it on this window. Bursts
+    // replace one request and a failed arm falls back to the periodic poll.
+    if (!m_hwnd || !m_enabled || m_fullscreenHidden || !m_trayLifetime->load()) return;
+    CancelImeRefresh();
+    constexpr UINT settleMs = 45;
+    m_imeRefreshAt = GetTickCount64() + settleMs;
+    if (!SetTimer(m_hwnd, kTimerImeRefresh, settleMs, nullptr)) m_imeRefreshAt = 0;
+}
+
+void MenuBarWindow::CancelImeRefresh() {
+    if (std::exchange(m_imeRefreshAt, 0) && m_hwnd) KillTimer(m_hwnd, kTimerImeRefresh);
 }
 
 void MenuBarWindow::PollInputMethodFast() {
@@ -2426,25 +2796,58 @@ void MenuBarWindow::ShowSystemItemManageMenu(int screenX, int screenY, const wch
     menu.push_back(ContextMenuItem::Separator());
     menu.push_back({99, L"恢复显示全部默认 Finder 系统图标", true, false, false, false});
     std::vector<AudioOutputDevice> audioDevs;
+    // Item 14：为顶部状态栏各类系统图标补齐原生 Windows 系统右键上下文操作（网络/蓝牙/显示/声音/电池/网速/时间）
+    std::vector<ContextMenuItem> sysPrefix;
     if (focusKey && _wcsicmp(focusKey, L"volume") == 0) {
         audioDevs = SystemAudio::EnumerateOutputDevices();
-        std::vector<ContextMenuItem> volPrefix;
-        volPrefix.push_back({2, m_volumeMuted ? L"取消系统静音" : L"快速静音系统音频", true, m_volumeMuted, false,
+        sysPrefix.push_back({2, m_volumeMuted ? L"取消系统静音" : L"快速静音系统音频", true, m_volumeMuted, false,
                              false});
         if (!audioDevs.empty()) {
-            volPrefix.push_back(ContextMenuItem::Separator());
+            sysPrefix.push_back(ContextMenuItem::Separator());
             for (size_t i = 0; i < audioDevs.size() && i < 12; ++i) {
                 const wchar_t* prefix = (audioDevs[i].deviceKind == 1)
                                             ? L"🎧 "
                                             : (audioDevs[i].deviceKind == 2 ? L"🖥 " : L"🔊 ");
-                volPrefix.push_back({100 + static_cast<int>(i), std::wstring(prefix) + audioDevs[i].name, true,
+                sysPrefix.push_back({100 + static_cast<int>(i), std::wstring(prefix) + audioDevs[i].name, true,
                                      audioDevs[i].isDefault, false, false});
             }
-            volPrefix.push_back(ContextMenuItem::Separator());
         }
-        menu.insert(menu.begin(), volPrefix.begin(), volPrefix.end());
+        sysPrefix.push_back(ContextMenuItem::Separator());
+        sysPrefix.push_back({301, L"打开 Windows 声音设置", true, false, false, false});
+        sysPrefix.push_back({302, L"打开应用音量合成器", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"wifi") == 0) {
+        sysPrefix.push_back({310, L"打开 Windows 网络和 Internet 设置", true, false, false, false});
+        sysPrefix.push_back({311, L"打开网络连接适配器面板 (ncpa.cpl)", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"bluetooth") == 0) {
+        sysPrefix.push_back({320, L"打开 Windows 蓝牙和其他设备设置", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"display") == 0) {
+        sysPrefix.push_back({330, L"打开 Windows 显示设置", true, false, false, false});
+        sysPrefix.push_back({331, L"打开 Windows 夜间模式设置", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"battery") == 0) {
+        sysPrefix.push_back({340, m_battery.powerSaver ? L"关闭省电模式" : L"开启省电模式", true,
+                             m_battery.powerSaver, false, false});
+        sysPrefix.push_back({341, L"打开 Windows 电源和电池设置", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"net_speed") == 0) {
+        sysPrefix.push_back({350, L"打开 Windows 资源监视器 (resmon)", true, false, false, false});
+        sysPrefix.push_back({351, L"查看 Windows 数据使用量统计", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    } else if (focusKey && _wcsicmp(focusKey, L"clock") == 0) {
+        sysPrefix.push_back({362, L"自定义日期与时间显示格式…", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+        sysPrefix.push_back({360, L"调整 Windows 日期和时间", true, false, false, false});
+        sysPrefix.push_back({361, L"Windows 通知与专注设置", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
     } else if (focusKey && _wcsicmp(focusKey, L"tray_quick") == 0) {
-        menu.insert(menu.begin(), {3, L"切换隐藏 / 恢复 Windows 原生任务栏", true, false, false, false});
+        sysPrefix.push_back({3, L"切换隐藏 / 恢复 Windows 原生任务栏", true, false, false, false});
+        sysPrefix.push_back(ContextMenuItem::Separator());
+    }
+    if (!sysPrefix.empty()) {
+        menu.insert(menu.begin(), sysPrefix.begin(), sysPrefix.end());
     }
 
     const std::wstring focusKeyStr = focusKey ? focusKey : L"";
@@ -2455,16 +2858,124 @@ void MenuBarWindow::ShowSystemItemManageMenu(int screenX, int screenY, const wch
         } else if (id == 1 && !focusKeyStr.empty()) {
             if (m_callbacks.onToggleSystemItem) m_callbacks.onToggleSystemItem(focusKeyStr);
         } else if (id == 2) {
-            SystemAudio::SetMute(!m_volumeMuted);
-            RefreshStatus();
+            const bool nextMuted = !m_volumeMuted;
+            SystemAudio::SetMute(nextMuted);
+            SyncVolumeState(m_volumeLevel, nextMuted);
         } else if (id == 3) {
             if (m_callbacks.onToggleNativeTaskbar) m_callbacks.onToggleNativeTaskbar();
+        } else if (id == 301) {
+            Launcher::Launch(L"ms-settings:sound");
+        } else if (id == 302) {
+            Launcher::Launch(L"ms-settings:apps-volume");
+        } else if (id == 310) {
+            Launcher::Launch(L"ms-settings:network-status");
+        } else if (id == 311) {
+            Launcher::Launch(L"ncpa.cpl");
+        } else if (id == 320) {
+            Launcher::Launch(L"ms-settings:bluetooth");
+        } else if (id == 330) {
+            Launcher::Launch(L"ms-settings:display");
+        } else if (id == 331) {
+            Launcher::Launch(L"ms-settings:nightlight");
+        } else if (id == 340) {
+            SystemAudio::SetPowerSaverEnabled(!m_battery.powerSaver);
+            RefreshStatus();
+        } else if (id == 341) {
+            Launcher::Launch(L"ms-settings:powersleep");
+        } else if (id == 350) {
+            Launcher::Launch(L"%WINDIR%\\System32\\resmon.exe");
+        } else if (id == 351) {
+            Launcher::Launch(L"ms-settings:datausage");
+        } else if (id == 360) {
+            Launcher::Launch(L"ms-settings:dateandtime");
+        } else if (id == 361) {
+            Launcher::Launch(L"ms-settings:notifications");
+        } else if (id == 362) {
+            if (m_callbacks.onOpenPreferencesTab) m_callbacks.onOpenPreferencesTab(2);
+            else if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
         } else if (id >= 10 && id <= 21) {
             if (m_callbacks.onToggleSystemItem) m_callbacks.onToggleSystemItem(kDefs[id - 10].key);
         } else if (id == 99) {
             if (m_callbacks.onResetSystemItems) m_callbacks.onResetSystemItems();
         }
     }, ContextMenuSource::MenuBar);
+}
+
+void MenuBarWindow::CancelTrayMenuRequest() {
+    m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+    m_trayMenuRequest.Cancel();
+    if (m_hwnd) KillTimer(m_hwnd, kTimerNativeTrayMenu);
+}
+
+void MenuBarWindow::RefreshTrayAsync(bool forceRefresh) {
+    bool expected = false;
+    auto busy = m_asyncBgBusy;
+    if (!busy->compare_exchange_strong(expected, true)) return;
+    try {
+        const auto notify = TrayBridge::RefreshSignal(m_hwnd, kBgAppsReadyMsg, 0, m_trayLifetime);
+        std::thread([mtx = m_asyncBgMutex, dest = m_asyncBgPending, busy, notify, forceRefresh] {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            bool updated = false;
+            try {
+                auto fresh = TrayBridge::EnumerateBackgroundApps(96, forceRefresh);
+                std::lock_guard lock(*mtx);
+                *dest = std::move(fresh);
+                updated = true;
+            } catch (...) {
+                LOG(L"Tray bar refresh failed; retaining the previous list");
+            }
+            if (SUCCEEDED(hr)) CoUninitialize();
+            busy->store(false);
+            if (updated) notify();
+        }).detach();
+    } catch (...) {
+        busy->store(false);
+        LOG(L"Tray bar refresh could not start");
+    }
+}
+
+void MenuBarWindow::ScheduleTrayRefresh() {
+    if (!m_hwnd) return;
+    // 阶梯式极速复查（120/280/550/1000/1600ms），兼顾秒退应用瞬间消失与慢退 Chromium/Electron 收尾，结束后零额外开销
+    m_trayRefreshStage = 1;
+    if (!SetTimer(m_hwnd, kTimerAfterTrayMenu, 120, nullptr)) RefreshTrayAsync(true);
+}
+
+void MenuBarWindow::ShowTrayFallback(const BackgroundTrayApp& bgCopy, int anchorX, int anchorY) {
+    if (!m_enabled || m_fullscreenHidden || !m_contextMenu || m_contextMenu->IsVisible()) return;
+    const auto notify = TrayBridge::RefreshSignal(m_hwnd, kBgAppsReadyMsg, 1, m_trayLifetime);
+    const bool pinnedNow = IsTrayAppPinned(bgCopy.pinKey);
+    std::vector<ContextMenuItem> fbItems;
+    fbItems.push_back({1, L"打开 " + (bgCopy.name.empty() ? L"应用窗口" : bgCopy.name), true,
+                       false, false, false});
+    if (!bgCopy.exePath.empty()) {
+        fbItems.push_back({2, L"打开程序所在文件夹", true, false, false, false});
+    }
+    if (!bgCopy.pinKey.empty()) {
+        fbItems.push_back({3, pinnedNow ? L"取消固定到顶部菜单栏" : L"固定到顶部菜单栏", true,
+                           pinnedNow, false, false});
+    }
+    fbItems.push_back(ContextMenuItem::Separator());
+    fbItems.push_back({4, L"退出 " + (bgCopy.name.empty() ? L"此应用" : bgCopy.name), true,
+                       false, true, false});
+    m_contextMenu->Show(
+        anchorX, anchorY, fbItems, m_theme, m_dpiScale,
+        [this, bgCopy, notify, live = m_trayLifetime](int cmdId) {
+            if (!live->load()) return;
+            if (cmdId == 1) {
+                if (!m_callbacks.onTryRestoreBackgroundApp ||
+                    !m_callbacks.onTryRestoreBackgroundApp(bgCopy)) {
+                    TrayBridge::ActivateOrLaunchBackgroundApp(bgCopy);
+                }
+            } else if (cmdId == 2 && !bgCopy.exePath.empty()) {
+                Launcher::OpenFileLocation(bgCopy.exePath);
+            } else if (cmdId == 3 && !bgCopy.pinKey.empty()) {
+                if (m_callbacks.onTogglePinTrayApp) m_callbacks.onTogglePinTrayApp(bgCopy.pinKey);
+            } else if (cmdId == 4) {
+                TrayBridge::QuitBackgroundApp(bgCopy, notify);
+            }
+        },
+        ContextMenuSource::MenuBar);
 }
 
 void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
@@ -2489,97 +3000,49 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
             break;
         case BarItemId::ActiveApp:
             TrayBridge::DismissActiveNativeTrayPopup();
+            m_openDropdownItem = BarItemId::ActiveApp;
             ShowAppMenu(anchorX, anchorY);
             break;
         case BarItemId::WindowMenu:
             TrayBridge::DismissActiveNativeTrayPopup();
+            m_openDropdownItem = BarItemId::WindowMenu;
             ShowWindowMenu(anchorX, anchorY);
             break;
         case BarItemId::GoMenu:
             TrayBridge::DismissActiveNativeTrayPopup();
+            m_openDropdownItem = BarItemId::GoMenu;
             ShowGoMenu(anchorX, anchorY);
             break;
         case BarItemId::BgApp:
             if (item.bgIndex >= 0 && static_cast<size_t>(item.bgIndex) < m_bgApps.size()) {
-                const auto bgCopy = m_bgApps[item.bgIndex];
+                auto bgCopy = m_bgApps[item.bgIndex];
+                bgCopy.origin = BackgroundTrayApp::Origin::Bar;
                 TrayBridge::RecordUserTrayInteraction();
                 ClearTrayAppAttentionByPinKey(bgCopy.pinKey);
                 if (rightClick) {
-                    auto triggerImmediateBgRefresh = [this]() {
-                        HWND targetHwnd = m_hwnd;
-                        auto mtx = m_asyncBgMutex;
-                        auto outVec = m_asyncBgPending;
-                        std::thread([targetHwnd, mtx, outVec]() {
-                            for (int delayMs : {360, 1200}) {
-                                Sleep(delayMs);
-                                try {
-                                    struct ComInitGuard {
-                                        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                                        ~ComInitGuard() {
-                                            if (SUCCEEDED(hr)) CoUninitialize();
-                                        }
-                                    } comGuard;
-                                    auto fresh = TrayBridge::EnumerateBackgroundApps(96, true);
-                                    {
-                                        std::lock_guard<std::mutex> lk(*mtx);
-                                        *outVec = std::move(fresh);
-                                    }
-                                    if (targetHwnd && IsWindow(targetHwnd)) {
-                                        PostMessageW(targetHwnd, kBgAppsReadyMsg, 0, 0);
-                                    }
-                                } catch (...) {
-                                }
-                            }
-                        }).detach();
-                    };
-
-                    if (m_contextMenu && m_contextMenu->IsVisible()) {
-                        m_contextMenu->Hide();
+                    if (m_trayMenuRequest.ForSameTarget(bgCopy)) break;
+                    CancelTrayMenuRequest();
+                    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
+                    if (!m_enabled || m_fullscreenHidden) break;
+                    if (!SetTimer(m_hwnd, kTimerNativeTrayMenu, 32, nullptr) ||
+                        !m_trayMenuRequest.Start(m_hwnd, bgCopy, anchorX, anchorY)) {
+                        CancelTrayMenuRequest();
+                        ShowTrayFallback(bgCopy, anchorX, anchorY);
+                        ScheduleTrayRefresh();
                     }
-                    // UX-01：优先走安全校验后的 100% 原生 Windows 托盘右键菜单；
-                    // 若未知协议软件被安全护栏放行失败（如网易云），立刻弹出 MacDock 风格安全兜底菜单（零误杀、100% 响应）！
-                    if (!TrayBridge::TriggerNativeTrayContextMenuAt(bgCopy, anchorX, anchorY) && m_contextMenu) {
-                        const bool pinnedNow = IsTrayAppPinned(bgCopy.pinKey);
-                        std::vector<ContextMenuItem> fbItems;
-                        fbItems.push_back({1, L"打开 " + (bgCopy.name.empty() ? L"应用窗口" : bgCopy.name), true,
-                                           false, false, false});
-                        if (!bgCopy.exePath.empty()) {
-                            fbItems.push_back({2, L"打开程序所在文件夹", true, false, false, false});
-                        }
-                        if (!bgCopy.pinKey.empty()) {
-                            fbItems.push_back({3, pinnedNow ? L"取消固定到顶部菜单栏" : L"固定到顶部菜单栏", true,
-                                               pinnedNow, false, false});
-                        }
-                        fbItems.push_back(ContextMenuItem::Separator());
-                        fbItems.push_back({4, L"退出 " + (bgCopy.name.empty() ? L"此应用" : bgCopy.name), true,
-                                           false, true, false});
-                        m_contextMenu->Show(
-                            anchorX, anchorY, fbItems, m_theme, m_dpiScale,
-                            [this, bgCopy, triggerImmediateBgRefresh](int cmdId) {
-                                if (cmdId == 1) {
-                                    if (!m_callbacks.onTryRestoreBackgroundApp ||
-                                        !m_callbacks.onTryRestoreBackgroundApp(bgCopy)) {
-                                        TrayBridge::ActivateOrLaunchBackgroundApp(bgCopy);
-                                    }
-                                } else if (cmdId == 2 && !bgCopy.exePath.empty()) {
-                                    Launcher::OpenFileLocation(bgCopy.exePath);
-                                } else if (cmdId == 3 && !bgCopy.pinKey.empty()) {
-                                    if (m_callbacks.onTogglePinTrayApp) m_callbacks.onTogglePinTrayApp(bgCopy.pinKey);
-                                } else if (cmdId == 4) {
-                                    TrayBridge::QuitBackgroundApp(bgCopy, [triggerImmediateBgRefresh]() {
-                                        triggerImmediateBgRefresh();
-                                    });
-                                }
-                            },
-                            ContextMenuSource::MenuBar);
-                    }
-                    triggerImmediateBgRefresh();
                     break;
                 } else {
                     TrayBridge::DismissActiveNativeTrayPopup();
-                    // 若该应用当前正最小化在程序坞中，直接走程序坞神奇沙漏恢复（先抑原生过渡再播单次沙漏，杜绝弹出两次动画窗口！）
+                    // Item 10（顶部 Finder 应用开合切换）：
+                    // 1) 若最小化在程序坞中则走神奇沙漏恢复；
+                    // 2) 若当前已处于前台可见态，再次点击直接收起最小化；若未打开或在后台则安全唤醒至前台！
+                    const auto tap = m_trayClicks.Press(m_hwnd, kTimerTrayClick, bgCopy, m_pressStartPt);
+                    if (tap == TrayBridge::TrayClicks::Result::Pending ||
+                        tap == TrayBridge::TrayClicks::Result::Ignore) break;
+                    bgCopy.trayInputAt = m_trayClicks.InputAt();
                     if (!m_callbacks.onTryRestoreBackgroundApp || !m_callbacks.onTryRestoreBackgroundApp(bgCopy)) {
-                        TrayBridge::ActivateOrLaunchBackgroundApp(bgCopy);
+                        TrayBridge::ToggleBackgroundApp(bgCopy, tap == TrayBridge::TrayClicks::Result::Double
+                            ? TrayBridge::TrayGesture::Double : TrayBridge::TrayGesture::Single);
                     }
                 }
             }
@@ -2608,42 +3071,42 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"net_speed", L"实时网速");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::NetSpeed, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::NetSpeed, anchorX, anchorY);
             }
             break;
         case BarItemId::Wifi:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"wifi", L"Wi-Fi");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Wifi, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Wifi, anchorX, anchorY);
             }
             break;
         case BarItemId::Bluetooth:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"bluetooth", L"蓝牙");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Bluetooth, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Bluetooth, anchorX, anchorY);
             }
             break;
         case BarItemId::Display:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"display", L"显示器亮度");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Display, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Display, anchorX, anchorY);
             }
             break;
         case BarItemId::Volume:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"volume", L"音量与静音");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Sound, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Sound, anchorX, anchorY);
             }
             break;
         case BarItemId::Battery:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"battery", L"电池电量");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Battery, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Battery, anchorX, anchorY);
             }
             break;
         case BarItemId::Search:
@@ -2660,21 +3123,16 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
             if (rightClick) {
                 ShowInputMethodMenu(anchorX, anchorY);
             } else {
+                const auto live = m_trayLifetime;
                 ime_helper::ToggleLiveImeMode(m_lastImeUserHwnd, m_imeNativeMode);
-                HWND selfHwnd = m_hwnd;
-                std::thread([selfHwnd]() {
-                    Sleep(45);
-                    if (selfHwnd && IsWindow(selfHwnd)) {
-                        PostMessageW(selfHwnd, WM_TIMER, kTimerIme, 0);
-                    }
-                }).detach();
+                if (live->load()) RequestImeRefresh();
             }
             break;
         case BarItemId::ControlCenter:
             if (rightClick) {
                 ShowSystemItemManageMenu(anchorX, anchorY, L"control_center", L"控制中心");
             } else if (m_callbacks.onOpenControlPanel) {
-                m_callbacks.onOpenControlPanel(ControlPanelMode::Main, anchorX);
+                m_callbacks.onOpenControlPanel(ControlPanelMode::Main, anchorX, anchorY);
             }
             break;
         case BarItemId::Clock:
@@ -2702,14 +3160,66 @@ LRESULT CALLBACK MenuBarWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 }
 
 LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (m_tempPassThrough) {
+        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+        if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_CONTEXTMENU) return 0;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) m_dropStaleUntilPress = false;
+    if (m_dropStaleUntilPress && (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP)) return 0;
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
         case WM_TIMER:
+            if (wParam == kTimerImeRefresh) {
+                // KillTimer does not retract a message already queued.
+                if (!m_imeRefreshAt || GetTickCount64() < m_imeRefreshAt) return 0;
+                CancelImeRefresh();
+                if (m_trayLifetime->load() && m_enabled && !m_fullscreenHidden &&
+                    !perf_state::ShouldSkipBackgroundTick()) PollInputMethodFast();
+                return 0;
+            }
+            if (wParam == kTimerNativeTrayMenu) {
+                BackgroundTrayApp app;
+                int x = 0, y = 0;
+                const auto result = m_trayMenuRequest.Poll(m_bgApps, app, x, y);
+                if (result == TrayBridge::NativeMenuRequest::Result::Waiting) return 0;
+                KillTimer(hwnd, kTimerNativeTrayMenu);
+                if (result == TrayBridge::NativeMenuRequest::Result::Fallback) ShowTrayFallback(app, x, y);
+                if (result != TrayBridge::NativeMenuRequest::Result::Cancelled) ScheduleTrayRefresh();
+                return 0;
+            }
+            if (wParam == kTimerTrayClick) {
+                if (m_trayPress.armed && GetCapture() == hwnd) return 0;
+                BackgroundTrayApp app;
+                if (!m_enabled || m_fullscreenHidden || m_tempPassThrough) {
+                    m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+                } else if (m_trayClicks.Poll(m_hwnd, kTimerTrayClick, m_bgApps, app)) {
+                    app.origin = BackgroundTrayApp::Origin::Bar;
+                    if (!m_callbacks.onTryRestoreBackgroundApp || !m_callbacks.onTryRestoreBackgroundApp(app))
+                        TrayBridge::ToggleBackgroundApp(app);
+                }
+                return 0;
+            }
+            if (wParam == kTimerAfterTrayMenu) {
+                KillTimer(hwnd, kTimerAfterTrayMenu);
+                constexpr UINT kDelays[] = {0, 280, 550, 1000, 1600};
+                if (m_trayRefreshStage >= 1 && m_trayRefreshStage < static_cast<int>(ARRAYSIZE(kDelays))) {
+                    const UINT nextDelay = kDelays[m_trayRefreshStage++];
+                    SetTimer(hwnd, kTimerAfterTrayMenu, nextDelay, nullptr);
+                } else {
+                    m_trayRefreshStage = 0;
+                }
+                RefreshTrayAsync(true);
+                return 0;
+            }
             if (wParam == kTimerClock) {
                 if (!perf_state::ShouldSkipBackgroundTick()) {
                     RefreshStatus();
+                }
+            } else if (wParam == kTimerClockSeconds) {
+                if (!perf_state::ShouldSkipBackgroundTick()) {
+                    RefreshClockOnlyFast();
                 }
             } else if (wParam == kTimerIme) {
                 if (!perf_state::ShouldSkipBackgroundTick()) {
@@ -2736,9 +3246,18 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
 
-            if (m_pressedBgItemIdx >= 0 && (wParam & MK_LBUTTON) != 0) {
+            if (m_pressedBgItemIdx >= 0) {
                 POINT curPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ClientToScreen(hwnd, &curPt);
+                if (!(wParam & MK_LBUTTON) || GetCapture() != hwnd || !m_enabled ||
+                    m_fullscreenHidden || !IsWindowVisible(hwnd) ||
+                    m_barPress != BindBar(m_pressedBgItemIdx) || !ClientToScreen(hwnd, &curPt)) {
+                    ++m_trayPressEpoch;
+                    m_trayPress.Cancel();
+                    m_pressedBgItemIdx = m_pressedHitIndex = -1;
+                    m_pressedBgPinKey.clear();
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    return 0;
+                }
                 const float detachDistDip = IsVertical()
                     ? (std::fabs(static_cast<float>(curPt.x - m_pressStartPt.x)) / m_dpiScale)
                     : (static_cast<float>(curPt.y - m_pressStartPt.y) / m_dpiScale);
@@ -2747,11 +3266,27 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 // 彻底杜绝点击顶栏图标后手顺势往下移 24px 就静默取消固定或误把整排未固定图标全折叠！
                 if (holdMs >= 220ULL && detachDistDip > 44.0f && !m_bgDragDetached) {
                     const std::wstring pinKey = m_pressedBgPinKey;
-                    if (!pinKey.empty() && IsTrayAppPinned(pinKey)) {
+                    const int row = m_pressedBgItemIdx;
+                    const int appIndex = static_cast<size_t>(row) < m_items.size() ? m_items[row].bgIndex : -1;
+                    if (GetCapture() == hwnd && !pinKey.empty() && IsTrayAppPinned(pinKey) &&
+                        appIndex >= 0 && m_items[row].id == BarItemId::BgApp &&
+                        static_cast<size_t>(appIndex) < m_bgApps.size() &&
+                        m_trayPress.Matches(false, 1, &m_bgApps[appIndex])) {
+                        const auto press = std::exchange(m_trayPress, {});
+                        const auto binding = std::exchange(m_barPress, {});
+                        const auto epoch = ++m_trayPressEpoch;
                         m_bgDragDetached = true;
-                        if (GetCapture() == hwnd) ReleaseCapture();
-                        m_pressedBgItemIdx = -1;
+                        m_pressedBgItemIdx = m_pressedHitIndex = -1;
                         m_pressedBgPinKey.clear();
+                        m_releasingTrayCapture = true;
+                        ReleaseCapture();
+                        m_releasingTrayCapture = false;
+                        if (epoch != m_trayPressEpoch || GetCapture() || !m_enabled ||
+                            m_fullscreenHidden || !IsWindowVisible(hwnd) || m_tempPassThrough ||
+                            binding != BindBar(row) || !IsTrayAppPinned(pinKey)) return 0;
+                        const int live = m_items[row].bgIndex;
+                        if (live < 0 || static_cast<size_t>(live) >= m_bgApps.size() ||
+                            !press.Matches(false, 1, &m_bgApps[live])) return 0;
                         if (m_callbacks.onTogglePinTrayApp) m_callbacks.onTogglePinTrayApp(pinKey);
                         return 0;
                     }
@@ -2769,50 +3304,168 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
 
         case WM_MOUSELEAVE:
-            if (m_hoverIndex != -1) {
+            if (GetCapture() != hwnd) m_trayPress.Cancel();
+            if (m_hoverIndex != -1 || m_pressedHitIndex != -1) {
                 m_hoverIndex = -1;
+                m_pressedHitIndex = -1;
                 Redraw();
             }
             return 0;
 
+        case WM_CANCELMODE:
         case WM_CAPTURECHANGED:
+            if (msg == WM_CAPTURECHANGED && m_releasingTrayCapture) return 0;
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            CancelTrayMenuRequest();
             m_bgDragDetached = false;
             m_pressedBgItemIdx = -1;
+            m_pressedHitIndex = -1;
             m_pressedBgPinKey.clear();
-            return 0;
+            Redraw();
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
 
-        case WM_LBUTTONDOWN: {
+        case WM_RBUTTONDOWN: {
+            if (!m_enabled || m_fullscreenHidden || !IsWindowVisible(hwnd)) {
+                ++m_trayPressEpoch;
+                m_trayPress.Cancel();
+                return 0;
+            }
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             const int hit = HitTest(dipX, dipY);
+            ++m_trayPressEpoch;
+            const bool tray = hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
+                              m_items[hit].id == BarItemId::BgApp;
+            const int appIndex = tray ? m_items[hit].bgIndex : -1;
+            const auto* picked = appIndex >= 0 && static_cast<size_t>(appIndex) < m_bgApps.size()
+                                     ? &m_bgApps[appIndex] : nullptr;
+            m_barPress = BindBar(hit);
+            m_trayPress.Bind(msg == WM_RBUTTONDOWN, tray ? 1 : 2, picked);
+            if (!picked || !m_trayMenuRequest.ForSameTarget(*picked)) CancelTrayMenuRequest();
+            SetCapture(hwnd);
+            if (hit != m_pressedHitIndex) {
+                m_pressedHitIndex = hit;
+                Redraw();
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            m_trayClicks.CaptureDown();
+            if (!m_enabled || m_fullscreenHidden || !IsWindowVisible(hwnd)) {
+                ++m_trayPressEpoch;
+                m_trayPress.Cancel();
+                return 0;
+            }
+            const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
+            const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+            const int hit = HitTest(dipX, dipY);
+            m_trayMenuRequest.Cancel();
+            KillTimer(m_hwnd, kTimerNativeTrayMenu);
+            ++m_trayPressEpoch;
+            const bool tray = hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
+                              m_items[hit].id == BarItemId::BgApp;
+            if (!tray) m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+            const int appIndex = tray ? m_items[hit].bgIndex : -1;
+            const auto* picked = appIndex >= 0 && static_cast<size_t>(appIndex) < m_bgApps.size()
+                                     ? &m_bgApps[appIndex] : nullptr;
+            m_barPress = BindBar(hit);
+            m_trayPress.Bind(msg == WM_RBUTTONDOWN, tray ? 1 : 2, picked);
             m_bgDragDetached = false;
             m_pressedBgItemIdx = -1;
             m_pressedBgPinKey.clear();
+            m_suppressNextClickUp = false;
+
+            // Item 10：点击已展开的顶部 Finder 下拉菜单按钮时立即将其收起（切换态，不在松开鼠标时重开）
+            if (hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
+                m_contextMenu && m_contextMenu->IsVisibleFor(ContextMenuSource::MenuBar) &&
+                m_openDropdownItem != BarItemId::None && m_items[hit].id == m_openDropdownItem) {
+                m_contextMenu->Hide();
+                m_openDropdownItem = BarItemId::None;
+                m_suppressNextClickUp = true;
+                m_pressedHitIndex = -1;
+                Redraw();
+                return 0;
+            }
+            if (!m_contextMenu || !m_contextMenu->IsVisibleFor(ContextMenuSource::MenuBar)) {
+                m_openDropdownItem = BarItemId::None;
+            }
+            m_pressedHitIndex = hit;
+            const auto pressEpoch = m_trayPressEpoch;
+            Redraw();
+            if (pressEpoch != m_trayPressEpoch) return 0;
+            if (!m_trayPress.armed || m_barPress != BindBar(hit)) {
+                m_trayPress.Cancel();
+                return 0;
+            }
+
             if (hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
                 m_items[hit].id == BarItemId::BgApp && m_items[hit].bgIndex >= 0 &&
                 static_cast<size_t>(m_items[hit].bgIndex) < m_bgApps.size()) {
-                m_pressedBgItemIdx = hit;
-                m_pressedBgPinKey = m_bgApps[m_items[hit].bgIndex].pinKey;
+                const auto& selected = m_bgApps[m_items[hit].bgIndex];
+                if (!m_trayPress.Matches(false, 1, &selected)) return 0;
                 m_pressStartPt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ClientToScreen(hwnd, &m_pressStartPt);
+                if (!ClientToScreen(hwnd, &m_pressStartPt)) {
+                    m_trayPress.Cancel();
+                    return 0;
+                }
+                m_pressedBgItemIdx = hit;
+                m_pressedBgPinKey = selected.pinKey;
                 m_pressStartMs = GetTickCount64();
                 SetCapture(hwnd);
+                if (pressEpoch != m_trayPressEpoch) return 0;
+                if (GetCapture() != hwnd) {
+                    m_trayPress.Cancel();
+                    m_pressedBgItemIdx = -1;
+                    m_pressedBgPinKey.clear();
+                } else if (m_barPress == BindBar(hit) && appIndex >= 0 &&
+                           static_cast<size_t>(appIndex) < m_bgApps.size()) {
+                    m_trayClicks.ObserveDown(hwnd, kTimerTrayClick, m_trayPress, &m_bgApps[appIndex]);
+                }
             }
             return 0;
         }
 
         case WM_LBUTTONUP:
         case WM_RBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+            const auto binding = std::exchange(m_barPress, {});
+            const auto press = std::exchange(m_trayPress, {});
+            const auto epoch = m_trayPressEpoch;
+            const bool captured = GetCapture() == hwnd;
             const bool wasDetached = m_bgDragDetached;
+            const bool suppressed = m_suppressNextClickUp;
+            if (captured) {
+                m_releasingTrayCapture = true;
+                ReleaseCapture();
+                m_releasingTrayCapture = false;
+                if (epoch != m_trayPressEpoch) return 0;
+            }
+            m_suppressNextClickUp = false;
             m_bgDragDetached = false;
             m_pressedBgItemIdx = -1;
+            m_pressedHitIndex = -1;
             m_pressedBgPinKey.clear();
-            if (wasDetached && msg == WM_LBUTTONUP) return 0;
+            Redraw();
+            // A capture release or redraw can reenter while the selection overlay opens.
+            if (m_tempPassThrough || m_dropStaleUntilPress || epoch != m_trayPressEpoch) return 0;
+            if ((wasDetached || suppressed) && msg == WM_LBUTTONUP) return 0;
 
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             const int hit = HitTest(dipX, dipY);
+            const bool tray = hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
+                              m_items[hit].id == BarItemId::BgApp;
+            if (!press.armed || !m_enabled || m_fullscreenHidden || !IsWindowVisible(hwnd) ||
+                epoch != m_trayPressEpoch || binding != BindBar(hit)) return 0;
+            if (press.part == 1 || tray) {
+                if (!tray || (!captured && msg == WM_LBUTTONUP)) return 0;
+                const int app = m_items[hit].bgIndex;
+                if (app < 0 || static_cast<size_t>(app) >= m_bgApps.size() ||
+                    !press.Matches(msg == WM_RBUTTONUP, 1, &m_bgApps[app])) return 0;
+            } else if (!press.Matches(msg == WM_RBUTTONUP, 2, nullptr)) {
+                return 0;
+            }
             if (hit >= 0 && static_cast<size_t>(hit) < m_items.size()) {
                 const BarHitItem itemCopy = m_items[hit];
                 HandleItemClick(itemCopy, msg == WM_RBUTTONUP);
@@ -2906,7 +3559,11 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (m_items[hit].id == BarItemId::Volume) {
                     SystemAudio::AdjustVolume(delta > 0 ? 0.05f : -0.05f);
-                    RefreshStatus();
+                    float vol = m_volumeLevel;
+                    bool muted = m_volumeMuted;
+                    if (SystemAudio::GetVolume(vol, muted)) {
+                        SyncVolumeState(vol, muted);
+                    }
                 } else if (m_items[hit].id == BarItemId::Display) {
                     float bri = 0.8f;
                     if (SystemControl::QueryHardwareBrightness(m_monitor, bri)) {
@@ -2917,12 +3574,43 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         }
 
+        case WM_SHOWWINDOW:
+            if (!wParam) {
+                CancelImeRefresh();
+                ++m_trayPressEpoch;
+                m_trayPress.Cancel();
+                CancelTrayMenuRequest();
+            }
+            break;
+        case WM_NCDESTROY:
+            m_trayLifetime->store(false);
+            CancelImeRefresh();
+            m_trayPress.Cancel();
+            CancelTrayMenuRequest();
+            KillTimer(hwnd, kTimerAfterTrayMenu);
+            m_asyncNetwork.Stop();
+            m_asyncDrives.Stop();
+            break;
+
         case WM_DEVICECHANGE:
             if (m_enabled && (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE ||
                               wParam == DBT_DEVNODES_CHANGED)) {
                 RefreshExternalDrivesAsync();
             }
             return TRUE;
+
+        case WM_DPICHANGED: {
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            CancelTrayMenuRequest();
+            const float newDpi = std::max(1.0f, static_cast<float>(HIWORD(wParam)) / 96.0f);
+            if (m_enabled && std::fabs(newDpi - m_dpiScale) > 0.01f) {
+                std::vector<std::wstring> hiddenVec(m_hiddenSystemItems.begin(), m_hiddenSystemItems.end());
+                Configure(m_enabled, m_reserveTop, m_monitor, newDpi, m_theme, m_trayCollapsed, m_pinnedTrayApps,
+                          m_barOpacity, m_autoHide, m_barStyle, hiddenVec, m_sizeScale, m_position);
+            }
+            return 0;
+        }
 
         case WM_DWMCOMPOSITIONCHANGED:
             if (m_enabled) {
@@ -2948,12 +3636,34 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
 
         default:
-            if (msg == kExternalDrivesReadyMsg) {
-                std::vector<ExternalDriveInfo> fresh;
+            if (msg == kAdaptiveColorReadyMsg) {
+                AdaptiveSampleResult res{};
                 {
-                    std::lock_guard<std::mutex> lk(*m_asyncDriveMutex);
-                    fresh = *m_asyncDrivePending;
+                    std::lock_guard<std::mutex> lk(*m_asyncColorMutex);
+                    res = *m_asyncColorPending;
+                    m_asyncColorPending->valid = false;
                 }
+                if (m_enabled && !m_fullscreenHidden && res.valid &&
+                    res.gen == m_asyncColorGen->load(std::memory_order_acquire)) {
+                    ApplyAdaptiveVisualState(res.wantBlur, res.wantTint, res.wantDark, res.hideScrim, res.forceRedraw);
+                }
+                if (m_adaptiveColorRetryPending) {
+                    m_adaptiveColorRetryPending = false;
+                    m_lastAdaptiveSampleMs = 0;
+                    RefreshAdaptiveColor(false);
+                }
+                return 0;
+            }
+            if (msg == kExternalDrivesReadyMsg) {
+                if (wParam == 1) {
+                    if (m_enabled && !m_fullscreenHidden && IsWindowVisible(hwnd)) {
+                        RefreshExternalDrivesAsync();
+                    }
+                    return 0;
+                }
+                auto pending = m_asyncDrives.Take();
+                if (!pending) return 0;
+                auto& fresh = *pending;
                 bool drvChanged = (fresh.size() != m_externalDrives.size());
                 if (!drvChanged) {
                     for (size_t i = 0; i < fresh.size(); ++i) {
@@ -2972,9 +3682,26 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
                 return 0;
             }
+            if (msg == kNetworkReadyMsg) {
+                auto pending = m_asyncNetwork.Take();
+                if (!pending) return 0;
+                const auto old = network_route::BarIcon(m_netStatus);
+                m_netStatus = std::move(*pending);
+                const auto icon = network_route::BarIcon(m_netStatus);
+                if (m_enabled && !m_fullscreenHidden &&
+                    (icon.kind != old.kind || icon.disconnected != old.disconnected || icon.bars != old.bars)) {
+                    Redraw();
+                }
+                return 0;
+            }
             if (msg == kBgAppsReadyMsg) {
+                if (!m_trayLifetime->load()) return 0;
                 std::vector<BackgroundTrayApp> fresh;
-                {
+                if (wParam == 1) {
+                    // QuitBackgroundApp 已更新缓存快照（且先行剔除已退出槽位），直接零延迟上屏！
+                    fresh = TrayBridge::GetCachedBackgroundApps();
+                    ScheduleTrayRefresh();
+                } else {
                     std::lock_guard<std::mutex> lk(*m_asyncBgMutex);
                     fresh = *m_asyncBgPending;
                 }
@@ -2993,8 +3720,24 @@ LRESULT MenuBarWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     }
                 }
                 m_bgApps = std::move(fresh);
+                m_trayMenuRequest.ObserveRows(m_bgApps);
                 if (m_enabled && bgChanged) {
-                    m_bgIconGpuCache.clear();
+                    // 增量修剪已失效图标纹理与深色检测缓存，严禁全表清空重传未变图标
+                    std::unordered_set<std::wstring> activeBaseKeys;
+                    activeBaseKeys.reserve(m_bgApps.size());
+                    for (const auto& a : m_bgApps) {
+                        activeBaseKeys.insert(a.pinKey + L"|" + a.exePath + L"|" + std::to_wstring(a.iconRevision));
+                    }
+                    for (auto it = m_bgIconGpuCache.begin(); it != m_bgIconGpuCache.end();) {
+                        const size_t sep = it->first.rfind(L'|');
+                        const std::wstring base = (sep != std::wstring::npos) ? it->first.substr(0, sep) : it->first;
+                        if (activeBaseKeys.count(base) == 0) it = m_bgIconGpuCache.erase(it);
+                        else ++it;
+                    }
+                    for (auto it = m_bgIconDarkCache.begin(); it != m_bgIconDarkCache.end();) {
+                        if (activeBaseKeys.count(it->first) == 0) it = m_bgIconDarkCache.erase(it);
+                        else ++it;
+                    }
                     RebuildLayout();
                     Redraw();
                 }

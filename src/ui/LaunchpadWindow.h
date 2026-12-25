@@ -31,7 +31,7 @@ class GraphicsDevice;
 class LaunchpadWindow {
 public:
     struct Callbacks {
-        std::function<bool(const std::wstring& target)> isPinned;
+        std::function<bool(const std::wstring& target,const std::wstring& args)> isPinned;
         std::function<bool(const DockItemConfig& item)> onTogglePin;
         std::function<void(bool windowed)> onWindowedModeChanged;
         std::function<void(bool dualPane)> onDualPaneChanged;
@@ -65,6 +65,7 @@ public:
     bool Step(float dt);
     void Hide();
     void InvalidateGpuIcons();
+    void ReleaseIconAndGridSurfaces();
     bool IsVisible() const { return m_visible; }
     // 不可见的启动台绝不可能处于动画态：根治 Hide() 后收到延迟 WM_MOUSELEAVE 把 m_animating 锁死为 true 导致 Dock 隐藏/同步永久停摆！
     bool IsAnimating() const {
@@ -82,6 +83,7 @@ private:
         std::wstring name;
         std::wstring nameLower;
         std::wstring pinyinInitials;
+        std::wstring pinyinFull;
         std::wstring targetStemLower;
         std::wstring targetLower;
         std::wstring target;
@@ -126,9 +128,13 @@ private:
     };
 
     struct AppEntry {
+        std::wstring stateKey;
+        std::wstring displayLabel;
+        std::wstring bakedLabel;
         std::wstring name;
         std::wstring nameLower;
         std::wstring pinyinInitials;
+        std::wstring pinyinFull;
         std::wstring targetStemLower;
         std::wstring targetLower;
         std::wstring target;
@@ -211,6 +217,7 @@ private:
     void StartBackgroundIconLoader();
     void RebuildFiltered();
     void RebuildPageSlots();
+    void LaunchEntry(const std::wstring& target, const std::wstring& args, const std::wstring& key);
     void RebuildTopActionPills();
     void UpdateFisheyeTargets(bool pointerActive);
     void PersistHiddenTargets();
@@ -228,6 +235,7 @@ private:
     void RedrawChromeOnly();
     void RedrawGridOnly();
     void SyncSearchImePos();
+    std::wstring ActionAt(float x, float y) const;
     int HitTestCell(float dipX, float dipY) const;
     int HitTestCategoryPill(float dipX, float dipY) const;
     int HitTestTopPill(float dipX, float dipY) const;
@@ -309,6 +317,10 @@ private:
 
     Theme m_sysTheme{};
     Theme m_theme{};
+    float m_sampledBgLum = 0.78f;
+    bool m_hasBgLumSample = false;
+    HMONITOR m_sampledBgMonitor = nullptr;
+    ULONGLONG m_lastBgLumSampleMs = 0;
     std::wstring m_dockTheme = L"sequoia_glass";
     std::wstring m_dockTintStyle = L"ice_crystal";
     float m_dockGlassOpacity = 0.22f;
@@ -366,11 +378,15 @@ private:
     std::wstring m_toastText;
     int m_page = 0;
     int m_hoverCell = -1;
+    std::wstring m_pressedAction, m_rightAction;
+    int m_pressedCell = -1;
+    int m_rightPressedCell = -2;
     int m_focusCell = -1;
     int m_hoverCatPill = -1;
     int m_hoverRightBtn = 0;
     int m_hoverTrafficIdx = -1;
     int m_hoverPaginationKind = 0;
+    bool m_glassMenuOpen = false;
 
     std::vector<DockItemConfig> m_customApps;
     std::unordered_set<std::wstring> m_hiddenTargets;

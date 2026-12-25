@@ -1,17 +1,89 @@
 #include "pch.h"
+#ifdef MACDOCK_INTERNAL_VERIFY
+#include "core/FixtureBoundary.h"
+#endif
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+#include "core/OfflineTest.h"
+#endif
+#include "core/AtomicFile.h"
 
 #include <wincrypt.h>
 
 #include "app/Config.h"
+#include "app/ConfigLock.h"
+#include "app/ConfigFile.h"
 #include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
+#include "core/SpotlightCatalog.h"
 #include "dock/DockHideAndMonitorLogic.h"
 #include "shell/HotkeyManager.h"
+#include "ui/MenuBarClockLogic.h"
 
 using winrt::Windows::Data::Json::JsonArray;
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
+
+namespace config_runtime {
+// Only kept during the initial recovery. Parsing/normalization takes place
+// without a file mutex. Before overwriting a damaged primary, make sure
+// neither backup (including a previously missing backup) has changed.
+struct Recovery {
+    struct Source {
+        std::wstring path;
+        std::string bytes;
+        bool present{};
+    };
+    std::array<Source,2> snapshots;
+    JsonObject merged{nullptr};
+    bool StillCurrent() const {
+        for (const auto& source:snapshots) {
+            std::string bytes;
+            JsonObject ignored{nullptr};
+            const auto status=config_file::Read(source.path,ignored,&bytes);
+            using R=config_file::ReadResult;
+            if (status==R::Unsupported || status==R::Unavailable ||
+                source.present!=(status!=R::Missing) || bytes!=source.bytes) return false;
+        }
+        return true;
+    }
+    ~Recovery() {
+        for (auto& source:snapshots)
+            if(!source.bytes.empty()) SecureZeroMemory(source.bytes.data(),source.bytes.size());
+    }
+};
+
+// Access to committed is serialized by config_lock::Lease. Use the exact
+// bytes, never just file mtime (two atomic renames can have equal timestamps).
+struct LoadAliases {
+    // Bound only to the accepted load. Cleared on first successful save,
+    // never serialized, and never applied to unrelated future path changes.
+    std::unordered_map<std::wstring,std::wstring> repairedTargets;
+    std::unordered_map<size_t,std::wstring> assignedIds;
+};
+struct Revision {
+    LoadAliases aliases;
+    bool present{};
+    std::string committed;
+    std::unique_ptr<Recovery> recovery;
+    void Accept(bool exists, std::string bytes) noexcept {
+        if (!committed.empty()) SecureZeroMemory(committed.data(), committed.size());
+        recovery.reset();
+        aliases.repairedTargets.clear();
+        aliases.assignedIds.clear();
+        present=exists;
+        committed=std::move(bytes);
+    }
+    ~Revision() { if(!committed.empty()) SecureZeroMemory(committed.data(),committed.size()); }
+};
+struct IslandView {
+    bool enabled{},autoLine{},autoCollapse{},wechat{};
+    std::wstring style;
+    explicit IslandView(const DockConfig& c)
+        : enabled(c.dynamicIslandEnabled),autoLine(c.islandAutoLineMode),
+          autoCollapse(c.islandAutoCollapse),wechat(c.islandWeChatAlert),style(c.islandStyle) {}
+};
+}  // namespace config_runtime
 
 namespace {
 
@@ -24,7 +96,10 @@ std::wstring ProtectSecretForSave(const std::wstring& plain, const std::wstring&
         }
         return {};
     }
-    return DockConfig::ProtectSecret(plain, false);
+    auto encrypted = DockConfig::ProtectSecret(plain, false);
+    // 加密失败不能当作用户主动清空字段，否则会连同备份一起丢失。
+    if (encrypted.empty()) throw winrt::hresult_error(E_FAIL);
+    return encrypted;
 }
 
 std::wstring ReadStringOr(const JsonObject& obj, std::wstring_view key, const std::wstring& def) {
@@ -40,7 +115,8 @@ float ReadFloatOr(const JsonObject& obj, std::wstring_view key, float def, float
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
     if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
-        return mathx::Clamp(static_cast<float>(val.GetNumber()), lo, hi);
+        const double n = val.GetNumber();
+        return std::isfinite(n) ? static_cast<float>(std::clamp<double>(n, lo, hi)) : def;
     }
     return def;
 }
@@ -49,7 +125,8 @@ double ReadDoubleOr(const JsonObject& obj, std::wstring_view key, double def, do
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
     if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
-        return std::clamp(val.GetNumber(), lo, hi);
+        const double n = val.GetNumber();
+        return std::isfinite(n) ? std::clamp(n, lo, hi) : def;
     }
     return def;
 }
@@ -58,7 +135,9 @@ int ReadIntOr(const JsonObject& obj, std::wstring_view key, int def) {
     if (!obj.HasKey(key)) return def;
     const auto val = obj.Lookup(key);
     if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
-        return static_cast<int>(std::lround(val.GetNumber()));
+        const double n = val.GetNumber();
+        if (!std::isfinite(n) || n < INT_MIN || n > INT_MAX) return def;
+        return static_cast<int>(std::lround(n));
     }
     return def;
 }
@@ -73,7 +152,11 @@ bool ReadBoolOr(const JsonObject& obj, std::wstring_view key, bool def) {
 }
 
 std::wstring ResolveDynamicIslandExeForConfig() {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return offline_test::configIslandFixture;
+#else
     return Str::ResolveBundledPath(L"tools\\DynamicIsland\\MacDockIsland.exe");
+#endif
 }
 
 void AppendIfValid(std::vector<DockItemConfig>& list, const std::wstring& name, const std::wstring& target,
@@ -81,17 +164,19 @@ void AppendIfValid(std::vector<DockItemConfig>& list, const std::wstring& name, 
     const std::wstring expanded = Str::ExpandEnv(target);
     const bool isProtocol = expanded.find(L':') != std::wstring::npos &&
                             (expanded.size() < 2 || expanded[1] != L':');
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    if (isProtocol || offline_test::BundledTarget(target)) {
+#else
     if (isProtocol || GetFileAttributesW(expanded.c_str()) != INVALID_FILE_ATTRIBUTES) {
+#endif
         list.push_back({name, target, args, L""});
     }
 }
 
 DockConfig CreateDefaultConfig() {
     DockConfig cfg;
-    cfg.quickNote =
-        std::wstring(L"欢迎使用 MacDock v") + kMacDockVersionStr + L"（开发者：爱运动的Cc）\n"
-        L"• 144–240Hz 液态玻璃 Dock · 贴顶黑曜石灵动岛 · 航空仪表盘与 12 款空间小组件\n"
-        L"• 全局秒搜算式直出 · 44 款 4K 动态壁纸 · Finder 网速排行与双生态无线镜像";
+    cfg.quickNote = std::wstring(L"欢迎使用 MacDock ") + kMacDockVersionStr +
+        L"\n点这里写便签，按 Esc 完成编辑。\n右键程序坞打开偏好设置，按 Ctrl+F 查找选项。";
     cfg.widgets = DockConfig::DefaultWidgets();
     cfg.aiProviders = DockConfig::DefaultAiProviders();
 
@@ -125,6 +210,12 @@ std::wstring DockConfig::ProtectSecret(const std::wstring& plain, bool preserveE
     if (preserveExistingDpapi && plain.rfind(kDpapiPrefix, 0) == 0) {
         return plain;
     }
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return offline_test::PutSynthetic(plain);
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     std::string utf8 = Str::ToUtf8(plain);
     if (utf8.empty()) return {};
 
@@ -167,12 +258,20 @@ std::wstring DockConfig::ProtectSecret(const std::wstring& plain, bool preserveE
         return {};
     }
     return std::wstring(kDpapiPrefix) + encoded;
+#endif
 }
 
 // 兼容读取 DPAPI 密文与历史明文凭据；解密失败时通过 outDecryptFailed 通知调用方保留原密文
 std::wstring DockConfig::UnprotectSecret(const std::wstring& stored, bool* outDecryptFailed) {
     if (outDecryptFailed) *outDecryptFailed = false;
     if (stored.empty() || stored.rfind(kDpapiPrefix, 0) != 0) return stored;
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return offline_test::TakeSynthetic(stored, outDecryptFailed);
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    if (outDecryptFailed) *outDecryptFailed=true;
+    return {};
+#else
     const std::wstring b64 = stored.substr(kDpapiPrefix.size());
     if (b64.empty()) {
         if (outDecryptFailed) *outDecryptFailed = true;
@@ -208,23 +307,24 @@ std::wstring DockConfig::UnprotectSecret(const std::wstring& stored, bool* outDe
     std::wstring plain = Str::FromUtf8(utf8);
     if (!utf8.empty()) SecureZeroMemory(utf8.data(), utf8.size());
     return plain;
+#endif
 }
 
 std::vector<WidgetConfig> DockConfig::DefaultWidgets() {
     // 统一组件宽度 280 DIP + 16 DIP 间距 = 296 DIP 列步长，零重叠
     return {
-        {L"clock_1", L"clock", 36.0f, 52.0f, true, false, L"", 0},
-        {L"weather_1", L"weather", 332.0f, 52.0f, true, false, L"", 0},
-        {L"ai_1", L"ai", 628.0f, 52.0f, true, false, L"", 0},
-        {L"docs_1", L"docs", 924.0f, 52.0f, true, false, L"", 0},
-        {L"clipboard_1", L"clipboard", 924.0f, 304.0f, false, false, L"", 0},
-        {L"calendar_1", L"calendar", 36.0f, 202.0f, false, false, L"", 0},
-        {L"sysmon_1", L"sysmon", 332.0f, 226.0f, true, false, L"", 0},
-        {L"note_1", L"note", 36.0f, 432.0f, true, false, L"", 0},
-        {L"battery_1", L"battery", 332.0f, 394.0f, false, false, L"", 0},
-        {L"music_1", L"music", 628.0f, 252.0f, false, false, L"", 0},
-        {L"pomodoro_1", L"pomodoro", 628.0f, 412.0f, false, false, L"", 0},
-        {L"aviation_1", L"aviation", 628.0f, 52.0f, false, false, L"", 0},
+        {L"clock_1", L"clock", L"medium", L"", 36.0f, 52.0f, true, false, L"", 0},
+        {L"weather_1", L"weather", L"medium", L"", 332.0f, 52.0f, true, false, L"", 0},
+        {L"ai_1", L"ai", L"medium", L"", 628.0f, 52.0f, true, false, L"", 0},
+        {L"docs_1", L"docs", L"medium", L"", 924.0f, 52.0f, true, false, L"", 0},
+        {L"clipboard_1", L"clipboard", L"medium", L"", 924.0f, 304.0f, false, false, L"", 0},
+        {L"calendar_1", L"calendar", L"medium", L"", 36.0f, 202.0f, false, false, L"", 0},
+        {L"sysmon_1", L"sysmon", L"medium", L"", 332.0f, 226.0f, true, false, L"", 0},
+        {L"note_1", L"note", L"medium", L"", 36.0f, 432.0f, true, false, L"", 0},
+        {L"battery_1", L"battery", L"medium", L"", 332.0f, 394.0f, false, false, L"", 0},
+        {L"music_1", L"music", L"medium", L"", 628.0f, 252.0f, false, false, L"", 0},
+        {L"pomodoro_1", L"pomodoro", L"medium", L"", 628.0f, 412.0f, false, false, L"", 0},
+        {L"aviation_1", L"aviation", L"medium", L"", 628.0f, 52.0f, false, false, L"", 0},
     };
 }
 
@@ -253,18 +353,353 @@ std::wstring LocalConfigShadowBackupPath() {
     return Str::LocalDataDir() + L"\\config.backup.json";
 }
 
-bool TryReadJsonObjectFile(const std::wstring& filePath, JsonObject& outRoot) {
-    outRoot = JsonObject{nullptr};
-    std::ifstream ifs(std::filesystem::path(filePath), std::ios::binary);
-    if (!ifs.is_open()) return false;
-    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    ifs.close();
-    if (raw.size() >= 3 && static_cast<uint8_t>(raw[0]) == 0xEF &&
-        static_cast<uint8_t>(raw[1]) == 0xBB && static_cast<uint8_t>(raw[2]) == 0xBF) {
-        raw.erase(0, 3);
+// A valid empty JSON object is not evidence of an intentional reset. In
+// particular, do not migrate it as v9 and overwrite two recoverable snapshots.
+// 兼容未设置 pinned 的旧配置与主动清空的列表，防止损坏的数组掩盖完好备份。
+bool HasUsablePins(const JsonObject& root) {
+    if (config_file::MetadataOnly(root)) return false;
+    // v12 的保存器始终写出 pinned。只有旧版允许省略该字段，空数组仍表示主动清空。
+    if (!root.HasKey(L"pinned")) return ReadIntOr(root, L"configVersion", 9) < 12;
+    const auto value = root.Lookup(L"pinned");
+    using Type = winrt::Windows::Data::Json::JsonValueType;
+    if (value.ValueType() != Type::Array) return false;
+    const auto pins = value.GetArray();
+    if (pins.Size() == 0) return true;
+    for (const auto& pin : pins)
+        if (pin.ValueType() == Type::Object &&
+            !Str::Trim(ReadStringOr(pin.GetObject(), L"target", L"")).empty()) return true;
+    return false;
+}
+
+// A label is also the backing folder name. A generated default could detach a
+// live box from its existing files. Consult both snapshots, never positional
+// indices; conflicting labels cannot safely be disambiguated here.
+struct BoxLabelIndex {
+    std::unordered_map<std::wstring,std::wstring> labels;
+    void Collect(const JsonObject& source) {
+        if (!source.HasKey(L"desktopBoxes")) return;
+        for (auto value:source.GetNamedArray(L"desktopBoxes")) {
+            const auto row=value.GetObject();
+            if (!row.HasKey(L"title")) continue;
+            const auto id=ReadStringOr(row,L"id",L"");
+            const auto title=ReadStringOr(row,L"title",L"");
+            auto [it,added]=labels.try_emplace(id,title);
+            if (!added && it->second!=title) it->second.clear();
+        }
     }
-    if (raw.size() < 8) return false;
-    return JsonObject::TryParse(Str::FromUtf8(raw), outRoot) && outRoot != nullptr;
+    bool Complete(const JsonObject& obj) const {
+        if (!obj.HasKey(L"desktopBoxes")) return true;
+        // Preserve opaque disabled rows from future builds without assigning
+        // a physical path. A live binding with no source is never inferred.
+        const bool opaque=!ReadBoolOr(obj,L"desktopBoxesEnabled",false) &&
+            config_file::IsNewer(ReadStringOr(obj,L"lastAppliedAppVersion",L""),kMacDockVersionStr);
+        for (auto value:obj.GetNamedArray(L"desktopBoxes")) {
+            auto row=value.GetObject();
+            if (row.HasKey(L"title")) continue;
+            const auto it=labels.find(ReadStringOr(row,L"id",L""));
+            if (it==labels.end() && opaque) continue;
+            if (it==labels.end() || it->second.empty()) return false;
+            row.Insert(L"title",JsonValue::CreateStringValue(it->second));
+        }
+        return true;
+    }
+};
+
+bool NeedsSnapshotRecovery(const JsonObject& obj) {
+    return !HasUsablePins(obj) || !obj.HasKey(L"quickNote") ||
+           !obj.HasKey(L"desktopBoxes") || !obj.HasKey(L"widgets") || config_file::MissingBoxLabel(obj);
+}
+
+// Merge newest to oldest. A present value, including [], false or "", wins.
+// The normal writer omits a few optional keys on deletion; those must not be
+// resurrected by a recovery of an unrelated field on a partially valid object.
+void FillFromSnapshot(const JsonObject& newer,const JsonObject& older) {
+    const bool shell=config_file::MetadataOnly(newer);
+    const bool restorePins=!newer.HasKey(L"pinned") || !HasUsablePins(newer);
+    // The two mutually exclusive maximize controls form a single preference.
+    // If a partial but newer profile has either key, use its own defaults for
+    // the missing side just as a normal load does. Otherwise an unrelated
+    // recovery (e.g. missing widgets) can switch an older hide mode back on.
+    const bool preserveHideChoice=newer.HasKey(L"hideOnMaximized") || newer.HasKey(L"dockHideOnMaximized");
+    for (const auto& pair:older) {
+        const auto key=pair.Key();
+        if (preserveHideChoice && (key==L"hideOnMaximized" || key==L"dockHideOnMaximized")) continue;
+        if (key==L"pinned") {
+            if (restorePins && HasUsablePins(older)) newer.Insert(key,pair.Value());
+            continue;
+        }
+        if (key==L"lastAppliedAppVersion" || key==L"onboardingSeenVersion") {
+            if (!newer.HasKey(key) || config_file::IsNewer(ReadStringOr(older,key,L""),ReadStringOr(newer,key,L"")))
+                newer.Insert(key,pair.Value());
+            continue;
+        }
+        if (newer.HasKey(key)) continue;
+        if (!shell && (key==L"downloadsStackPath" || key==L"downloadsStackName" ||
+            key==L"moduleCustomIcons" || key==L"launchpadCustomApps" ||
+            key==L"launchpadAppCategories" || key==L"launchpadUseCounts")) continue;
+        newer.Insert(key,pair.Value());
+    }
+}
+
+using ReadResult=config_file::ReadResult;
+bool RefuseRead(ReadResult result) {
+    return result==ReadResult::Unavailable || result==ReadResult::Unsupported;
+}
+
+void RememberLoad(DockConfig& cfg, bool present, std::string primary) {
+    cfg.runtimeRevision=std::make_shared<config_runtime::Revision>();
+    cfg.runtimeRevision->Accept(present,std::move(primary));
+    cfg.runtimeIslandView=std::make_shared<config_runtime::IslandView>(cfg);
+}
+
+bool IsSharedKey(std::wstring_view key) {
+    return key==L"dynamicIslandEnabled" || key==L"islandStyle" || key==L"islandAutoLineMode" ||
+           key==L"islandAutoCollapse" || key==L"islandWeChatAlert";
+}
+bool OnlyIslandChanged(const JsonObject& previous,const JsonObject& disk) {
+    for (const auto& pair:previous) {
+        const auto key=pair.Key();
+        if (!IsSharedKey(key) && (!disk.HasKey(key) || pair.Value().Stringify()!=disk.Lookup(key).Stringify()))
+            return false;
+    }
+    for (const auto& pair:disk) {
+        if (!IsSharedKey(pair.Key()) && !previous.HasKey(pair.Key())) return false;
+    }
+    return true;
+}
+
+// The config schema is not the release number: upgrading a 4.2.0 profile
+// to 4.2.1 must retain opaque schema-12 fields before all mirrors refresh.
+// Keep the separate forward-version guard and honor deliberate removals.
+void PreserveProfileExtensions(const JsonObject& previous,const JsonObject& out,
+                               const config_runtime::LoadAliases& aliases) {
+    const auto stamp=ReadStringOr(previous,L"lastAppliedAppVersion",L"");
+    const bool sameSchema=previous.GetNamedNumber(L"configVersion",0)==12;
+    if (!sameSchema && !config_file::IsNewer(stamp,kMacDockVersionStr)) return;
+    for (const auto& pair:previous) {
+        const auto key=pair.Key();
+        if (out.HasKey(key) || key==L"downloadsStackPath" || key==L"downloadsStackName" ||
+            key==L"moduleCustomIcons" || key==L"launchpadCustomApps" || key==L"launchpadAppCategories" ||
+            key==L"launchpadUseCounts" || key==L"onboardingSeenVersion" ||
+            key==L"macWindowTrafficLights") continue;
+        out.Insert(key,pair.Value());
+    }
+    using Type=winrt::Windows::Data::Json::JsonValueType;
+    // Keep future modules strictly as serialized extensions. They must not
+    // appear in the live renderer or trigger icon loads, but a Save() by a
+    // client from this branch must not erase their reserved places either.
+    const auto knownModule=[](std::wstring_view id) {
+        return id==L"music" || id==L"iphone" || id==L"downloads" || id==L"tray" ||
+               id==L"power" || id==L"clock" || id==L"trash";
+    };
+    if (previous.HasKey(L"rightModules") && previous.Lookup(L"rightModules").ValueType()==Type::Array &&
+        out.HasKey(L"rightModules") && out.Lookup(L"rightModules").ValueType()==Type::Array) {
+        const auto current=out.GetNamedArray(L"rightModules");
+        JsonArray ordered;
+        uint32_t next=0;
+        bool extended=false;
+        for (const auto& row:previous.GetNamedArray(L"rightModules")) {
+            if (row.ValueType()==Type::Object || row.ValueType()==Type::Array) {
+                // Opaque future descriptors stay in their original slots;
+                // they are never admitted into the runtime module list.
+                ordered.Append(row);
+                extended=true;
+                continue;
+            }
+            if (row.ValueType()!=Type::String) continue;
+            const auto id=row.GetString();
+            if (id.empty()) continue;
+            if (!knownModule(id)) {
+                ordered.Append(row);
+                extended=true;
+            } else if (next<current.Size()) ordered.Append(current.GetAt(next++));
+        }
+        if (extended) {
+            while (next<current.Size()) ordered.Append(current.GetAt(next++));
+            out.SetNamedValue(L"rightModules",ordered);
+        }
+    }
+    if (previous.HasKey(L"moduleCustomIcons") && previous.Lookup(L"moduleCustomIcons").ValueType()==Type::Object) {
+        auto icons=out.GetNamedObject(L"moduleCustomIcons",JsonObject{});
+        for (const auto& pair:previous.GetNamedObject(L"moduleCustomIcons")) {
+            if (!knownModule(pair.Key()) && !icons.HasKey(pair.Key())) icons.Insert(pair.Key(),pair.Value());
+        }
+        if (icons.Size()) out.SetNamedValue(L"moduleCustomIcons",icons);
+    }
+    for (auto list:{L"pinned",L"launchpadCustomApps",L"desktopBoxes",L"widgets",L"aiProviders",L"emailAccounts"}) {
+        if (!previous.HasKey(list) || !out.HasKey(list) || previous.Lookup(list).ValueType()!=Type::Array ||
+            out.Lookup(list).ValueType()!=Type::Array) continue;
+        const std::wstring_view kind{list};
+        const bool byTarget=kind==L"pinned" || kind==L"launchpadCustomApps";
+        auto identity=[byTarget,kind,&aliases](const JsonObject& item,size_t oldRow) {
+            auto result=ReadStringOr(item,byTarget?L"target":L"id",L"");
+            if(oldRow!=SIZE_MAX && kind==L"pinned") {
+                auto found=aliases.repairedTargets.find(result);
+                if(found!=aliases.repairedTargets.end()) result=found->second;
+            } else if (oldRow!=SIZE_MAX && kind==L"emailAccounts" && result.empty()) {
+                auto found=aliases.assignedIds.find(oldRow);
+                if(found!=aliases.assignedIds.end()) result=found->second;
+            }
+            if (result.empty() || result.find(L'\0')!=std::wstring::npos) return std::wstring{};
+            auto append=[&](const wchar_t* name) {
+                const auto part=ReadStringOr(item,name,L"");
+                if (part.find(L'\0')!=std::wstring::npos) return false;
+                result.push_back(L'\0');
+                result.append(part);
+                return true;
+            };
+            if (byTarget && !append(L"args")) return std::wstring{};
+            // Never carry a service extension over to a different endpoint
+            // or another mail account, even if an editor reuses its row id.
+            if (kind==L"aiProviders" && !append(L"endpoint")) return std::wstring{};
+            if (kind==L"emailAccounts") {
+                if (!append(L"address") || !append(L"imapHost")) return std::wstring{};
+                result.push_back(L'\0');
+                result.append(std::to_wstring(ReadIntOr(item,L"imapPort",993)));
+            }
+            return result;
+        };
+        auto merge=[&](const JsonObject& prev,const JsonObject& item) {
+            if (std::wstring_view(list)==L"desktopBoxes" && !prev.HasKey(L"title") &&
+                ReadStringOr(item,L"title",L"")==L"工作收纳框" && !ReadBoolOr(out,L"desktopBoxesEnabled",false))
+                item.Remove(L"title");
+            for (const auto& extra:prev) {
+                const auto key=extra.Key();
+                if (std::wstring_view(list)==L"desktopBoxes" && key==L"macDockStorageRenameV1" &&
+                    ReadStringOr(prev,L"macDockStorageRenameV1",L"").starts_with(L"R1:")) continue;
+                if (!item.HasKey(key) && key!=L"customIcon" && key!=L"args" && key!=L"transparent" &&
+                    key!=L"stackId" && key!=L"stackOrder" && key!=L"monitorId") item.Insert(key,extra.Value());
+            }
+        };
+        // Match duplicate command lines before falling back to a unique
+        // rename/icon edit. Old ordinal order alone would swap extensions
+        // on reorder or move a removed pin's data to the next pin.
+        struct Rows {
+            std::vector<JsonObject> before,after;
+        };
+        std::unordered_map<std::wstring,Rows> groups;
+        size_t row=0;
+        for(auto value:previous.GetNamedArray(list)) {
+            auto index=row++;
+            if(value.ValueType()!=Type::Object) continue;
+            auto item=value.GetObject();
+            auto key=identity(item,index);
+            if(!key.empty()) groups[key].before.push_back(item);
+        }
+        for(auto value:out.GetNamedArray(list)) {
+            if(value.ValueType()!=Type::Object) continue;
+            auto item=value.GetObject();
+            auto found=groups.find(identity(item,SIZE_MAX));
+            if(found!=groups.end()) found->second.after.push_back(item);
+        }
+        for(auto& [_,rows]:groups) {
+            if(rows.after.empty()) continue;
+            if(rows.before.size()==1 && rows.after.size()==1) {
+                merge(rows.before.front(),rows.after.front());
+                continue;
+            }
+            if(!byTarget) continue; // conflicting service IDs are not unique
+            auto label=[](const JsonObject& item) {
+                auto name=ReadStringOr(item,L"name",ReadStringOr(item,L"target",L""));
+                auto icon=ReadStringOr(item,L"customIcon",L"");
+                return std::to_wstring(name.size())+L":"+name+icon;
+            };
+            std::unordered_map<std::wstring,std::vector<JsonObject>> labels;
+            for(auto i=rows.before.rbegin();i!=rows.before.rend();++i) labels[label(*i)].push_back(*i);
+            size_t pairs=0;
+            JsonObject unpaired{nullptr};
+            for(const auto& item:rows.after) {
+                auto match=labels.find(label(item));
+                if(match==labels.end() || match->second.empty()) {unpaired=item;continue;}
+                merge(match->second.back(),item);
+                match->second.pop_back();
+                ++pairs;
+            }
+            if (pairs && unpaired && rows.before.size()==pairs+1 && rows.after.size()==pairs+1) {
+                for(const auto& entry:labels) if(entry.second.size()==1) merge(entry.second.back(),unpaired);
+            } else if (unpaired && rows.before.size()!=rows.after.size()) {
+                // Deletion plus icon edit: an unambiguous display name can
+                // still identify the sole matching command.
+                if(rows.after.size()!=pairs+1) continue;
+                const auto name=ReadStringOr(unpaired,L"name",L"");
+                JsonObject one{nullptr};size_t count=0;
+                if(!name.empty()) for(auto& entry:labels) for(const auto& old:entry.second)
+                    if(ReadStringOr(old,L"name",L"")==name) {one=old;++count;}
+                if(count==1) merge(one,unpaired);
+            }
+        }
+    }
+}
+
+bool PrepareCommit(const DockConfig& cfg,const std::wstring& path,const JsonObject& root,DWORD& error,
+                   config_file::Observation& watch) {
+    const auto& revision=cfg.runtimeRevision;
+    const auto& current=watch.bytes;
+    JsonObject disk{nullptr};
+    const auto result=watch.Capture(path,disk);
+    if (RefuseRead(result)) {
+        error=result==ReadResult::Unsupported?ERROR_REVISION_MISMATCH:ERROR_READ_FAULT;
+        return false;
+    }
+    error=ERROR_REVISION_MISMATCH;
+    if (result==ReadResult::Complete) {
+        // Incoming UI copies may outlive an upgrade of the user profile.
+        // Even with a matching disk revision, never roll a newer stamp back.
+        for(auto key:{L"lastAppliedAppVersion",L"onboardingSeenVersion"}) {
+            const auto stored=ReadStringOr(disk,key,L"");
+            if(config_file::IsNewer(stored,kMacDockVersionStr) &&
+               config_file::IsNewer(stored,ReadStringOr(root,key,L""))) return false;
+        }
+    }
+    if (!revision) {
+        // A detached defaults/export snapshot has no read provenance.
+        // In particular, it must never downgrade a newer maintenance line.
+        if(result!=ReadResult::Complete) return true;
+        return !config_file::IsNewer(ReadStringOr(disk,L"lastAppliedAppVersion",L""),kMacDockVersionStr) &&
+               !config_file::IsNewer(ReadStringOr(disk,L"onboardingSeenVersion",L""),kMacDockVersionStr);
+    }
+    if (revision->present!=(result!=ReadResult::Missing)) return false;
+    if (const auto& recovery=revision->recovery) {
+        if (revision->committed!=current || !recovery->StillCurrent()) return false;
+        if (recovery->merged) PreserveProfileExtensions(recovery->merged,root,revision->aliases);
+        return true;
+    }
+    const bool changed=revision->committed!=current;
+    JsonObject prior{nullptr};
+    if (changed && (result!=ReadResult::Complete ||
+        config_file::Parse(revision->committed,prior)!=ReadResult::Complete ||
+        !OnlyIslandChanged(prior,disk))) return false;
+    if (result!=ReadResult::Complete) return true; // unchanged missing/corrupt primary, checked backup
+    PreserveProfileExtensions(disk,root,revision->aliases);
+    if (!cfg.runtimeIslandView) return true;
+    // A queued host save must not roll back an edit which arrived over the
+    // island's independent fallback. Merge only those explicitly shared keys.
+    const auto& seen=*cfg.runtimeIslandView;
+    // SyncIslandConfigFromDisk updates only this five-field view. An edit
+    // against the now-visible value may reverse it without treating unrelated
+    // fields or an unrelated host revision as acknowledged.
+    const auto merge=[&](const wchar_t* key,bool edited,const JsonValue& observed) {
+        if (!disk.HasKey(key)) return true;
+        const auto diskValue=disk.Lookup(key), newValue=root.Lookup(key);
+        if (diskValue.ValueType()!=newValue.ValueType()) return !changed;
+        if (diskValue.ValueType()==winrt::Windows::Data::Json::JsonValueType::String &&
+            diskValue.GetString()!=L"capsule" && diskValue.GetString()!=L"notch") return !changed;
+        if (!edited) root.Insert(key,diskValue);
+        else if (changed && (!prior.HasKey(key) || prior.Lookup(key).Stringify()!=diskValue.Stringify()) &&
+                 observed.Stringify()!=diskValue.Stringify() &&
+                 newValue.Stringify()!=diskValue.Stringify()) return false;
+        return true;
+    };
+    return merge(L"dynamicIslandEnabled",seen.enabled!=cfg.dynamicIslandEnabled,
+                 JsonValue::CreateBooleanValue(seen.enabled)) &&
+           merge(L"islandStyle",seen.style!=cfg.islandStyle,
+                 JsonValue::CreateStringValue(seen.style)) &&
+           merge(L"islandAutoLineMode",seen.autoLine!=cfg.islandAutoLineMode,
+                 JsonValue::CreateBooleanValue(seen.autoLine)) &&
+           merge(L"islandAutoCollapse",seen.autoCollapse!=cfg.islandAutoCollapse,
+                 JsonValue::CreateBooleanValue(seen.autoCollapse)) &&
+           merge(L"islandWeChatAlert",seen.wechat!=cfg.islandWeChatAlert,
+                 JsonValue::CreateBooleanValue(seen.wechat));
 }
 
 }  // namespace
@@ -274,10 +709,10 @@ std::wstring DockConfig::ShadowBackupPath() {
 }
 
 void DockConfig::ApplyMandatoryUpdateDefaults(DockConfig& cfg, bool migrateLegacyPrimaryMonitor) {
-    // 每次用户全新下载安装或版本更新后自动默认开启：
-    // 1) Finder 顶部栏（menuBarEnabled = true, menuBarAutoHide = false）
-    // 2) Finder 栏与程序坞工作区预留（menuBarReserveTop = true, dockReserveWorkArea = true，并清除阻塞工作区预留的常驻隐藏开关）
-    // 3) 程序坞在应用全屏时自动隐藏（hideOnFullscreen = true）
+    // 仅在全新创建配置（首次安装或重置默认）时应用推荐开箱布局预设：
+    // 1) 启用顶部 Finder 菜单栏并预留工作区（同步去重关闭底栏重复时钟与托盘）
+    // 2) 程序坞预留工作区且全屏自动隐藏
+    // 3) 已有老用户配置升级时绝不调用本函数，100% 保留个人布局与隐藏偏好！
     cfg.menuBarEnabled = true;
     cfg.menuBarAutoHide = false;
     cfg.menuBarReserveTop = true;
@@ -287,9 +722,15 @@ void DockConfig::ApplyMandatoryUpdateDefaults(DockConfig& cfg, bool migrateLegac
     cfg.hideOnMaximized = false;
     cfg.dockHideOnMaximized = false;
     cfg.hideOnFullscreen = true;
+    cfg.showDockClock = false;
+    cfg.showDockTray = false;
     if (migrateLegacyPrimaryMonitor && cfg.dockMonitorMode == L"primary") {
         cfg.dockMonitorMode = L"all";
     }
+}
+
+DockConfig DockConfig::Defaults() {
+    return CreateDefaultConfig();
 }
 
 DockConfig DockConfig::ResetToDefault() {
@@ -307,21 +748,86 @@ DockConfig DockConfig::LoadOrCreateDefault() {
 
     JsonObject root{nullptr};
     bool loadedFromBackup = false;
-    if (!TryReadJsonObjectFile(path, root)) {
-        // 关键防丢保护：若升级强退、断电或重装导致主 config.json 缺失/截断损坏，自动依次从 .bak 与 LocalAppData 影子备份无损恢复！
-        if (TryReadJsonObjectFile(bakPath, root) || TryReadJsonObjectFile(shadowPath, root)) {
-            LOG(L"Recovered user DockConfig seamlessly from backup snapshot.");
-            loadedFromBackup = true;
+    std::unique_ptr<config_runtime::Recovery> recovery;
+    // 读取受阻不等于文件不存在。暂缓载入，避免默认值或较旧快照覆盖未读到的配置。
+    auto blocked = [] {
+        DockConfig cfg;
+        cfg.runtimeConfigUnavailable = true;
+        return cfg;
+    };
+    std::optional<config_lock::Lease> leaseOpt;
+    leaseOpt.emplace();
+    for (int retry = 0; !(*leaseOpt) && retry < 10 && leaseOpt->Error() == ERROR_SUCCESS; ++retry) {
+        Sleep(25);
+        leaseOpt.emplace();
+    }
+    if (!(*leaseOpt)) return blocked();
+    auto& lease = *leaseOpt;
+    std::string primaryBytes;
+    const auto primaryStatus = config_file::Read(path,root,&primaryBytes);
+    if (RefuseRead(primaryStatus)) return blocked();
+    const bool primaryParsed = primaryStatus == ReadResult::Complete;
+    if (primaryParsed && (!config_file::UsablePersonalFields(root) || !config_file::UniqueBoxIds(root))) return blocked();
+    if (!primaryParsed || NeedsSnapshotRecovery(root)) {
+        JsonObject recovered{nullptr};
+        BoxLabelIndex boxLabels;
+        const JsonObject original = root;
+        // 其中一份备份可能长期被占用。优先读取更新的有效快照，时间相同仍以 .bak 为先。
+        WIN32_FILE_ATTRIBUTE_DATA local{}, shadow{};
+        const bool preferShadow = GetFileAttributesExW(shadowPath.c_str(), GetFileExInfoStandard, &shadow) &&
+            (!GetFileAttributesExW(bakPath.c_str(), GetFileExInfoStandard, &local) ||
+             CompareFileTime(&shadow.ftLastWriteTime, &local.ftLastWriteTime) > 0);
+        recovery=std::make_unique<config_runtime::Recovery>();
+        recovery->snapshots[0].path=preferShadow ? shadowPath : bakPath;
+        recovery->snapshots[1].path=preferShadow ? bakPath : shadowPath;
+        bool backupPresent=false;
+        for (auto& source:recovery->snapshots) {
+            JsonObject candidate{nullptr};
+            const auto result=config_file::Read(source.path,candidate,&source.bytes);
+            if(RefuseRead(result)) return blocked();
+            source.present=result!=ReadResult::Missing;
+            backupPresent=backupPresent || source.present;
+            if (result!=ReadResult::Complete || config_file::MetadataOnly(candidate) ||
+                !config_file::UsablePersonalFields(candidate)) continue;
+            if (!config_file::UniqueBoxIds(candidate)) return blocked();
+            boxLabels.Collect(candidate);
+            if (!recovered) recovered=candidate;
+            else if (NeedsSnapshotRecovery(recovered)) FillFromSnapshot(recovered,candidate);
+        }
+        // An unreadable pin list does not invalidate an independently valid
+        // collection of boxes, notes or widgets in another snapshot.
+        if (recovered && (HasUsablePins(recovered) || recovered.HasKey(L"desktopBoxes") ||
+                          recovered.HasKey(L"quickNote") || recovered.HasKey(L"widgets"))) {
+            if (primaryParsed) FillFromSnapshot(original,recovered);
+            root=primaryParsed?original:recovered;
+            if (root.HasKey(L"pinned") && !HasUsablePins(root)) root.Remove(L"pinned");
+            loadedFromBackup=true;
+            LOG(L"Recovered DockConfig from backup snapshot.");
+            recovery->merged=root;
+        } else if (primaryParsed) {
+            if (config_file::MetadataOnly(original)) return blocked();
+            root = original;
+            if (root.HasKey(L"pinned") && !HasUsablePins(root)) root.Remove(L"pinned");
         } else {
+            // A damaged profile with no usable backup is not a clean install.
+            if (primaryStatus!=ReadResult::Missing || backupPresent) return blocked();
             DockConfig cfg = CreateDefaultConfig();
-            cfg.Save();
+            cfg.onboardingSeenVersion.clear();
+            cfg.runtimeStartupOnboardingMode = 1;  // 全新下载安装：触发一次新用户交互引导
+            RememberLoad(cfg,false,{});
+            cfg.runtimeRevision->recovery=std::move(recovery);
+            lease.Release();
+            if(!cfg.Save()) return blocked();
             return cfg;
         }
+        if (!boxLabels.Complete(root)) return blocked();
     }
 
+    lease.Release();
     DockConfig cfg;
+    config_runtime::LoadAliases aliases;
     const int fileVer = static_cast<int>(ReadFloatOr(root, L"configVersion", 9.0f, 1.0f, 100.0f));
-    cfg.configVersion = 11;
+    cfg.configVersion = 12;
 
     cfg.iconSize = ReadFloatOr(root, L"iconSize", cfg.iconSize, 28.0f, 96.0f);
     cfg.magnification = ReadFloatOr(root, L"magnification", cfg.magnification, 1.0f, 2.5f);
@@ -344,7 +850,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     if (cfg.dockTheme != L"sequoia_glass" && cfg.dockTheme != L"lume_liquid" &&
         cfg.dockTheme != L"obsidian_noir" && cfg.dockTheme != L"pearl_frost" &&
         cfg.dockTheme != L"aurora_neon" && cfg.dockTheme != L"minimal_float") {
-        cfg.dockTheme = L"sequoia_glass";
+        cfg.dockTheme = L"lume_liquid";
     }
     cfg.dockTintStyle = ReadStringOr(root, L"dockTintStyle", L"ice_crystal");
     if (cfg.dockTintStyle != L"ice_crystal" && cfg.dockTintStyle != L"auto" &&
@@ -371,6 +877,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.dockMonitorMode =
             multi_monitor_logic::NormalizeDockMonitorMode(L"", cfg.followMouseMonitor);
     }
+    cfg.dockPerMonitorApps = ReadBoolOr(root, L"dockPerMonitorApps", false);
     cfg.followMouseMonitor = false;
     cfg.taskbarMode = ReadStringOr(root, L"taskbarMode", cfg.taskbarMode);
     if (cfg.taskbarMode != L"keep" && cfg.taskbarMode != L"hide" && cfg.taskbarMode != L"appbar") {
@@ -532,9 +1039,11 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     }
 
     if (root.HasKey(L"emailAccounts")) {
+        size_t row=0;
         const auto val = root.Lookup(L"emailAccounts");
         if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
             for (const auto& elem : val.GetArray()) {
+                const auto index=row++;
                 if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
                 const JsonObject o = elem.GetObject();
                 EmailAccountConfig acc;
@@ -553,6 +1062,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 if (!acc.address.empty()) {
                     if (acc.id.empty()) {
                         acc.id = L"mail_" + std::to_wstring(cfg.emailAccounts.size() + 1);
+                        aliases.assignedIds.emplace(index,acc.id);
                     }
                     cfg.emailAccounts.push_back(std::move(acc));
                 }
@@ -599,6 +1109,19 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.menuBarStyle = L"adaptive";
     }
     cfg.menuBarOpacity = ReadFloatOr(root, L"menuBarOpacity", 0.16f, 0.00f, 0.85f);
+    cfg.menuBarBlurRadius = ReadFloatOr(root, L"menuBarBlurRadius", 24.0f, 0.0f, 48.0f);
+    cfg.menuBarTextColorMode = ReadStringOr(root, L"menuBarTextColorMode", L"auto");
+    if (cfg.menuBarTextColorMode != L"auto" && cfg.menuBarTextColorMode != L"dark" &&
+        cfg.menuBarTextColorMode != L"light" && cfg.menuBarTextColorMode != L"custom") {
+        cfg.menuBarTextColorMode = L"auto";
+    }
+    cfg.menuBarCustomTextColor = ReadStringOr(root, L"menuBarCustomTextColor", L"#1D1D1F");
+    if (cfg.menuBarCustomTextColor.size() != 7 || cfg.menuBarCustomTextColor[0] != L'#') {
+        cfg.menuBarCustomTextColor = L"#1D1D1F";
+    }
+    // v12 一次性迁移：将菜单栏与通知中的 Finder 栏与胶囊描边对比度默认调至 0%（新下载与老用户升级均默认 0%，迁移后用户可自由调节）
+    cfg.menuBarBorderOpacity =
+        (fileVer < 12) ? 0.0f : ReadFloatOr(root, L"menuBarBorderOpacity", 0.0f, 0.0f, 1.0f);
     cfg.menuBarScale = ReadFloatOr(root, L"menuBarScale", 1.0f, 0.80f, 1.45f);
     cfg.menuBarPosition = ReadStringOr(root, L"menuBarPosition", L"top");
     if (cfg.menuBarPosition != L"top" && cfg.menuBarPosition != L"left" && cfg.menuBarPosition != L"right") {
@@ -632,6 +1155,16 @@ DockConfig DockConfig::LoadOrCreateDefault() {
             }
         }
     }
+    cfg.menuBarClockDateStyle = menu_clock::NormalizeDateStyle(
+        ReadStringOr(root, L"menuBarClockDateStyle", L"month_day_cn"));
+    cfg.menuBarClockWeekdayStyle = menu_clock::NormalizeWeekdayStyle(
+        ReadStringOr(root, L"menuBarClockWeekdayStyle", L"zhou"));
+    cfg.menuBarClockUse24Hour = ReadBoolOr(root, L"menuBarClockUse24Hour", true);
+    cfg.menuBarClockAmPmStyle = menu_clock::NormalizeAmPmStyle(
+        ReadStringOr(root, L"menuBarClockAmPmStyle", L"cn"));
+    cfg.menuBarClockShowSeconds = ReadBoolOr(root, L"menuBarClockShowSeconds", false);
+    cfg.menuBarClockCustomFormat = menu_clock::SanitizeCustomClockFormat(
+        ReadStringOr(root, L"menuBarClockCustomFormat", L""));
     cfg.showNotificationBanners = ReadBoolOr(root, L"showNotificationBanners", cfg.showNotificationBanners);
     cfg.suppressNativeToast = ReadBoolOr(root, L"suppressNativeToast", cfg.suppressNativeToast);
     cfg.relocateThirdPartyPopups = ReadBoolOr(root, L"relocateThirdPartyPopups", true);
@@ -727,6 +1260,10 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.androidMirrorMode != L"performance") {
         cfg.androidMirrorMode = L"quality";
     }
+    cfg.androidKeyboardMode = ReadStringOr(root, L"androidKeyboardMode", L"uhid");
+    if (cfg.androidKeyboardMode != L"uhid" && cfg.androidKeyboardMode != L"sdk") {
+        cfg.androidKeyboardMode = L"uhid";
+    }
     cfg.androidWirelessAddr = ReadStringOr(root, L"androidWirelessAddr", L"");
     cfg.androidTurnScreenOff = ReadBoolOr(root, L"androidTurnScreenOff", false);
     cfg.androidStayOnTop = ReadBoolOr(root, L"androidStayOnTop", false);
@@ -759,13 +1296,18 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 DesktopBoxConfig bc;
                 bc.id = ReadStringOr(b, L"id", L"");
                 bc.title = ReadStringOr(b, L"title", L"工作收纳框");
+                if (auto pending = ReadStringOr(b, L"macDockStorageRenameV1", L""); pending.starts_with(L"R1:"))
+                    bc.pendingStorageRename = std::move(pending);
                 bc.accent = ReadStringOr(b, L"accent", L"auto");
-                bc.x = ReadFloatOr(b, L"x", 76.0f, -7680.0f, 7680.0f);
-                bc.y = ReadFloatOr(b, L"y", 68.0f, -4320.0f, 4320.0f);
+                bc.monitorId = ReadStringOr(b, L"monitorId", L"");
+                bc.x = ReadFloatOr(b, L"x", 76.0f, -32768.0f, 32768.0f);
+                bc.y = ReadFloatOr(b, L"y", 68.0f, -32768.0f, 32768.0f);
                 bc.width = ReadFloatOr(b, L"width", 280.0f, 180.0f, 1200.0f);
                 bc.height = ReadFloatOr(b, L"height", 236.0f, 116.0f, 960.0f);
                 bc.collapsed = ReadBoolOr(b, L"collapsed", false);
                 bc.enabled = ReadBoolOr(b, L"enabled", true);
+                bc.sortMode = std::clamp(
+                    static_cast<int>(ReadFloatOr(b, L"sortMode", 0.0f, 0.0f, 3.0f)), 0, 3);
                 if (!bc.id.empty() && !bc.title.empty()) cfg.desktopBoxes.push_back(std::move(bc));
             }
         }
@@ -780,8 +1322,13 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 WidgetConfig wc;
                 wc.id = ReadStringOr(w, L"id", L"");
                 wc.type = ReadStringOr(w, L"type", L"clock");
-                wc.x = ReadFloatOr(w, L"x", 40.0f, 0.0f, 7680.0f);
-                wc.y = ReadFloatOr(w, L"y", 56.0f, 0.0f, 4320.0f);
+                wc.size = ReadStringOr(w, L"size", L"medium");
+                if (wc.size != L"small" && wc.size != L"medium" && wc.size != L"large") {
+                    wc.size = L"medium";
+                }
+                wc.monitorId = ReadStringOr(w, L"monitorId", L"");
+                wc.x = ReadFloatOr(w, L"x", 40.0f, -32768.0f, 32768.0f);
+                wc.y = ReadFloatOr(w, L"y", 56.0f, -32768.0f, 32768.0f);
                 wc.enabled = ReadBoolOr(w, L"enabled", true);
                 wc.transparent = ReadBoolOr(w, L"transparent", false);
                 wc.stackId = ReadStringOr(w, L"stackId", L"");
@@ -830,7 +1377,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
                 const JsonObject item = elem.GetObject();
                 const std::wstring target = ReadStringOr(item, L"target", L"");
-                if (target.empty()) continue;
+                if (Str::Trim(target).empty()) continue;
                 DockItemConfig entry;
                 entry.name = ReadStringOr(item, L"name", target);
                 entry.target = target;
@@ -866,8 +1413,9 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Object) {
             for (const auto& kv : val.GetObject()) {
                 if (kv.Value().ValueType() == winrt::Windows::Data::Json::JsonValueType::Number) {
+                    const double n=kv.Value().GetNumber();
                     cfg.launchpadUseCounts[std::wstring(kv.Key())] =
-                        std::max(0, static_cast<int>(kv.Value().GetNumber()));
+                        std::isfinite(n) && n>0 && n<=INT_MAX ? static_cast<int>(n) : 0;
                 }
             }
         }
@@ -887,7 +1435,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.enableMouseSideSnap = ReadBoolOr(root, L"enableMouseSideSnap", false);
         cfg.enableSnapHotkeys = ReadBoolOr(root, L"enableSnapHotkeys", false);
     }
-    cfg.enableDoubleCtrlSearch = ReadBoolOr(root, L"enableDoubleCtrlSearch", true);
+    cfg.enableDoubleCtrlSearch = ReadBoolOr(root, L"enableDoubleCtrlSearch", cfg.enableDoubleCtrlSearch);
     {
         const std::wstring rawQsHk = ReadStringOr(root, L"quickSearchHotkey", L"double_ctrl");
         std::wstring lowQs;
@@ -918,14 +1466,32 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         ReadStringOr(root, L"toggleTaskbarHotkey", cfg.toggleTaskbarHotkey), L"off");
     cfg.enableHotCorners = ReadBoolOr(root, L"enableHotCorners", cfg.enableHotCorners);
 
+    cfg.launchAtLoginConfigured = ReadBoolOr(root, L"launchAtLoginConfigured", false);
+    cfg.launchAtLogin = ReadBoolOr(root, L"launchAtLogin", true);
     cfg.autoCheckUpdates = ReadBoolOr(root, L"autoCheckUpdates", true);
     cfg.ignoredUpdateVersion = ReadStringOr(root, L"ignoredUpdateVersion", L"");
     cfg.lastAppliedAppVersion = ReadStringOr(root, L"lastAppliedAppVersion", L"");
+    cfg.onboardingSeenVersion = ReadStringOr(root, L"onboardingSeenVersion", L"");
 
-    const bool versionUpdatedOrFirstApply = (cfg.lastAppliedAppVersion != kMacDockVersionStr);
-    if (versionUpdatedOrFirstApply) {
-        const bool hadPriorVersionStamp = !cfg.lastAppliedAppVersion.empty();
-        ApplyMandatoryUpdateDefaults(cfg, !hadPriorVersionStamp);
+    // Item 20：新下载或版本升级时仅触发一次非阻塞操作演示引导（仅在用户点击 Skip / 完成后写入 onboardingSeenVersion）
+    const bool newerApp = config_file::IsNewer(cfg.lastAppliedAppVersion,kMacDockVersionStr);
+    const bool newerOnboarding = config_file::IsNewer(cfg.onboardingSeenVersion,kMacDockVersionStr);
+    if (!newerApp && !newerOnboarding && cfg.onboardingSeenVersion != kMacDockVersionStr) {
+        cfg.runtimeStartupOnboardingMode = cfg.lastAppliedAppVersion.empty() ? 1 : 2;
+    } else {
+        cfg.runtimeStartupOnboardingMode = 0;
+    }
+
+    // v4.0.3 P0：覆盖升级绝不覆写老用户已有布局与隐藏偏好，仅向前更新版本号戳！
+    const bool versionStampChanged = !newerApp && cfg.lastAppliedAppVersion != kMacDockVersionStr;
+    if (versionStampChanged) {
+        if (config_file::IsNewer(L"4.3.1",cfg.lastAppliedAppVersion)) {
+            spotlight_catalog::MigratePreferences(cfg,[](const std::wstring& raw) {
+                auto path=Str::ExpandEnv(raw);
+                if (!path.empty()) CharLowerBuffW(path.data(),static_cast<DWORD>(path.size()));
+                return path;
+            });
+        }
         cfg.lastAppliedAppVersion = kMacDockVersionStr;
     }
 
@@ -937,7 +1503,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::Object) continue;
                 const JsonObject item = elem.GetObject();
                 const std::wstring target = ReadStringOr(item, L"target", L"");
-                if (target.empty()) continue;
+                if (Str::Trim(target).empty()) continue;
                 DockItemConfig entry;
                 entry.name = ReadStringOr(item, L"name", target);
                 entry.target = target;
@@ -950,35 +1516,60 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         cfg.pinned = CreateDefaultConfig().pinned;
     }
 
-    // 100% 尊重并保留用户升级前的全部 Dock 固定项与顺序（绝不篡改用户已删或自定义的图标）；
-    // 仅当用户更换了重装目录导致内置组件（如灵动岛 MacDockIsland.exe）旧路径失效时，无损重映射到新安装目录！
-    bool healedBundledPath = false;
-    const std::wstring islandExePath = ResolveDynamicIslandExeForConfig();
-    if (!islandExePath.empty()) {
-        for (auto& p : cfg.pinned) {
-            const std::wstring lowT = Str::ToLower(p.target);
-            if ((lowT.find(L"macdockisland.exe") != std::wstring::npos || p.target == L"builtin:dynamic_island") &&
-                GetFileAttributesW(p.target.c_str()) == INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesW(islandExePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                p.target = islandExePath;
-                healedBundledPath = true;
+    // Only an explicit built-in marker or an unavailable *bundled*
+    // component can be relocated. Substrings, unavailable volumes, denied
+    // access, independent tools and existing copies keep their own target.
+    bool healedBundledPath=false;
+    const auto islandExePath=ResolveDynamicIslandExeForConfig();
+    const auto attrs=islandExePath.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(islandExePath.c_str());
+    if (!newerApp && attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&FILE_ATTRIBUTE_DIRECTORY)) {
+        for (auto& pin:cfg.pinned) {
+            if(pin.target==islandExePath || pin.target.find(L'\0')!=std::wstring::npos) continue;
+            if(pin.target!=L"builtin:dynamic_island") {
+                auto lowerTarget=Str::ToLower(pin.target);
+                std::replace(lowerTarget.begin(),lowerTarget.end(),L'/',L'\\');
+                if (!lowerTarget.ends_with(L"\\tools\\dynamicisland\\macdockisland.exe") ||
+                    lowerTarget.size()<3 || lowerTarget[1]!=L':' || lowerTarget[2]!=L'\\' ||
+                    lowerTarget.find(L"\\..\\")!=std::wstring::npos) continue;
+                if (GetFileAttributesW(pin.target.c_str())!=INVALID_FILE_ATTRIBUTES) continue;
+                const DWORD reason=GetLastError();
+                if (reason!=ERROR_FILE_NOT_FOUND && reason!=ERROR_PATH_NOT_FOUND) continue;
+                // A detached drive is not a moved installation.
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+                if (!lowerTarget.starts_with(Str::ToLower(Str::EnvVar(L"MACDOCK_DATA_DIR"))+L"\\")) continue;
+#else
+                if (GetFileAttributesW(lowerTarget.substr(0,3).c_str())==INVALID_FILE_ATTRIBUTES) continue;
+#endif
             }
+            aliases.repairedTargets.emplace(pin.target,islandExePath);
+            pin.target=islandExePath;
+            healedBundledPath=true;
         }
     }
 
-    if (loadedFromBackup || healedBundledPath || fileVer < 11 || versionUpdatedOrFirstApply) {
-        cfg.Save();
+    RememberLoad(cfg,primaryStatus!=ReadResult::Missing,std::move(primaryBytes));
+    cfg.runtimeRevision->aliases=std::move(aliases);
+    if (loadedFromBackup) cfg.runtimeRevision->recovery=std::move(recovery);
+    if (loadedFromBackup || (!newerApp && (healedBundledPath || fileVer < 12 || versionStampChanged))) {
+        if (!cfg.Save()) return blocked();
     }
     return cfg;
 }
 
 bool DockConfig::Save() const {
+    DWORD error{};
+    return SaveWithStatus(error);
+}
+
+bool DockConfig::SaveWithStatus(unsigned long& error) const try {
+    error=ERROR_INVALID_DATA;
+    if (runtimeConfigUnavailable) return false;
     const std::wstring path = ConfigPath();
     const std::wstring dir = Str::ParentDirectory(path);
     if (!dir.empty()) SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
 
     JsonObject root;
-    root.Insert(L"configVersion", JsonValue::CreateNumberValue(11));
+    root.Insert(L"configVersion", JsonValue::CreateNumberValue(12));
     root.Insert(L"iconSize", JsonValue::CreateNumberValue(iconSize));
     root.Insert(L"magnification", JsonValue::CreateNumberValue(magnification));
     root.Insert(L"sigmaIcons", JsonValue::CreateNumberValue(sigmaIcons));
@@ -1004,6 +1595,7 @@ bool DockConfig::Save() const {
     root.Insert(L"dockPosition", JsonValue::CreateStringValue(dockPosition));
     root.Insert(L"dockMonitorMode", JsonValue::CreateStringValue(
         multi_monitor_logic::NormalizeDockMonitorMode(dockMonitorMode, followMouseMonitor)));
+    root.Insert(L"dockPerMonitorApps", JsonValue::CreateBooleanValue(dockPerMonitorApps));
     root.Insert(L"followMouseMonitor", JsonValue::CreateBooleanValue(false));
     root.Insert(L"taskbarMode", JsonValue::CreateStringValue(taskbarMode));
     root.Insert(L"dockReserveWorkArea", JsonValue::CreateBooleanValue(dockReserveWorkArea));
@@ -1119,6 +1711,10 @@ bool DockConfig::Save() const {
     root.Insert(L"menuBarReserveTop", JsonValue::CreateBooleanValue(menuBarReserveTop));
     root.Insert(L"menuBarStyle", JsonValue::CreateStringValue(menuBarStyle));
     root.Insert(L"menuBarOpacity", JsonValue::CreateNumberValue(menuBarOpacity));
+    root.Insert(L"menuBarBlurRadius", JsonValue::CreateNumberValue(menuBarBlurRadius));
+    root.Insert(L"menuBarTextColorMode", JsonValue::CreateStringValue(menuBarTextColorMode));
+    root.Insert(L"menuBarCustomTextColor", JsonValue::CreateStringValue(menuBarCustomTextColor));
+    root.Insert(L"menuBarBorderOpacity", JsonValue::CreateNumberValue(menuBarBorderOpacity));
     root.Insert(L"menuBarScale", JsonValue::CreateNumberValue(menuBarScale));
     root.Insert(L"menuBarPosition", JsonValue::CreateStringValue(menuBarPosition));
     root.Insert(L"menuBarTrayCollapsed", JsonValue::CreateBooleanValue(menuBarTrayCollapsed));
@@ -1136,6 +1732,12 @@ bool DockConfig::Save() const {
         }
         root.Insert(L"menuBarHiddenItems", mhArr);
     }
+    root.Insert(L"menuBarClockDateStyle", JsonValue::CreateStringValue(menuBarClockDateStyle));
+    root.Insert(L"menuBarClockWeekdayStyle", JsonValue::CreateStringValue(menuBarClockWeekdayStyle));
+    root.Insert(L"menuBarClockUse24Hour", JsonValue::CreateBooleanValue(menuBarClockUse24Hour));
+    root.Insert(L"menuBarClockAmPmStyle", JsonValue::CreateStringValue(menuBarClockAmPmStyle));
+    root.Insert(L"menuBarClockShowSeconds", JsonValue::CreateBooleanValue(menuBarClockShowSeconds));
+    root.Insert(L"menuBarClockCustomFormat", JsonValue::CreateStringValue(menuBarClockCustomFormat));
     root.Insert(L"showNotificationBanners", JsonValue::CreateBooleanValue(showNotificationBanners));
     root.Insert(L"suppressNativeToast", JsonValue::CreateBooleanValue(suppressNativeToast));
     root.Insert(L"relocateThirdPartyPopups", JsonValue::CreateBooleanValue(relocateThirdPartyPopups));
@@ -1182,6 +1784,7 @@ bool DockConfig::Save() const {
     root.Insert(L"iphoneMirrorAutoCrop", JsonValue::CreateBooleanValue(iphoneMirrorAutoCrop));
     root.Insert(L"iphoneMirrorAutoFold", JsonValue::CreateBooleanValue(iphoneMirrorAutoFold));
     root.Insert(L"androidMirrorMode", JsonValue::CreateStringValue(androidMirrorMode));
+    root.Insert(L"androidKeyboardMode", JsonValue::CreateStringValue(androidKeyboardMode));
     root.Insert(L"androidWirelessAddr", JsonValue::CreateStringValue(androidWirelessAddr));
     root.Insert(L"androidTurnScreenOff", JsonValue::CreateBooleanValue(androidTurnScreenOff));
     root.Insert(L"androidStayOnTop", JsonValue::CreateBooleanValue(androidStayOnTop));
@@ -1201,13 +1804,19 @@ bool DockConfig::Save() const {
             JsonObject o;
             o.Insert(L"id", JsonValue::CreateStringValue(b.id));
             o.Insert(L"title", JsonValue::CreateStringValue(b.title));
+            if (!b.pendingStorageRename.empty())
+                o.Insert(L"macDockStorageRenameV1", JsonValue::CreateStringValue(b.pendingStorageRename));
             o.Insert(L"accent", JsonValue::CreateStringValue(b.accent));
+            if (!b.monitorId.empty()) {
+                o.Insert(L"monitorId", JsonValue::CreateStringValue(b.monitorId));
+            }
             o.Insert(L"x", JsonValue::CreateNumberValue(b.x));
             o.Insert(L"y", JsonValue::CreateNumberValue(b.y));
             o.Insert(L"width", JsonValue::CreateNumberValue(b.width));
             o.Insert(L"height", JsonValue::CreateNumberValue(b.height));
             o.Insert(L"collapsed", JsonValue::CreateBooleanValue(b.collapsed));
             o.Insert(L"enabled", JsonValue::CreateBooleanValue(b.enabled));
+            o.Insert(L"sortMode", JsonValue::CreateNumberValue(std::clamp(b.sortMode, 0, 3)));
             bArr.Append(o);
         }
         root.Insert(L"desktopBoxes", bArr);
@@ -1221,6 +1830,11 @@ bool DockConfig::Save() const {
         JsonObject o;
         o.Insert(L"id", JsonValue::CreateStringValue(w.id));
         o.Insert(L"type", JsonValue::CreateStringValue(w.type));
+        o.Insert(L"size", JsonValue::CreateStringValue(
+                              (w.size == L"small" || w.size == L"large") ? w.size : std::wstring(L"medium")));
+        if (!w.monitorId.empty()) {
+            o.Insert(L"monitorId", JsonValue::CreateStringValue(w.monitorId));
+        }
         o.Insert(L"x", JsonValue::CreateNumberValue(w.x));
         o.Insert(L"y", JsonValue::CreateNumberValue(w.y));
         o.Insert(L"enabled", JsonValue::CreateBooleanValue(w.enabled));
@@ -1298,11 +1912,16 @@ bool DockConfig::Save() const {
     root.Insert(L"toggleTaskbarHotkey", JsonValue::CreateStringValue(toggleTaskbarHotkey));
     root.Insert(L"enableHotCorners", JsonValue::CreateBooleanValue(enableHotCorners));
 
+    root.Insert(L"launchAtLogin", JsonValue::CreateBooleanValue(launchAtLogin));
+    root.Insert(L"launchAtLoginConfigured", JsonValue::CreateBooleanValue(launchAtLoginConfigured));
     root.Insert(L"autoCheckUpdates", JsonValue::CreateBooleanValue(autoCheckUpdates));
     root.Insert(L"ignoredUpdateVersion", JsonValue::CreateStringValue(ignoredUpdateVersion));
     root.Insert(L"lastAppliedAppVersion",
                 JsonValue::CreateStringValue(lastAppliedAppVersion.empty() ? std::wstring(kMacDockVersionStr)
                                                                            : lastAppliedAppVersion));
+    if (!onboardingSeenVersion.empty()) {
+        root.Insert(L"onboardingSeenVersion", JsonValue::CreateStringValue(onboardingSeenVersion));
+    }
 
     JsonArray arr;
     for (const auto& p : pinned) {
@@ -1315,71 +1934,495 @@ bool DockConfig::Save() const {
     }
     root.Insert(L"pinned", arr);
 
-    const std::string utf8 = Str::ToUtf8(root.Stringify());
+    config_lock::Lease lease;
+    if (!lease) {
+        error=lease.Error();
+        return false;
+    }
+    if (!config_file::UniqueBoxIds(root)) return false;
+    config_file::Observation mainCopy;
+    if (!PrepareCommit(*this,path,root,error,mainCopy)) return false;
+    error=ERROR_INVALID_DATA;
+    std::string utf8 = Str::ToUtf8(root.Stringify());
     if (utf8.size() < 16) return false;
-
-    // 进程内串行锁 + 跨进程命名互斥锁，彻底杜绝 MacDock 主进程与 MacDockIsland 子进程并发写盘互相覆盖/截断
-    static std::mutex s_saveMutex;
-    std::lock_guard<std::mutex> inProcLock(s_saveMutex);
-    HANDLE hFileMutex = CreateMutexW(nullptr, FALSE, L"Local\\MacDockConfigFileMutex");
-    if (!hFileMutex) {
-        LOG(L"DockConfig::Save: CreateMutexW failed (err=%lu), aborting save.", GetLastError());
+    // Allocate bookkeeping before the atomic commit. A backup failure must
+    // never turn a committed primary into an apparent failure.
+    config_runtime::IslandView accepted(*this);
+    const auto shadowPath = LocalConfigShadowBackupPath();
+    const auto shadowDir = Str::ParentDirectory(shadowPath);
+    const auto backupPath = path + L".bak";
+    if (!mainCopy.Commit(path,utf8,[&] {
+            return !runtimeRevision || !runtimeRevision->recovery || runtimeRevision->recovery->StillCurrent();
+        })) {
+        error=GetLastError();
+        LOG(L"DockConfig: could not replace config.json (err=%lu).",error);
         return false;
     }
-    const DWORD waitRes = WaitForSingleObject(hFileMutex, 1800);
-    const bool locked = (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED);
-    struct ScopedMutexRelease {
-        HANDLE h = nullptr;
-        bool owned = false;
-        ~ScopedMutexRelease() {
-            if (h) {
-                if (owned) ReleaseMutex(h);
-                CloseHandle(h);
-            }
+    if (runtimeIslandView) *runtimeIslandView=std::move(accepted);
+    if (runtimeRevision) runtimeRevision->Accept(true,std::move(utf8));
+    const auto& committed=runtimeRevision ? runtimeRevision->committed : utf8;
+    error=ERROR_SUCCESS;
+    try {
+        config_file::Observation backupWatch;
+        if (!config_file::CanRefreshBackup(backupPath,root,backupWatch)) {
+            LOG(L"DockConfig: preserved unavailable or newer local backup.");
+        } else if (!backupWatch.Commit(backupPath,committed)) {
+            LOG(L"DockConfig: could not refresh local backup (err=%lu).", GetLastError());
         }
-    } releaseGuard{hFileMutex, locked};
-    if (!locked) {
-        LOG(L"DockConfig::Save: WaitForSingleObject timed out/failed (res=%lu, err=%lu), aborting save.",
-            waitRes, GetLastError());
-        return false;
-    }
-
-    // 原子落盘 + 双重容灾快照：先写入 PID+TID 唯一 .tmp 刷盘，再原子替换，彻底杜绝并发冲突与升级强退配置丢失！
-    const std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-                                 std::to_wstring(GetCurrentThreadId()) + L".tmp";
-    {
-        std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) return false;
-        ofs.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            DeleteFileW(tmpPath.c_str());
-            return false;
+        SHCreateDirectoryExW(nullptr,shadowDir.c_str(),nullptr);
+        config_file::Observation shadowWatch;
+        if (!config_file::CanRefreshBackup(shadowPath,root,shadowWatch)) {
+            LOG(L"DockConfig: preserved unavailable or newer shadow backup.");
+        } else if (!shadowWatch.Commit(shadowPath,committed)) {
+            LOG(L"DockConfig: could not refresh shadow backup (err=%lu).", GetLastError());
         }
-    }
-
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        bool fallbackOk = false;
-        {
-            std::ofstream fallback(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
-            if (fallback.is_open()) {
-                fallback.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
-                fallback.flush();
-                fallbackOk = fallback.good();
-            }
-        }
-        DeleteFileW(tmpPath.c_str());
-        if (!fallbackOk) return false;
-    }
-
-    // 同步刷新最新已校验配置至同目录 .bak 与 LocalAppData 独立影子备份，确保卸载/异常截断均可 100% 恢复最新状态
-    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
-
-    const std::wstring shadowPath = LocalConfigShadowBackupPath();
-    if (!shadowPath.empty()) {
-        SHCreateDirectoryExW(nullptr, Str::ParentDirectory(shadowPath).c_str(), nullptr);
-        CopyFileW(path.c_str(), shadowPath.c_str(), FALSE);
+    } catch (...) {
+        LOG(L"DockConfig: primary saved but backup refresh failed.");
     }
     return true;
+} catch (...) {
+    LOG(L"DockConfig: failed to serialize or save settings.");
+    return false;
+}
+
+// 脱敏导出可移植的主题外观与布局配置预设（严格剔除全部 DPAPI 凭据、邮箱、AI Key、本机应用路径与个人便签）
+std::string DockConfig::ExportSanitizedJson() const {
+    JsonObject root;
+    root.Insert(L"presetSchemaVersion", JsonValue::CreateNumberValue(1));
+    root.Insert(L"sanitized", JsonValue::CreateBooleanValue(true));
+    root.Insert(L"exportedByAppVersion", JsonValue::CreateStringValue(kMacDockVersionStr));
+
+    // 外观、液态玻璃与物理参数
+    root.Insert(L"iconSize", JsonValue::CreateNumberValue(iconSize));
+    root.Insert(L"magnification", JsonValue::CreateNumberValue(magnification));
+    root.Insert(L"sigmaIcons", JsonValue::CreateNumberValue(sigmaIcons));
+    root.Insert(L"iconSpacing", JsonValue::CreateNumberValue(iconSpacing));
+    root.Insert(L"paddingX", JsonValue::CreateNumberValue(paddingX));
+    root.Insert(L"paddingY", JsonValue::CreateNumberValue(paddingY));
+    root.Insert(L"bottomMargin", JsonValue::CreateNumberValue(bottomMargin));
+    root.Insert(L"cornerRadius", JsonValue::CreateNumberValue(cornerRadius));
+    root.Insert(L"blurRadius", JsonValue::CreateNumberValue(blurRadius));
+    root.Insert(L"glassOpacity", JsonValue::CreateNumberValue(glassOpacity));
+    root.Insert(L"springResponse", JsonValue::CreateNumberValue(springResponse));
+    root.Insert(L"springDamping", JsonValue::CreateNumberValue(springDamping));
+    root.Insert(L"separatorWidth", JsonValue::CreateNumberValue(separatorWidth));
+    root.Insert(L"tooltipDelayMs", JsonValue::CreateNumberValue(tooltipDelayMs));
+    root.Insert(L"hideRevealDelayMs", JsonValue::CreateNumberValue(hideRevealDelayMs));
+    root.Insert(L"dockGlassEnabled", JsonValue::CreateBooleanValue(dockGlassEnabled));
+    root.Insert(L"dockTheme", JsonValue::CreateStringValue(dockTheme));
+    root.Insert(L"dockTintStyle", JsonValue::CreateStringValue(dockTintStyle));
+    root.Insert(L"indicatorStyle", JsonValue::CreateStringValue(indicatorStyle));
+    root.Insert(L"useMacSystemIcons", JsonValue::CreateBooleanValue(useMacSystemIcons));
+    root.Insert(L"enableIconReflections", JsonValue::CreateBooleanValue(enableIconReflections));
+    root.Insert(L"useAppleFont", JsonValue::CreateBooleanValue(useAppleFont));
+
+    // 程序坞停靠、隐藏与模块开关（不包含本机绝对路径或自定义图标路径）
+    root.Insert(L"dockPosition", JsonValue::CreateStringValue(dockPosition));
+    root.Insert(L"dockMonitorMode", JsonValue::CreateStringValue(
+        multi_monitor_logic::NormalizeDockMonitorMode(dockMonitorMode, false)));
+    root.Insert(L"dockPerMonitorApps", JsonValue::CreateBooleanValue(dockPerMonitorApps));
+    root.Insert(L"taskbarMode", JsonValue::CreateStringValue(taskbarMode));
+    root.Insert(L"dockReserveWorkArea", JsonValue::CreateBooleanValue(dockReserveWorkArea));
+    root.Insert(L"smartHide", JsonValue::CreateBooleanValue(smartHide));
+    root.Insert(L"alwaysAutoHide", JsonValue::CreateBooleanValue(alwaysAutoHide));
+    root.Insert(L"hideOnMaximized", JsonValue::CreateBooleanValue(hideOnMaximized));
+    root.Insert(L"dockHideOnMaximized", JsonValue::CreateBooleanValue(dockHideOnMaximized));
+    root.Insert(L"hideOnFullscreen", JsonValue::CreateBooleanValue(hideOnFullscreen));
+
+    root.Insert(L"showLaunchpadIcon", JsonValue::CreateBooleanValue(showLaunchpadIcon));
+    root.Insert(L"showDockMusic", JsonValue::CreateBooleanValue(showDockMusic));
+    root.Insert(L"musicSkin", JsonValue::CreateStringValue(musicSkin));
+    root.Insert(L"musicAccent", JsonValue::CreateStringValue(musicAccent));
+    root.Insert(L"musicSizeMode", JsonValue::CreateStringValue(musicSizeMode));
+    root.Insert(L"musicShowLyrics", JsonValue::CreateBooleanValue(musicShowLyrics));
+    root.Insert(L"musicShowEqualizer", JsonValue::CreateBooleanValue(musicShowEqualizer));
+    root.Insert(L"showDockIPhoneMirror", JsonValue::CreateBooleanValue(showDockIPhoneMirror));
+    root.Insert(L"showDockTray", JsonValue::CreateBooleanValue(showDockTray));
+    root.Insert(L"showDockPower", JsonValue::CreateBooleanValue(showDockPower));
+    root.Insert(L"showDockClock", JsonValue::CreateBooleanValue(showDockClock));
+    root.Insert(L"showRecycleBin", JsonValue::CreateBooleanValue(showRecycleBin));
+    root.Insert(L"showDownloadsStack", JsonValue::CreateBooleanValue(showDownloadsStack));
+    {
+        JsonArray rmArr;
+        for (const auto& id : rightModules) {
+            rmArr.Append(JsonValue::CreateStringValue(id));
+        }
+        root.Insert(L"rightModules", rmArr);
+    }
+    root.Insert(L"showRunningUnpinned", JsonValue::CreateBooleanValue(showRunningUnpinned));
+    root.Insert(L"enableBounce", JsonValue::CreateBooleanValue(enableBounce));
+    root.Insert(L"attentionBounce", JsonValue::CreateBooleanValue(attentionBounce));
+    root.Insert(L"enableTooltip", JsonValue::CreateBooleanValue(enableTooltip));
+    root.Insert(L"enableWindowPreview", JsonValue::CreateBooleanValue(enableWindowPreview));
+    root.Insert(L"enableMinimizeAnim", JsonValue::CreateBooleanValue(enableMinimizeAnim));
+    root.Insert(L"enableRestoreAnim", JsonValue::CreateBooleanValue(enableRestoreAnim));
+    root.Insert(L"minimizeToAppIcon", JsonValue::CreateBooleanValue(minimizeToAppIcon));
+    root.Insert(L"genieDurationSec", JsonValue::CreateNumberValue(genieDurationSec));
+
+    // Finder 菜单栏与通知行为
+    root.Insert(L"menuBarEnabled", JsonValue::CreateBooleanValue(menuBarEnabled));
+    root.Insert(L"menuBarAutoHide", JsonValue::CreateBooleanValue(menuBarAutoHide));
+    root.Insert(L"menuBarReserveTop", JsonValue::CreateBooleanValue(menuBarReserveTop));
+    root.Insert(L"menuBarStyle", JsonValue::CreateStringValue(menuBarStyle));
+    root.Insert(L"menuBarOpacity", JsonValue::CreateNumberValue(menuBarOpacity));
+    root.Insert(L"menuBarBlurRadius", JsonValue::CreateNumberValue(menuBarBlurRadius));
+    root.Insert(L"menuBarTextColorMode", JsonValue::CreateStringValue(menuBarTextColorMode));
+    root.Insert(L"menuBarCustomTextColor", JsonValue::CreateStringValue(menuBarCustomTextColor));
+    root.Insert(L"menuBarBorderOpacity", JsonValue::CreateNumberValue(menuBarBorderOpacity));
+    root.Insert(L"menuBarScale", JsonValue::CreateNumberValue(menuBarScale));
+    root.Insert(L"menuBarPosition", JsonValue::CreateStringValue(menuBarPosition));
+    root.Insert(L"menuBarTrayCollapsed", JsonValue::CreateBooleanValue(menuBarTrayCollapsed));
+    {
+        JsonArray mhArr;
+        for (const auto& k : menuBarHiddenItems) {
+            if (!k.empty()) mhArr.Append(JsonValue::CreateStringValue(k));
+        }
+        root.Insert(L"menuBarHiddenItems", mhArr);
+    }
+    root.Insert(L"menuBarClockDateStyle", JsonValue::CreateStringValue(menuBarClockDateStyle));
+    root.Insert(L"menuBarClockWeekdayStyle", JsonValue::CreateStringValue(menuBarClockWeekdayStyle));
+    root.Insert(L"menuBarClockUse24Hour", JsonValue::CreateBooleanValue(menuBarClockUse24Hour));
+    root.Insert(L"menuBarClockAmPmStyle", JsonValue::CreateStringValue(menuBarClockAmPmStyle));
+    root.Insert(L"menuBarClockShowSeconds", JsonValue::CreateBooleanValue(menuBarClockShowSeconds));
+    root.Insert(L"menuBarClockCustomFormat", JsonValue::CreateStringValue(menuBarClockCustomFormat));
+    root.Insert(L"showNotificationBanners", JsonValue::CreateBooleanValue(showNotificationBanners));
+    root.Insert(L"suppressNativeToast", JsonValue::CreateBooleanValue(suppressNativeToast));
+    root.Insert(L"relocateThirdPartyPopups", JsonValue::CreateBooleanValue(relocateThirdPartyPopups));
+
+    // 台前调度、桌面小组件风格与启动台外观
+    root.Insert(L"stageManagerEnabled", JsonValue::CreateBooleanValue(stageManagerEnabled));
+    root.Insert(L"stageManagerAutoHide", JsonValue::CreateBooleanValue(stageManagerAutoHide));
+    root.Insert(L"stageManagerMaxGroups", JsonValue::CreateNumberValue(stageManagerMaxGroups));
+    root.Insert(L"desktopWidgetsEnabled", JsonValue::CreateBooleanValue(desktopWidgetsEnabled));
+    root.Insert(L"widgetTransparent", JsonValue::CreateBooleanValue(widgetTransparent));
+    root.Insert(L"widgetOpacity", JsonValue::CreateNumberValue(widgetOpacity));
+    root.Insert(L"launchpadWindowed", JsonValue::CreateBooleanValue(launchpadWindowed));
+    root.Insert(L"launchpadDualPane", JsonValue::CreateBooleanValue(launchpadDualPane));
+    root.Insert(L"launchpadHideAppNames", JsonValue::CreateBooleanValue(launchpadHideAppNames));
+    root.Insert(L"launchpadGlassStyle", JsonValue::CreateStringValue(launchpadGlassStyle));
+    root.Insert(L"launchpadGlassOpacity", JsonValue::CreateNumberValue(launchpadGlassOpacity));
+    root.Insert(L"launchpadBlurRadius", JsonValue::CreateNumberValue(launchpadBlurRadius));
+
+    return Str::ToUtf8(root.Stringify());
+}
+
+bool DockConfig::ExportSanitizedToFile(const std::wstring& filePath, std::wstring& outError) const {
+    outError.clear();
+    if (filePath.empty()) {
+        outError = L"导出文件路径为空";
+        return false;
+    }
+    const std::string json = ExportSanitizedJson();
+    if (json.size() < 16) {
+        outError = L"序列化配置预设失败";
+        return false;
+    }
+    const std::wstring parentDir = Str::ParentDirectory(filePath);
+    if (!parentDir.empty()) {
+        SHCreateDirectoryExW(nullptr, parentDir.c_str(), nullptr);
+    }
+    if (!atomic_file::Write(filePath, json)) {
+        outError = L"无法写入预设，请检查文件是否被占用、目录权限和磁盘空间。原文件未被覆盖。";
+        return false;
+    }
+    return true;
+}
+
+bool DockConfig::ImportSanitizedJson(const std::string& utf8Json, DockConfig& ioTarget, std::wstring& outError,
+                                     PresetImportStats* stats) {
+    if (stats) *stats = {};
+    outError.clear();
+    std::string raw = utf8Json;
+    if (raw.size() >= 3 && static_cast<uint8_t>(raw[0]) == 0xEF &&
+        static_cast<uint8_t>(raw[1]) == 0xBB && static_cast<uint8_t>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+    if (raw.size() < 2) {
+        outError = L"配置文件内容为空或格式不正确";
+        return false;
+    }
+
+    JsonObject root{nullptr};
+    if (!JsonObject::TryParse(Str::FromUtf8(raw), root) || root == nullptr) {
+        outError = L"JSON 解析失败，请确认导入的是有效的 MacDock 预设文件";
+        return false;
+    }
+
+    // 只有通过对应字段校验的值才计入预设。元数据不算设置，同值仍是有效输入。
+    PresetImportStats result;
+    result.ignored = root.Size();
+    for (auto key : {L"presetSchemaVersion", L"sanitized", L"exportedByAppVersion"}) {
+        if (root.HasKey(key)) --result.ignored;
+    }
+    auto accept = [&](auto& field, auto value) {
+        ++result.accepted;
+        --result.ignored;
+        if (field != value) ++result.changed;
+        field = std::move(value);
+    };
+    using JsonType = winrt::Windows::Data::Json::JsonValueType;
+    auto hasType = [&](std::wstring_view key, JsonType type) {
+        return root.HasKey(key) && root.Lookup(key).ValueType() == type;
+    };
+    auto readFlag = [&](std::wstring_view key, bool& field) {
+        if (hasType(key, JsonType::Boolean)) accept(field, root.Lookup(key).GetBoolean());
+    };
+    auto readNumber = [&](std::wstring_view key, float& field, float lo, float hi) {
+        if (!hasType(key, JsonType::Number)) return;
+        const double n = root.Lookup(key).GetNumber();
+        if (std::isfinite(n)) accept(field, static_cast<float>(std::clamp<double>(n, lo, hi)));
+    };
+
+    // 事务式合并：仅更新可移植视觉与布局字段，100% 保留用户本机固定栏、凭据、邮箱、AI Key、便签与游戏名单
+    DockConfig next = ioTarget;
+    readNumber(L"iconSize", next.iconSize, 28.0f, 96.0f);
+    readNumber(L"magnification", next.magnification, 1.0f, 2.5f);
+    readNumber(L"sigmaIcons", next.sigmaIcons, 0.8f, 3.0f);
+    readNumber(L"iconSpacing", next.iconSpacing, 2.0f, 24.0f);
+    readNumber(L"paddingX", next.paddingX, 4.0f, 32.0f);
+    readNumber(L"paddingY", next.paddingY, 4.0f, 24.0f);
+    readNumber(L"bottomMargin", next.bottomMargin, 0.0f, 64.0f);
+    readNumber(L"cornerRadius", next.cornerRadius, 4.0f, 36.0f);
+    readNumber(L"blurRadius", next.blurRadius, 6.0f, 48.0f);
+    readNumber(L"glassOpacity", next.glassOpacity, 0.00f, 0.92f);
+    readNumber(L"springResponse", next.springResponse, 0.06f, 0.60f);
+    readNumber(L"springDamping", next.springDamping, 0.40f, 1.30f);
+    readNumber(L"separatorWidth", next.separatorWidth, 8.0f, 28.0f);
+    readNumber(L"tooltipDelayMs", next.tooltipDelayMs, 0.0f, 800.0f);
+    readNumber(L"hideRevealDelayMs", next.hideRevealDelayMs, 0.0f, 1000.0f);
+
+    readFlag(L"dockGlassEnabled", next.dockGlassEnabled);
+    if (root.HasKey(L"dockTheme")) {
+        const std::wstring theme = ReadStringOr(root, L"dockTheme", L"");
+        if (theme == L"sequoia_glass" || theme == L"lume_liquid" || theme == L"obsidian_noir" ||
+            theme == L"pearl_frost" || theme == L"aurora_neon" || theme == L"minimal_float") {
+            accept(next.dockTheme, theme);
+        }
+    }
+    if (root.HasKey(L"dockTintStyle")) {
+        const std::wstring tint = ReadStringOr(root, L"dockTintStyle", L"");
+        if (tint == L"ice_crystal" || tint == L"auto" || tint == L"frost_white" ||
+            tint == L"ocean_cyan" || tint == L"rose_quartz" || tint == L"obsidian_dark") {
+            accept(next.dockTintStyle, tint);
+        }
+    }
+    if (root.HasKey(L"indicatorStyle")) {
+        const std::wstring ind = ReadStringOr(root, L"indicatorStyle", L"");
+        if (ind == L"dot" || ind == L"pill" || ind == L"none") accept(next.indicatorStyle, ind);
+    }
+    readFlag(L"useMacSystemIcons", next.useMacSystemIcons);
+    readFlag(L"enableIconReflections", next.enableIconReflections);
+    readFlag(L"useAppleFont", next.useAppleFont);
+
+    if (root.HasKey(L"dockPosition")) {
+        const std::wstring pos = ReadStringOr(root, L"dockPosition", L"");
+        if (pos == L"bottom" || pos == L"top" || pos == L"left" || pos == L"right") accept(next.dockPosition, pos);
+    }
+    if (root.HasKey(L"dockMonitorMode")) {
+        const auto mode = ReadStringOr(root, L"dockMonitorMode", L"");
+        if (multi_monitor_logic::NormalizeDockMonitorMode(mode, false) == mode) accept(next.dockMonitorMode, mode);
+    }
+    readFlag(L"dockPerMonitorApps", next.dockPerMonitorApps);
+    if (root.HasKey(L"taskbarMode")) {
+        const std::wstring tb = ReadStringOr(root, L"taskbarMode", L"");
+        if (tb == L"keep" || tb == L"hide" || tb == L"appbar") accept(next.taskbarMode, tb);
+    }
+    readFlag(L"dockReserveWorkArea", next.dockReserveWorkArea);
+    readFlag(L"smartHide", next.smartHide);
+    readFlag(L"alwaysAutoHide", next.alwaysAutoHide);
+    const auto changedBeforeHide = result.changed;
+    readFlag(L"hideOnMaximized", next.hideOnMaximized);
+    readFlag(L"dockHideOnMaximized", next.dockHideOnMaximized);
+    if (result.changed != changedBeforeHide && next.dockHideOnMaximized && next.hideOnMaximized) {
+        // A partial preset can explicitly select either side of the pair.
+        // Do not let an omitted / invalid field overrule that selection.
+        // Keep the normal load rule (Dock wins) for two explicit true flags.
+        if (hasType(L"hideOnMaximized",JsonType::Boolean) &&
+            !hasType(L"dockHideOnMaximized",JsonType::Boolean))
+            next.dockHideOnMaximized = false;
+        else
+            next.hideOnMaximized = false;
+        result.changed = changedBeforeHide + (next.hideOnMaximized != ioTarget.hideOnMaximized) +
+                         (next.dockHideOnMaximized != ioTarget.dockHideOnMaximized);
+    }
+    readFlag(L"hideOnFullscreen", next.hideOnFullscreen);
+
+    readFlag(L"showLaunchpadIcon", next.showLaunchpadIcon);
+    readFlag(L"showDockMusic", next.showDockMusic);
+    if (root.HasKey(L"musicSkin")) {
+        const std::wstring ms = ReadStringOr(root, L"musicSkin", L"");
+        if (ms == L"frosted_glass" || ms == L"obsidian" || ms == L"album_tint" ||
+            ms == L"aurora" || ms == L"minimal_icon") {
+            accept(next.musicSkin, ms);
+        }
+    }
+    if (root.HasKey(L"musicAccent")) {
+        const std::wstring ma = ReadStringOr(root, L"musicAccent", L"");
+        if (ma == L"cyan" || ma == L"emerald" || ma == L"pink" || ma == L"gold" || ma == L"white") {
+            accept(next.musicAccent, ma);
+        }
+    }
+    if (root.HasKey(L"musicSizeMode")) {
+        const std::wstring msz = ReadStringOr(root, L"musicSizeMode", L"");
+        if (msz == L"compact" || msz == L"standard" || msz == L"wide") accept(next.musicSizeMode, msz);
+    }
+    readFlag(L"musicShowLyrics", next.musicShowLyrics);
+    readFlag(L"musicShowEqualizer", next.musicShowEqualizer);
+    readFlag(L"showDockIPhoneMirror", next.showDockIPhoneMirror);
+    readFlag(L"showDockTray", next.showDockTray);
+    readFlag(L"showDockPower", next.showDockPower);
+    readFlag(L"showDockClock", next.showDockClock);
+    readFlag(L"showRecycleBin", next.showRecycleBin);
+    readFlag(L"showDownloadsStack", next.showDownloadsStack);
+    if (root.HasKey(L"rightModules")) {
+        const auto val = root.Lookup(L"rightModules");
+        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+            std::vector<std::wstring> parsed;
+            for (const auto& elem : val.GetArray()) {
+                if (elem.ValueType() != winrt::Windows::Data::Json::JsonValueType::String) continue;
+                const std::wstring id(elem.GetString());
+                if ((id == L"music" || id == L"iphone" || id == L"downloads" || id == L"tray" ||
+                     id == L"power" || id == L"clock" || id == L"trash") &&
+                    std::find(parsed.begin(), parsed.end(), id) == parsed.end()) {
+                    parsed.push_back(id);
+                }
+            }
+            if (!parsed.empty() || val.GetArray().Size() == 0) {
+                for (const auto* defId : {L"music", L"iphone", L"downloads", L"tray", L"power", L"clock", L"trash"}) {
+                    if (std::find(parsed.begin(), parsed.end(), defId) == parsed.end()) parsed.push_back(defId);
+                }
+                accept(next.rightModules, std::move(parsed));
+            }
+        }
+    }
+    readFlag(L"showRunningUnpinned", next.showRunningUnpinned);
+    readFlag(L"enableBounce", next.enableBounce);
+    readFlag(L"attentionBounce", next.attentionBounce);
+    readFlag(L"enableTooltip", next.enableTooltip);
+    readFlag(L"enableWindowPreview", next.enableWindowPreview);
+    readFlag(L"enableMinimizeAnim", next.enableMinimizeAnim);
+    readFlag(L"enableRestoreAnim", next.enableRestoreAnim);
+    readFlag(L"minimizeToAppIcon", next.minimizeToAppIcon);
+    readNumber(L"genieDurationSec", next.genieDurationSec, 0.20f, 1.20f);
+
+    readFlag(L"menuBarEnabled", next.menuBarEnabled);
+    readFlag(L"menuBarAutoHide", next.menuBarAutoHide);
+    readFlag(L"menuBarReserveTop", next.menuBarReserveTop);
+    if (root.HasKey(L"menuBarStyle")) {
+        const std::wstring st = ReadStringOr(root, L"menuBarStyle", L"");
+        if (st == L"adaptive" || st == L"transparent" || st == L"glass") accept(next.menuBarStyle, st);
+    }
+    readNumber(L"menuBarOpacity", next.menuBarOpacity, 0.00f, 0.85f);
+    readNumber(L"menuBarBlurRadius", next.menuBarBlurRadius, 0.0f, 48.0f);
+    if (root.HasKey(L"menuBarTextColorMode")) {
+        const std::wstring tm = ReadStringOr(root, L"menuBarTextColorMode", L"");
+        if (tm == L"auto" || tm == L"dark" || tm == L"light" || tm == L"custom") {
+            accept(next.menuBarTextColorMode, tm);
+        }
+    }
+    if (root.HasKey(L"menuBarCustomTextColor")) {
+        const std::wstring tc = ReadStringOr(root, L"menuBarCustomTextColor", L"");
+        if (tc.size() == 7 && tc[0] == L'#' && tc.find_first_not_of(L"0123456789ABCDEFabcdef", 1) == std::wstring::npos)
+            accept(next.menuBarCustomTextColor, tc);
+    }
+    readNumber(L"menuBarBorderOpacity", next.menuBarBorderOpacity, 0.0f, 1.0f);
+    readNumber(L"menuBarScale", next.menuBarScale, 0.80f, 1.45f);
+    if (root.HasKey(L"menuBarPosition")) {
+        const std::wstring mp = ReadStringOr(root, L"menuBarPosition", L"");
+        if (mp == L"top" || mp == L"left" || mp == L"right") accept(next.menuBarPosition, mp);
+    }
+    readFlag(L"menuBarTrayCollapsed", next.menuBarTrayCollapsed);
+    if (root.HasKey(L"menuBarHiddenItems")) {
+        const auto val = root.Lookup(L"menuBarHiddenItems");
+        if (val.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array) {
+            std::vector<std::wstring> hidden;
+            for (const auto& elem : val.GetArray()) {
+                if (elem.ValueType() == winrt::Windows::Data::Json::JsonValueType::String) {
+                    const std::wstring k(elem.GetString());
+                    if (!k.empty() && k.size() <= 32) hidden.push_back(k);
+                }
+            }
+            if (!hidden.empty() || val.GetArray().Size() == 0) accept(next.menuBarHiddenItems, std::move(hidden));
+        }
+    }
+    if (hasType(L"menuBarClockDateStyle", JsonType::String)) {
+        const auto value = ReadStringOr(root, L"menuBarClockDateStyle", L"");
+        if (menu_clock::NormalizeDateStyle(value) == value) accept(next.menuBarClockDateStyle, value);
+    }
+    if (hasType(L"menuBarClockWeekdayStyle", JsonType::String)) {
+        const auto value = ReadStringOr(root, L"menuBarClockWeekdayStyle", L"");
+        if (menu_clock::NormalizeWeekdayStyle(value) == value) accept(next.menuBarClockWeekdayStyle, value);
+    }
+    readFlag(L"menuBarClockUse24Hour", next.menuBarClockUse24Hour);
+    if (hasType(L"menuBarClockAmPmStyle", JsonType::String)) {
+        const auto value = ReadStringOr(root, L"menuBarClockAmPmStyle", L"");
+        if (menu_clock::NormalizeAmPmStyle(value) == value) accept(next.menuBarClockAmPmStyle, value);
+    }
+    readFlag(L"menuBarClockShowSeconds", next.menuBarClockShowSeconds);
+    if (hasType(L"menuBarClockCustomFormat", JsonType::String)) {
+        const auto value = ReadStringOr(root, L"menuBarClockCustomFormat", L"");
+        accept(next.menuBarClockCustomFormat, menu_clock::SanitizeCustomClockFormat(value));
+    }
+    readFlag(L"showNotificationBanners", next.showNotificationBanners);
+    readFlag(L"suppressNativeToast", next.suppressNativeToast);
+    readFlag(L"relocateThirdPartyPopups", next.relocateThirdPartyPopups);
+
+    readFlag(L"stageManagerEnabled", next.stageManagerEnabled);
+    readFlag(L"stageManagerAutoHide", next.stageManagerAutoHide);
+    if (hasType(L"stageManagerMaxGroups", JsonType::Number)) {
+        const double n = root.Lookup(L"stageManagerMaxGroups").GetNumber();
+        if (std::isfinite(n) && n >= INT_MIN && n <= INT_MAX)
+            accept(next.stageManagerMaxGroups, std::clamp(static_cast<int>(std::lround(n)), 3, 7));
+    }
+    readFlag(L"desktopWidgetsEnabled", next.desktopWidgetsEnabled);
+    readFlag(L"widgetTransparent", next.widgetTransparent);
+    readNumber(L"widgetOpacity", next.widgetOpacity, 0.00f, 0.85f);
+    readFlag(L"launchpadWindowed", next.launchpadWindowed);
+    readFlag(L"launchpadDualPane", next.launchpadDualPane);
+    readFlag(L"launchpadHideAppNames", next.launchpadHideAppNames);
+    if (root.HasKey(L"launchpadGlassStyle")) {
+        const std::wstring gs = ReadStringOr(root, L"launchpadGlassStyle", L"");
+        if (gs == L"ios26_clear" || gs == L"zero_pure" || gs == L"aurora_prism" ||
+            gs == L"frosted_silk" || gs == L"sync_dock") {
+            accept(next.launchpadGlassStyle, gs);
+        }
+    }
+    readNumber(L"launchpadGlassOpacity", next.launchpadGlassOpacity, 0.00f, 0.92f);
+    readNumber(L"launchpadBlurRadius", next.launchpadBlurRadius, 0.0f, 44.0f);
+
+    if (stats) *stats = result;
+    if (!result.accepted) {
+        outError = L"没有可用的主题或布局设置，请检查字段名称、类型和取值。";
+        return false;
+    }
+    ioTarget = std::move(next);
+    return true;
+}
+
+bool DockConfig::ImportSanitizedFromFile(const std::wstring& filePath, DockConfig& ioTarget, std::wstring& outError,
+                                     PresetImportStats* stats) {
+    if (stats) *stats = {};
+    outError.clear();
+    if (filePath.empty()) {
+        outError = L"导入文件路径为空";
+        return false;
+    }
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(std::filesystem::path(filePath), ec);
+    if (ec || sz == 0 || sz > 4ULL * 1024 * 1024) {
+        outError = L"预设文件不存在、为空或体积超出安全限制（4 MB）";
+        return false;
+    }
+    std::ifstream ifs(std::filesystem::path(filePath), std::ios::binary);
+    if (!ifs.is_open()) {
+        outError = L"无法打开所选预设文件";
+        return false;
+    }
+    std::string raw(static_cast<size_t>(sz), '\0');
+    if (!ifs.read(raw.data(), static_cast<std::streamsize>(sz)) ||
+        ifs.peek() != std::char_traits<char>::eof() || ifs.bad()) {
+        outError = L"预设文件读取失败或内容已变化，请重新选择文件";
+        return false;
+    }
+    return ImportSanitizedJson(raw, ioTarget, outError, stats);
 }

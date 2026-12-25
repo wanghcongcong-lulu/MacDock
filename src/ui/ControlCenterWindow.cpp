@@ -1,4 +1,10 @@
 #include "pch.h"
+#include "ui/PanelFit.h"
+
+#include <system_error>
+#include <utility>
+
+#include "shell/ClipboardIO.h"
 
 #include "core/MathUtil.h"
 #include "render/CompositionHost.h"
@@ -6,6 +12,7 @@
 #include "render/GraphicsDevice.h"
 #include "render/LiquidGlass.h"
 #include "shell/Launcher.h"
+#include "shell/BluetoothSnapshot.h"
 #include "ui/ControlCenterWindow.h"
 #include "ui/MacIcons.h"
 #include "ui/TextEditLogic.h"
@@ -19,9 +26,12 @@ namespace {
 constexpr wchar_t kControlCenterClass[] = L"MacDockControlCenter";
 constexpr float kPanelWidth = 348.0f;
 constexpr float kShadowPad = 14.0f;
+constexpr float kPanelCorner = 18.0f;
 constexpr UINT_PTR kTimerRefresh = 501;
+constexpr UINT_PTR kTimerAudioSwitchSync = 502;
 constexpr UINT kMsgHotspotUpdated = WM_APP + 91;
 constexpr UINT kMsgBtUpdated = WM_APP + 92;
+constexpr UINT kMsgLiveValuesReady = WM_APP + 93;
 
 int SignalToBars(int quality) {
     if (quality >= 70) return 3;
@@ -30,53 +40,17 @@ int SignalToBars(int quality) {
     return 0;
 }
 
-void DrawLiquidCapsule(ID2D1DeviceContext* ctx, float x, float y, float w, float h, float rad,
-                       ID2D1Brush* fillB, ID2D1Brush* specTopB, ID2D1Brush* rimB, float s) {
-    const D2D1_RECT_F rc = D2D1::RectF(x, y, x + w, y + h);
-    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, rad, rad);
-    ctx->FillRoundedRectangle(rr, fillB);
-    // 顶部曲面光学高光梯度（Uiverse × macOS 柔和立体玻璃感，告别硬线框）
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-    };
-    winrt::com_ptr<ID2D1GradientStopCollection> col;
-    winrt::com_ptr<ID2D1LinearGradientBrush> sheen;
-    if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 2, col.put())) &&
-        SUCCEEDED(ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x, y + h * 0.55f)),
-            col.get(), sheen.put()))) {
-        ctx->FillRoundedRectangle(rr, sheen.get());
-    }
-    (void)specTopB;
-
-    // 45° 对角线菲涅耳亮边
-    const D2D1_GRADIENT_STOP rStops[3] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f)},
-        {0.52f, D2D1::ColorF(0.90f, 0.95f, 1.0f, 0.12f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f)},
-    };
-    winrt::com_ptr<ID2D1GradientStopCollection> rCol;
-    winrt::com_ptr<ID2D1LinearGradientBrush> rGrad;
-    const float sw = std::max(0.85f, 0.95f * s);
-    const float ins = sw * 0.5f;
-    const D2D1_ROUNDED_RECT rimRR =
-        D2D1::RoundedRect(D2D1::RectF(x + ins, y + ins, x + w - ins, y + h - ins),
-                          std::max(1.0f, rad - ins), std::max(1.0f, rad - ins));
-    if (SUCCEEDED(ctx->CreateGradientStopCollection(rStops, 3, rCol.put())) &&
-        SUCCEEDED(ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x + w, y + h)),
-            rCol.get(), rGrad.put()))) {
-        ctx->DrawRoundedRectangle(rimRR, rGrad.get(), sw);
-    } else {
-        ctx->DrawRoundedRectangle(rimRR, rimB, sw);
-    }
+// A compound row shares the panel background. Only the pointer target
+// changes tone, so a slider or toggle never sits in a second glass frame.
+void DrawRowFeedback(ID2D1DeviceContext* ctx, D2D1_RECT_F rc, bool hovered, bool pressed, bool dark, float s) {
+    if (!hovered && !pressed) return;
+    LiquidGlass::lens::Fill(ctx, rc, 12.0f * s,
+        dark ? D2D1::ColorF(1, 1, 1, pressed ? 0.14f : 0.075f)
+             : D2D1::ColorF(0.05f, 0.1f, 0.2f, pressed ? 0.11f : 0.055f));
 }
 
 void DrawMacSwitch(ID2D1DeviceContext* ctx, float x, float y, float w, float h, bool on,
-                   ID2D1SolidColorBrush* onBg, ID2D1Brush* offBg, ID2D1Brush* knobB, bool dark) {
-    (void)offBg;
-    (void)knobB;
+                   ID2D1SolidColorBrush* onBg, bool dark) {
     const D2D1_COLOR_F accent =
         onBg ? onBg->GetColor() : D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.98f);
     LiquidGlass::DrawGlassSwitch(ctx, D2D1::RectF(x, y, x + w, y + h), on, false, accent, dark,
@@ -84,51 +58,47 @@ void DrawMacSwitch(ID2D1DeviceContext* ctx, float x, float y, float w, float h, 
 }
 
 void DrawLiquidSliderTrack(ID2D1DeviceContext* ctx, float x0, float y0, float w, float h, float ratio,
-                           ID2D1Brush* trackB, ID2D1Brush* fillB, ID2D1Brush* borderB,
+                           ID2D1Brush* trackB, ID2D1Brush* fillB,
                            ID2D1Brush* glyphBrush, bool isBrightness, bool muted, float s,
-                           bool drawInnerIcon = true) {
+                           bool drawInnerIcon = true, bool dark = true, bool hovered = false, bool dragging = false) {
+    if (!ctx || h <= 0 || w < h || !trackB || !fillB) return;
     const float r = h * 0.5f;
     const D2D1_RECT_F fullRc = D2D1::RectF(x0, y0, x0 + w, y0 + h);
     ctx->FillRoundedRectangle(D2D1::RoundedRect(fullRc, r, r), trackB);
-    ctx->DrawRoundedRectangle(D2D1::RoundedRect(fullRc, r, r), borderB, std::max(0.85f, 0.85f * s));
-
     const float clamped = mathx::Clamp(ratio, 0.0f, 1.0f);
     const float fillW = std::max(h, w * clamped);
     const D2D1_RECT_F fillRc = D2D1::RectF(x0, y0, x0 + fillW, y0 + h);
 
-    // Uiverse × macOS 宽胶囊高光填充条 + 圆形触感白钮微阴影
+    // Item 16（图4）：浅色模式下填充条采用高辨识度苹果蓝渐变（避免纯白填充与浅色底板混成空白），深色模式下保持高对比白冰填充
     const D2D1_GRADIENT_STOP fStops[2] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f)},
-        {1.0f, D2D1::ColorF(0.92f, 0.96f, 1.0f, 0.92f)},
+        {0.0f, dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, dragging ? 1.0f : 0.96f)
+                    : D2D1::ColorF(0.12f, 0.58f, 1.0f, dragging ? 1.0f : 0.94f)},
+        {1.0f, dark ? D2D1::ColorF(0.90f, 0.95f, 1.0f, 0.90f)
+                    : D2D1::ColorF(0.04f, 0.48f, 0.98f, 0.92f)},
     };
-    winrt::com_ptr<ID2D1GradientStopCollection> fCol;
-    winrt::com_ptr<ID2D1LinearGradientBrush> fGrad;
-    if (SUCCEEDED(ctx->CreateGradientStopCollection(fStops, 2, fCol.put())) &&
-        SUCCEEDED(ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(x0, y0), D2D1::Point2F(x0, y0 + h)),
-            fCol.get(), fGrad.put()))) {
+    if (auto fGrad = LiquidGlass::detail::CachedLinearBrush(ctx, {x0, y0}, {x0, y0 + h}, fStops, 2)) {
         ctx->FillRoundedRectangle(D2D1::RoundedRect(fillRc, r, r), fGrad.get());
     } else {
         ctx->FillRoundedRectangle(D2D1::RoundedRect(fillRc, r, r), fillB);
     }
 
     const float knobCx = std::clamp(x0 + fillW - h * 0.5f, x0 + h * 0.5f, x0 + w - h * 0.5f);
-    winrt::com_ptr<ID2D1SolidColorBrush> knobShadow;
-    ctx->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), knobShadow.put());
-    if (knobShadow) {
-        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx - 0.6f * s, y0 + r + 0.6f * s), h * 0.50f, h * 0.50f),
-                         knobShadow.get());
-    }
-    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, y0 + r), h * 0.48f, h * 0.48f), fillB);
+    const float open = dragging ? 1.0f : (hovered ? 0.60f : 0.12f);
+    const float knobR = h * (0.44f + 0.11f * open);
+    LiquidGlass::lens::Thumb(ctx, knobCx, y0 + r, knobR * (1.04f + open * 0.15f), knobR, s,
+                              open, fStops[0].color, dark);
+    winrt::com_ptr<ID2D1SolidColorBrush> knobWhite;
+    if (!dark && drawInnerIcon) ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), knobWhite.put());
 
     if (drawInnerIcon) {
         const float iconCx = x0 + h * 0.54f;
         const float iconCy = y0 + h * 0.5f;
         const float iconSz = h * 0.62f;
+        ID2D1Brush* effGlyph = (!dark && knobWhite && clamped > 0.14f) ? knobWhite.get() : glyphBrush;
         if (isBrightness) {
-            MacIcons::DrawSun(ctx, iconCx, iconCy, iconSz, glyphBrush);
+            MacIcons::DrawSun(ctx, iconCx, iconCy, iconSz, effGlyph);
         } else {
-            MacIcons::DrawSpeaker(ctx, iconCx, iconCy, iconSz, glyphBrush, glyphBrush, clamped, muted);
+            MacIcons::DrawSpeaker(ctx, iconCx, iconCy, iconSz, effGlyph, effGlyph, clamped, muted);
         }
     }
 }
@@ -136,9 +106,27 @@ void DrawLiquidSliderTrack(ID2D1DeviceContext* ctx, float x0, float y0, float w,
 }  // namespace
 
 ControlCenterWindow::~ControlCenterWindow() {
+    if (m_asyncRefresh) {
+        std::lock_guard<std::mutex> lock(m_asyncRefresh->mu);
+        m_asyncRefresh->shuttingDown.store(true);
+    }
+    if (m_hwnd) {
+        SystemControl::CancelBluetoothNotifications(m_hwnd);
+        SystemControl::CancelHotspotNotifications(m_hwnd);
+    }
+    ClearWifiPasswordBuffer();
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerRefresh);
+        KillTimer(m_hwnd, kTimerAudioSwitchSync);
         DestroyWindow(m_hwnd);
+    }
+}
+
+void ControlCenterWindow::ClearWifiPasswordBuffer() {
+    if (!m_pwdInput.empty()) {
+        SecureZeroMemory(m_pwdInput.data(), m_pwdInput.size() * sizeof(wchar_t));
+        m_pwdInput.clear();
+        m_pwdInput.shrink_to_fit();
     }
 }
 
@@ -167,42 +155,90 @@ void ControlCenterWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Gra
 }
 
 void ControlCenterWindow::RefreshLiveValues() {
-    if (m_mode == ControlPanelMode::NetSpeed) {
-        m_netUsage = SystemAudio::SampleAppNetworkUsage();
-        if (m_netAppIcons.size() > 64) m_netAppIcons.clear();
-        const int icoPx = std::clamp(static_cast<int>(std::lround(28.0f * m_dpiScale)), 28, 64);
-        for (const auto& app : m_netUsage.apps) {
-            if (!app.exePath.empty() && m_netAppIcons.find(app.exePath) == m_netAppIcons.end()) {
-                m_netAppIcons[app.exePath] = IconExtractor::Extract(app.exePath, icoPx);
-            }
-        }
-        return;
-    }
-    m_wifi = SystemControl::QueryWifiState();
-    m_bt = SystemControl::QueryBluetoothState();
+    // UI 线程仅刷新极轻量的内存缓存快照，所有阻塞硬件/WMI/WLAN/CoreAudio/网络枚举全交后台 RefreshLiveValuesAsync！
     if (m_mode == ControlPanelMode::Bluetooth || m_mode == ControlPanelMode::Main) {
         SystemControl::RequestBluetoothRefresh(m_hwnd, kMsgBtUpdated);
+        m_bt = SystemControl::QueryBluetoothState(m_hwnd, kMsgBtUpdated);
     }
-    m_hotspot = SystemControl::QueryHotspotState();
-    SystemControl::RequestHotspotRefresh(m_hwnd, kMsgHotspotUpdated);
-    m_display = SystemControl::QueryDisplayState(m_monitor);
-    m_battery = SystemAudio::QueryBattery();
-    m_desktopIconsVisible = SystemControl::AreDesktopIconsVisible();
-    m_audioDevices = SystemAudio::EnumerateOutputDevices();
-    m_defaultAudioName.clear();
-    for (const auto& d : m_audioDevices) {
-        if (d.isDefault) {
-            m_defaultAudioName = d.name;
-            break;
-        }
+    if (m_mode == ControlPanelMode::Main) {
+        m_hotspot = SystemControl::QueryHotspotState();
+        SystemControl::RequestHotspotRefresh(m_hwnd, kMsgHotspotUpdated);
     }
-    if (m_defaultAudioName.empty() && !m_audioDevices.empty()) {
-        m_defaultAudioName = m_audioDevices.front().name;
-    }
-    SystemAudio::GetVolume(m_volume, m_muted);
     if (m_media) {
         m_media->RequestRefresh();
         m_mediaSnap = m_media->Snapshot();
+    }
+    RefreshLiveValuesAsync(false);
+}
+
+void ControlCenterWindow::RefreshLiveValuesAsync(bool forceWifiRefresh) {
+    if (!m_asyncRefresh || m_asyncRefresh->shuttingDown.load() || !m_hwnd) return;
+    if (forceWifiRefresh) {
+        ++m_wifiRevision;
+        m_forceWifiPending = true;
+    }
+    bool expected = false;
+    if (!m_asyncRefresh->busy.compare_exchange_strong(expected, true)) return;
+    forceWifiRefresh = m_mode != ControlPanelMode::NetSpeed && std::exchange(m_forceWifiPending, false);
+
+    auto state = m_asyncRefresh;
+    const HWND targetHwnd = m_hwnd;
+    const ControlPanelMode mode = m_mode;
+    const HMONITOR mon = m_monitor;
+    const int icoPx = std::clamp(static_cast<int>(std::lround(28.0f * m_dpiScale)), 28, 64);
+    std::unordered_set<std::wstring> existingIconPaths;
+    if (mode == ControlPanelMode::NetSpeed) {
+        for (const auto& [k, v] : m_netAppIcons) existingIconPaths.insert(k);
+    }
+
+    auto read = [state = std::move(state), targetHwnd, mode, mon, icoPx, forceWifiRefresh,
+                 wifiRevision = m_wifiRevision, existingIconPaths = std::move(existingIconPaths)]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        AsyncLiveBundle bundle{};
+        bundle.mode = mode;
+        bundle.wifiRevision = wifiRevision;
+
+        try {
+            if (mode == ControlPanelMode::NetSpeed) {
+                bundle.netUsage = SystemAudio::SampleAppNetworkUsage();
+                for (const auto& app : bundle.netUsage.apps) {
+                    if (!app.exePath.empty() && existingIconPaths.count(app.exePath) == 0 &&
+                        bundle.newIcons.find(app.exePath) == bundle.newIcons.end()) {
+                        bundle.newIcons[app.exePath] = IconExtractor::Extract(app.exePath, icoPx);
+                    }
+                }
+                bundle.hasNetUsage = true;
+                bundle.valid = true;
+            } else {
+                bundle.wifi = SystemControl::QueryWifiState(forceWifiRefresh);
+                bundle.display = SystemControl::QueryDisplayState(mon);
+                bundle.battery = SystemAudio::QueryBattery();
+                bundle.desktopIconsVisible = SystemControl::AreDesktopIconsVisible();
+                bundle.audioDevices = SystemAudio::EnumerateOutputDevices();
+                bundle.hasHardware = true;
+                bundle.valid = true;
+            }
+        } catch (...) {
+            // Keep last valid UI values; a waiting explicit request still needs a completion.
+            bundle.valid = false;
+        }
+
+        if (SUCCEEDED(hrCo)) CoUninitialize();
+
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->busy.store(false);
+        if (state->shuttingDown.load()) return;
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(targetHwnd, &pid) || pid != GetCurrentProcessId()) return;
+        if (bundle.valid) state->pending = std::move(bundle);
+        PostMessageW(targetHwnd, kMsgLiveValuesReady, 0, 0);
+    };
+    try {
+        std::thread(std::move(read)).detach();
+    } catch (const std::system_error&) {
+        m_asyncRefresh->busy.store(false);
+        m_forceWifiPending |= forceWifiRefresh;  // retry at the next refresh
     }
 }
 
@@ -235,10 +271,10 @@ void ControlCenterWindow::ConfigurePanelSizeAndPosition() {
             break;
     }
 
-    // iOS 26 / macOS Tahoe 通透液态玻璃：高饱和光学透射，极低浊度
-    const float tintAlpha =
-        (m_mode == ControlPanelMode::Main) ? (m_theme.dark ? 0.28f : 0.42f) : (m_theme.dark ? 0.36f : 0.52f);
-    m_glass.ConfigureCard(m_panelW, m_panelH, kShadowPad, 26.0f, m_dpiScale, m_theme, 34.0f, tintAlpha);
+    const auto area=panel_fit::Monitor(m_monitor).rcWork;
+    m_dpiScale=panel_fit::Scale(area,panel_fit::Dpi(m_monitor,m_dpiScale),{m_panelW,m_panelH,kShadowPad});
+    m_glass.ConfigureCard(m_panelW, m_panelH, kShadowPad, kPanelCorner, m_dpiScale, m_theme, 34.0f,
+                          LiquidGlass::ContentTint(m_theme.dark));
     m_headerFmt =
         m_glass.CreateTextFormat(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_bigPctFmt =
@@ -246,9 +282,9 @@ void ControlCenterWindow::ConfigurePanelSizeAndPosition() {
     m_titleFmt =
         m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_subFmt =
-        m_glass.CreateTextFormat(10.2f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_centerFmt =
-        m_glass.CreateTextFormat(10.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        m_glass.CreateTextFormat(11.6f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_rightFmt =
         m_glass.CreateTextFormat(11.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
     m_smallFmt =
@@ -281,25 +317,40 @@ void ControlCenterWindow::ConfigurePanelSizeAndPosition() {
     const int padPx = static_cast<int>(m_glass.ShadowPadPx());
     const int winW = m_glass.WindowWidthPx();
     const int winH = m_glass.WindowHeightPx();
-    const int minLeft = static_cast<int>(mi.rcMonitor.left) + 8 - padPx;
-    const int maxLeft = std::max(minLeft, static_cast<int>(mi.rcMonitor.right) - winW + padPx - 8);
+    const int gapPx = static_cast<int>(6.0f * m_dpiScale);
+    // Negative screen coordinates are normal on a monitor to the left or
+    // above the primary. Only the pair (-1,-1) denotes the keyboard shortcut.
+    const bool anchored=m_anchorScreenX!=-1 || m_anchorScreenY!=-1;
     int left = static_cast<int>(mi.rcMonitor.right) - winW + padPx - static_cast<int>(10.0f * m_dpiScale);
-    if (m_anchorScreenX >= 0) {
-        left = m_anchorScreenX - winW / 2;
-    }
-    left = std::clamp(left, minLeft, maxLeft);
-
-    const int minTop = static_cast<int>(mi.rcMonitor.top) - padPx;
-    const int maxTop = std::max(minTop, static_cast<int>(mi.rcMonitor.bottom) - winH + padPx);
     int top = static_cast<int>(mi.rcMonitor.top) + static_cast<int>(34.0f * m_dpiScale) - padPx;
-    top = std::clamp(top, minTop, maxTop);
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
+
+    // 模块5 #2：左/右停靠菜单栏弹出控制中心紧贴侧栏水平展开，绝不再飞回屏幕顶部或压盖侧栏！
+    if (m_barPosition == L"left" && anchored) {
+        left = m_anchorScreenX + gapPx - padPx;
+        top = (m_anchorScreenY != -1) ? (m_anchorScreenY - winH / 2) : top;
+    } else if (m_barPosition == L"right" && anchored) {
+        left = m_anchorScreenX - winW + padPx - gapPx;
+        top = (m_anchorScreenY != -1) ? (m_anchorScreenY - winH / 2) : top;
+    } else if (anchored) {
+        left = m_anchorScreenX - winW / 2;
+        if (m_anchorScreenY != -1) {
+            top = m_anchorScreenY + static_cast<int>(2.0f * m_dpiScale) - padPx;
+        }
+    }
+    const auto pos=panel_fit::Place(area,winW,winH,left,top);
+    SetWindowPos(m_hwnd, HWND_TOPMOST, pos.x, pos.y, winW, winH, SWP_SHOWWINDOW);
 }
 
 void ControlCenterWindow::ToggleMode(ControlPanelMode mode, HMONITOR monitor, float dpiScale,
-                                     const Theme& theme, const State& state, int anchorScreenX) {
-    if (m_visible && m_mode == mode && !m_drilledFromMain) {
+                                     const Theme& theme, const State& state, int anchorScreenX,
+                                     int anchorScreenY, const std::wstring& barPosition) {
+    // Item 10：面板已展开时再次点击对应顶部栏入口（含已钻取子面板后点击控制中心图标）直接关闭，不再无响应或重开
+    if (m_visible && (m_mode == mode || (mode == ControlPanelMode::Main && m_drilledFromMain))) {
         Hide();
+        return;
+    }
+    if (!m_visible && m_lastHideTickMs != 0 && m_lastHideMode == mode &&
+        (GetTickCount64() - m_lastHideTickMs) < 220) {
         return;
     }
     if (!m_hwnd) return;
@@ -307,23 +358,33 @@ void ControlCenterWindow::ToggleMode(ControlPanelMode mode, HMONITOR monitor, fl
     m_mode = mode;
     m_drilledFromMain = false;
     m_anchorScreenX = anchorScreenX;
+    m_anchorScreenY = anchorScreenY;
+    m_barPosition = (barPosition == L"left" || barPosition == L"right") ? barPosition : L"top";
     m_monitor = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    m_dpiScale = std::max(1.0f, dpiScale);
+    float targetDpiScale = std::max(1.0f, dpiScale);
+    UINT monDpiX = 96, monDpiY = 96;
+    if (m_monitor && SUCCEEDED(GetDpiForMonitor(m_monitor, MDT_EFFECTIVE_DPI, &monDpiX, &monDpiY)) && monDpiX > 0) {
+        targetDpiScale = std::max(1.0f, static_cast<float>(monDpiX) / 96.0f);
+    }
+    m_dpiScale = targetDpiScale;
     m_theme = theme;
     m_state = state;
     m_hoverZone = -1;
-    m_dragSlider = HitKind::None;
+    CancelInput();
     m_listScrollDip = 0.0f;
     m_statusHint.clear();
     m_enteringWifiPwd = false;
     m_pwdTargetSsid.clear();
-    m_pwdInput.clear();
+    ClearWifiPasswordBuffer();
 
-    RefreshLiveValues();
+    // 极速快读轻量本地状态首帧立即上屏，耗时的硬件/WLAN/CoreAudio 枚举完全交由后台线程无卡顿回填
+    m_battery = SystemAudio::QueryBattery();
+    SystemAudio::GetVolume(m_volume, m_muted);
     m_visible = true;
     ConfigurePanelSizeAndPosition();
     RebuildZones();
     Redraw();
+    RefreshLiveValues();
 
     SetForegroundWindow(m_hwnd);
     SetTimer(m_hwnd, kTimerRefresh, (mode == ControlPanelMode::NetSpeed) ? 1000 : 2200, nullptr);
@@ -332,10 +393,14 @@ void ControlCenterWindow::ToggleMode(ControlPanelMode mode, HMONITOR monitor, fl
 void ControlCenterWindow::Hide() {
     if (!m_visible) return;
     m_visible = false;
-    m_dragSlider = HitKind::None;
+    m_lastHideTickMs = GetTickCount64();
+    m_lastHideMode = m_mode;
+    CancelInput();
     m_enteringWifiPwd = false;
-    if (GetCapture() == m_hwnd) ReleaseCapture();
+    m_pwdTargetSsid.clear();
+    ClearWifiPasswordBuffer();
     KillTimer(m_hwnd, kTimerRefresh);
+    KillTimer(m_hwnd, kTimerAudioSwitchSync);
     ShowWindow(m_hwnd, SW_HIDE);
     ReleaseSurfaces();
 }
@@ -386,12 +451,11 @@ void ControlCenterWindow::SubmitWifiPassword() {
     const bool ok = SystemControl::ConnectWifiProfile(m_pwdTargetSsid, L"", m_pwdInput);
     m_statusHint = ok ? (L"正在连接 " + m_pwdTargetSsid + L"…") : L"连接请求失败，请检查密码";
     m_enteringWifiPwd = false;
-    m_pwdInput.clear();
-    SystemAudio::QueryNetworkStatus(true);
-    RefreshLiveValues();
+    ClearWifiPasswordBuffer();
     ConfigurePanelSizeAndPosition();
     RebuildZones();
     Redraw();
+    RefreshLiveValuesAsync(true);
     if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
 }
 
@@ -479,7 +543,8 @@ void ControlCenterWindow::RebuildZones() {
                 }
                 if (m_enteringWifiPwd) {
                     m_zones.push_back({HitKind::WifiPwdCancel, 0, {24.0f, y + 60.0f, 136.0f, 28.0f}});
-                    m_zones.push_back({HitKind::WifiPwdConnect, 0, {172.0f, y + 60.0f, 138.0f, 28.0f}});
+                    // 与绘制矩形 [172, m_panelW-24] 100% 像素对齐，消除右侧 14 DIP 点击死区
+                    m_zones.push_back({HitKind::WifiPwdConnect, 0, {172.0f, y + 60.0f, m_panelW - 196.0f, 28.0f}});
                     y += 104.0f;
                 }
                 y += 22.0f;
@@ -512,7 +577,7 @@ void ControlCenterWindow::RebuildZones() {
     } else if (m_mode == ControlPanelMode::Bluetooth) {
         m_zones.push_back({HitKind::SubRefresh, 0, {m_panelW - 92.0f, 14.0f, 26.0f, 24.0f}});
         m_zones.push_back({HitKind::SubMasterToggle, 0, {m_panelW - 58.0f, 15.0f, 42.0f, 22.0f}});
-        if (m_bt.radioOn && !m_bt.devices.empty()) {
+        if (bluetooth_snapshot::ShowDeviceList(m_bt) && !m_bt.devices.empty()) {
             const float listTop = 80.0f;
             const float listBot = m_panelH - 18.0f;
             float rowY = listTop - m_listScrollDip;
@@ -597,7 +662,7 @@ void ControlCenterWindow::Redraw() {
     const float s = m_dpiScale;
     const float wPx = m_glass.CardWidthPx();
     const float hPx = m_glass.CardHeightPx();
-    const float rPx = std::round(26.0f * s);
+    const float rPx = std::round(kPanelCorner * s);
 
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -616,50 +681,75 @@ void ControlCenterWindow::Redraw() {
 }
 
 void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
-    winrt::com_ptr<ID2D1SolidColorBrush> glassFill, glassHover, glassRim, specTop, accentB, amberB, pinkB,
-        greenB, textB, subB, whiteB, darkGlyphB, trackB, iconIdleBg;
+    winrt::com_ptr<ID2D1SolidColorBrush> glassHover, glassPress, accentB, accentPressB,
+        amberB, pinkB, greenB, textB, subB, whiteB, darkGlyphB, trackB, iconHoverBg;
+    // Item 16（参考图4）：深色模式用通透微白叠层，浅色模式改用高辨识度冷灰叠层与苹果蓝选中态，彻底消除“白底白按钮无区分”！
     ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.13f) : D2D1::ColorF(1, 1, 1, 0.42f), glassFill.put());
+        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.23f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.120f), glassHover.put());
     ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(1, 1, 1, 0.62f), glassHover.put());
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.26f) : D2D1::ColorF(1, 1, 1, 0.70f), glassRim.put());
-    ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, m_theme.dark ? 0.50f : 0.85f), specTop.put());
+        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.33f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.185f), glassPress.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.96f), accentB.put());
+    ctx->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.42f, 0.88f, 0.98f), accentPressB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 159 / 255.0f, 10 / 255.0f, 0.96f), amberB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(0.98f, 0.26f, 0.44f, 0.95f), pinkB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(48 / 255.0f, 209 / 255.0f, 88 / 255.0f, 0.96f), greenB.put());
     ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
     D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
-    sc.a *= 0.68f;
+    sc.a *= 0.76f;
     ctx->CreateSolidColorBrush(sc, subB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.98f), whiteB.put());
-    ctx->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.20f, 0.24f, 0.90f), darkGlyphB.put());
+    ctx->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.18f, 0.22f, 0.92f), darkGlyphB.put());
     ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(0, 0, 0, 0.28f) : D2D1::ColorF(0, 0, 0, 0.12f), trackB.put());
+        m_theme.dark ? D2D1::ColorF(0, 0, 0, 0.32f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.135f), trackB.put());
     ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.08f), iconIdleBg.put());
+        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.28f) : D2D1::ColorF(0.06f, 0.09f, 0.16f, 0.175f), iconHoverBg.put());
 
     auto isHovered = [&](HitKind k) {
         return m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
                m_zones[m_hoverZone].kind == k;
     };
+    auto isPressed = [&](HitKind k) {
+        return m_pressedZone >= 0 && static_cast<size_t>(m_pressedZone) < m_zones.size() &&
+               m_zones[m_pressedZone].kind == k;
+    };
+    winrt::com_ptr<ID2D1SolidColorBrush> groupB,edgeB;
+    ctx->CreateSolidColorBrush(m_theme.dark ? D2D1::ColorF(1,1,1,.082f)
+                                             : D2D1::ColorF(1,1,1,.63f),groupB.put());
+    ctx->CreateSolidColorBrush(m_theme.dark ? D2D1::ColorF(1,1,1,.115f)
+                                             : D2D1::ColorF(.06f,.13f,.24f,.075f),edgeB.put());
+    auto drawButton = [&](float x, float y, float w, float h, bool hov, bool prs, bool sel) {
+        const auto rc=D2D1::RectF(x*s,y*s,(x+w)*s,(y+h)*s);
+        const float radius=std::min(h*.5f,15.f)*s;
+        const auto shape=D2D1::RoundedRect(rc,radius,radius);
+        if(sel) LiquidGlass::DrawVibrantSelectionRow(ctx,rc,radius,false,s);
+        else {
+            ctx->FillRoundedRectangle(shape,groupB.get());
+            ctx->DrawRoundedRectangle(shape,edgeB.get(),std::max(1.f,s*.75f));
+        }
+        if(hov || prs) ctx->FillRoundedRectangle(shape,prs ? glassPress.get() : glassHover.get());
+    };
+    // Two peer groups, with no extra opaque plate behind the individual rows.
+    drawButton(12,12,160,146,false,false,false);
+    drawButton(182,12,154,146,false,false,false);
+    for(float y:{61.f,111.f}) ctx->DrawLine({56*s,y*s},{160*s,y*s},edgeB.get(),std::max(1.f,s*.65f));
 
-    // ---- 1. 左上三枚独立液态玻璃药丸胶囊（1:1 复刻图2左上角）----
+    // Connection toggles and their disclosure regions have separate hit targets.
     auto drawConnPill = [&](float yDip, bool active, const wchar_t* title, const std::wstring& sub,
-                            int iconType, bool hov) {
-        DrawLiquidCapsule(ctx, 14.0f * s, yDip * s, 158.0f * s, 44.0f * s, 22.0f * s,
-                          hov ? glassHover.get() : glassFill.get(), specTop.get(), glassRim.get(), s);
+                            int iconType, bool hovRow, bool prsRow, bool hovCircle, bool prsCircle) {
+        DrawRowFeedback(ctx, D2D1::RectF(55 * s, yDip * s, 172 * s, (yDip + 44) * s),
+                        hovRow, prsRow, m_theme.dark, s);
         const float cx = 36.0f * s;
         const float cy = (yDip + 22.0f) * s;
-        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 15.0f * s, 15.0f * s),
-                         active ? whiteB.get() : iconIdleBg.get());
-        ID2D1Brush* glyph = active ? accentB.get() : textB.get();
+        const float cr = (prsCircle ? 14.2f : 15.0f) * s;
+        LiquidGlass::DrawGlassOrb(ctx, cx, cy, cr, hovCircle, active, D2D1::ColorF(0x0878fc),
+                                  m_theme.dark, s, prsCircle);
+        ID2D1Brush* glyph = active ? whiteB.get() : textB.get();
         if (iconType == 0) {
             if (ResolveNetworkIconKind(m_wifi.hasAdapter) == NetworkIconKind::WiredNetwork) {
-                MacIcons::DrawEthernetNetwork(ctx, cx, cy, 14.5f * s, glyph, subB.get(), !m_wifi.ethernetConnected);
+                MacIcons::DrawEthernetNetwork(ctx, cx, cy, 14.5f * s, glyph, active ? whiteB.get() : subB.get(),
+                                              !m_wifi.ethernetConnected);
             } else {
-                MacIcons::DrawWifi(ctx, cx, cy, 14.5f * s, glyph, subB.get(),
+                MacIcons::DrawWifi(ctx, cx, cy, 14.5f * s, glyph, active ? whiteB.get() : subB.get(),
                                    m_wifi.connected ? SignalToBars(m_wifi.connectedSignal) : 3, !m_wifi.radioOn);
             }
         } else if (iconType == 1) {
@@ -669,37 +759,44 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         }
         if (m_titleFmt) {
             ctx->DrawTextW(title, static_cast<UINT32>(wcslen(title)), m_titleFmt.get(),
-                           D2D1::RectF(56.0f * s, (yDip + 5.0f) * s, 156.0f * s, (yDip + 23.0f) * s),
+                           D2D1::RectF(56.0f * s, (yDip + 5.0f) * s, 148.0f * s, (yDip + 23.0f) * s),
                            textB.get());
         }
         if (m_subFmt) {
             ctx->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), m_subFmt.get(),
-                           D2D1::RectF(56.0f * s, (yDip + 22.0f) * s, 156.0f * s, (yDip + 39.0f) * s),
+                           D2D1::RectF(56.0f * s, (yDip + 22.0f) * s, 148.0f * s, (yDip + 39.0f) * s),
                            subB.get());
+        }
+        if (iconType != 2) {
+            MacIcons::DrawChevron(ctx, 158.0f * s, (yDip + 22.0f) * s, 9.5f * s, subB.get(), true);
         }
     };
 
     if (ResolveNetworkIconKind(m_wifi.hasAdapter) == NetworkIconKind::WiredNetwork) {
         const std::wstring wiredSub =
             m_wifi.ethernetConnected ? (!m_wifi.ethernetName.empty() ? m_wifi.ethernetName : L"已连接") : L"未连接";
-        drawConnPill(14.0f, m_wifi.ethernetConnected, L"有线网络", wiredSub, 0, isHovered(HitKind::WifiOpenSub));
+        drawConnPill(14.0f, m_wifi.ethernetConnected, L"有线网络", wiredSub, 0,
+                     isHovered(HitKind::WifiOpenSub), isPressed(HitKind::WifiOpenSub), false, false);
     } else {
         drawConnPill(14.0f, m_wifi.radioOn, L"Wi-Fi",
                      m_wifi.connected ? m_wifi.connectedSsid : (m_wifi.radioOn ? L"未连接" : L"已关闭"), 0,
-                     isHovered(HitKind::WifiOpenSub));
+                     isHovered(HitKind::WifiOpenSub), isPressed(HitKind::WifiOpenSub),
+                     isHovered(HitKind::WifiToggleCircle), isPressed(HitKind::WifiToggleCircle));
     }
     drawConnPill(64.0f, m_bt.radioOn, L"蓝牙",
                  m_bt.radioOn ? (!m_bt.primaryConnectedName.empty() ? m_bt.primaryConnectedName : L"打开")
-                              : L"已关闭",
-                 1, isHovered(HitKind::BtOpenSub));
+                              : (m_bt.radioKnown ? (m_bt.hasAdapter ? L"已关闭" : L"未检测到适配器")
+                                                 : (m_bt.listState == BluetoothListState::Loading ? L"正在读取…" : L"状态未知")),
+                 1, isHovered(HitKind::BtOpenSub), isPressed(HitKind::BtOpenSub),
+                 isHovered(HitKind::BtToggleCircle), isPressed(HitKind::BtToggleCircle));
     drawConnPill(114.0f, m_state.nativeTaskbarHidden, L"原生任务栏",
-                 m_state.nativeTaskbarHidden ? L"已隐藏防唤起" : L"正在显示", 2,
-                 isHovered(HitKind::TaskbarRow));
+                 m_state.nativeTaskbarHidden ? L"已隐藏" : L"已显示", 2,
+                 isHovered(HitKind::TaskbarRow), isPressed(HitKind::TaskbarRow),
+                 isHovered(HitKind::TaskbarRow), isPressed(HitKind::TaskbarRow));
 
-    // ---- 2. 右上液态玻璃大号音乐方卡（1:1 复刻图2右上角）----
-    DrawLiquidCapsule(ctx, 180.0f * s, 14.0f * s, 154.0f * s, 144.0f * s, 24.0f * s,
-                      isHovered(HitKind::MediaOpenPlayer) ? glassHover.get() : glassFill.get(), specTop.get(),
-                      glassRim.get(), s);
+    // Music shares the same surface. Give only the player link hover feedback.
+    DrawRowFeedback(ctx, D2D1::RectF(184 * s, 18 * s, 334 * s, 109 * s),
+                    isHovered(HitKind::MediaOpenPlayer), isPressed(HitKind::MediaOpenPlayer), m_theme.dark, s);
     {
         const D2D1_RECT_F artRc = D2D1::RectF(194.0f * s, 26.0f * s, 232.0f * s, 64.0f * s);
         const D2D1_ROUNDED_RECT artRR = D2D1::RoundedRect(artRc, 9.0f * s, 9.0f * s);
@@ -734,13 +831,13 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         }
 
         const std::wstring mTitle =
-            (m_mediaSnap.hasSession && !m_mediaSnap.title.empty()) ? m_mediaSnap.title : L"点击调起播放器";
+            (m_mediaSnap.hasSession && !m_mediaSnap.title.empty()) ? m_mediaSnap.title : L"尚未播放";
         const std::wstring mSub =
             !m_mediaSnap.currentLyric.empty()
                 ? m_mediaSnap.currentLyric
                 : (m_mediaSnap.hasSession
                        ? (!m_mediaSnap.artist.empty() ? m_mediaSnap.artist : m_mediaSnap.sourceApp)
-                       : L"支持网易云实时同步歌词");
+                       : L"打开播放器");
         if (m_titleFmt) {
             ctx->DrawTextW(mTitle.c_str(), static_cast<UINT32>(mTitle.size()), m_titleFmt.get(),
                            D2D1::RectF(194.0f * s, 70.0f * s, 322.0f * s, 90.0f * s), textB.get());
@@ -754,8 +851,12 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         auto drawMediaBtn = [&](HitKind hk, float cxDip) {
             const float cx = cxDip * s;
             const float cy = 133.0f * s;
-            if (isHovered(hk)) {
-                ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 14.0f * s, 14.0f * s), glassHover.get());
+            const bool hov = isHovered(hk);
+            const bool prs = isPressed(hk);
+            if (hov || prs) {
+                ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), (prs ? 13.2f : 14.0f) * s,
+                                               (prs ? 13.2f : 14.0f) * s),
+                                 prs ? glassPress.get() : glassHover.get());
             }
             if (hk == HitKind::MediaPrev) MacIcons::DrawMediaPrev(ctx, cx, cy, 13.5f * s, textB.get());
             else if (hk == HitKind::MediaNext) MacIcons::DrawMediaNext(ctx, cx, cy, 13.5f * s, textB.get());
@@ -767,34 +868,33 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         drawMediaBtn(HitKind::MediaNext, 302.0f);
     }
 
-    // ---- 3. 中上行：台前调度胶囊 + 窗口红黄绿水晶钮 + 桌面图标水晶钮 ----
-    DrawLiquidCapsule(ctx, 14.0f * s, 168.0f * s, 158.0f * s, 52.0f * s, 26.0f * s,
-                      m_state.stageManagerEnabled
-                          ? whiteB.get()
-                          : (isHovered(HitKind::StageTile) ? glassHover.get() : glassFill.get()),
-                      specTop.get(), glassRim.get(), s);
-    MacIcons::DrawStageManager(ctx, 40.0f * s, 194.0f * s, 17.5f * s,
-                               m_state.stageManagerEnabled ? accentB.get() : textB.get());
-    if (m_titleFmt) {
-        ctx->DrawTextW(L"台前调度", 4, m_titleFmt.get(),
-                       D2D1::RectF(62.0f * s, 175.0f * s, 162.0f * s, 195.0f * s),
-                       m_state.stageManagerEnabled ? darkGlyphB.get() : textB.get());
-    }
-    if (m_subFmt) {
-        const wchar_t* ss = m_state.stageManagerEnabled ? L"3D 舞台已开启" : L"点击开启";
-        ctx->DrawTextW(ss, static_cast<UINT32>(wcslen(ss)), m_subFmt.get(),
-                       D2D1::RectF(62.0f * s, 194.0f * s, 162.0f * s, 212.0f * s),
-                       m_state.stageManagerEnabled ? darkGlyphB.get() : subB.get());
+    // ---- 3. 中上行：台前调度胶囊 + 桌面收纳胶囊 + 桌面图标胶囊（选中态统一采用高对比苹果蓝 + 亮白前景）----
+    {
+        const bool sel = m_state.stageManagerEnabled;
+        const bool hov = isHovered(HitKind::StageTile);
+        const bool prs = isPressed(HitKind::StageTile);
+        drawButton(14, 168, 158, 52, hov, prs, sel);
+        MacIcons::DrawStageManager(ctx, 40.0f * s, 194.0f * s, 17.5f * s, sel ? whiteB.get() : textB.get());
+        if (m_titleFmt) {
+            ctx->DrawTextW(L"台前调度", 4, m_titleFmt.get(),
+                           D2D1::RectF(62.0f * s, 175.0f * s, 162.0f * s, 195.0f * s),
+                           sel ? whiteB.get() : textB.get());
+        }
+        if (m_subFmt) {
+            const wchar_t* ss = sel ? L"已开启" : L"已关闭";
+            ctx->DrawTextW(ss, static_cast<UINT32>(wcslen(ss)), m_subFmt.get(),
+                           D2D1::RectF(62.0f * s, 194.0f * s, 162.0f * s, 212.0f * s),
+                           sel ? whiteB.get() : subB.get());
+        }
     }
 
     // 桌面文件夹收纳框开关胶囊圆钮
-    DrawLiquidCapsule(ctx, 184.0f * s, 168.0f * s, 70.0f * s, 52.0f * s, 24.0f * s,
-                      m_state.desktopBoxesEnabled
-                          ? whiteB.get()
-                          : (isHovered(HitKind::DesktopBoxesOrb) ? glassHover.get() : glassFill.get()),
-                      specTop.get(), glassRim.get(), s);
     {
-        ID2D1Brush* fgB = m_state.desktopBoxesEnabled ? accentB.get() : textB.get();
+        const bool sel = m_state.desktopBoxesEnabled;
+        const bool hov = isHovered(HitKind::DesktopBoxesOrb);
+        const bool prs = isPressed(HitKind::DesktopBoxesOrb);
+        drawButton(184, 168, 70, 52, hov, prs, sel);
+        ID2D1Brush* fgB = sel ? whiteB.get() : textB.get();
         const D2D1_ROUNDED_RECT folderRR =
             D2D1::RoundedRect(D2D1::RectF(210.5f * s, 178.5f * s, 227.5f * s, 191.5f * s), 2.8f * s, 2.8f * s);
         ctx->DrawRoundedRectangle(folderRR, fgB, 1.4f * s);
@@ -804,23 +904,23 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         if (m_centerFmt) {
             ctx->DrawTextW(L"桌面收纳", 4, m_centerFmt.get(),
                            D2D1::RectF(184.0f * s, 196.0f * s, 254.0f * s, 216.0f * s),
-                           m_state.desktopBoxesEnabled ? darkGlyphB.get() : textB.get());
+                           sel ? whiteB.get() : textB.get());
         }
     }
 
     // 纯净桌面图标隐藏钮
-    DrawLiquidCapsule(ctx, 264.0f * s, 168.0f * s, 70.0f * s, 52.0f * s, 24.0f * s,
-                      !m_desktopIconsVisible
-                          ? whiteB.get()
-                          : (isHovered(HitKind::DesktopIconsOrb) ? glassHover.get() : glassFill.get()),
-                      specTop.get(), glassRim.get(), s);
-    MacIcons::DrawDisplay(ctx, 299.0f * s, 184.0f * s, 14.5f * s,
-                          !m_desktopIconsVisible ? accentB.get() : textB.get());
-    if (m_centerFmt) {
-        const wchar_t* dlbl = m_desktopIconsVisible ? L"桌面图标" : L"纯净桌面";
-        ctx->DrawTextW(dlbl, static_cast<UINT32>(wcslen(dlbl)), m_centerFmt.get(),
-                       D2D1::RectF(264.0f * s, 196.0f * s, 334.0f * s, 216.0f * s),
-                       !m_desktopIconsVisible ? darkGlyphB.get() : textB.get());
+    {
+        const bool sel = !m_desktopIconsVisible;
+        const bool hov = isHovered(HitKind::DesktopIconsOrb);
+        const bool prs = isPressed(HitKind::DesktopIconsOrb);
+        drawButton(264, 168, 70, 52, hov, prs, sel);
+        MacIcons::DrawDisplay(ctx, 299.0f * s, 184.0f * s, 14.5f * s, sel ? whiteB.get() : textB.get());
+        if (m_centerFmt) {
+            const wchar_t* dlbl = m_desktopIconsVisible ? L"桌面图标" : L"纯净桌面";
+            ctx->DrawTextW(dlbl, static_cast<UINT32>(wcslen(dlbl)), m_centerFmt.get(),
+                           D2D1::RectF(264.0f * s, 196.0f * s, 334.0f * s, 216.0f * s),
+                           sel ? whiteB.get() : textB.get());
+        }
     }
 
     // ---- 4. 中下行：5 枚液态水晶圆球按钮（电脑热点 / 深色 / 夜览 / 自动隐藏 / 小组件）----
@@ -831,7 +931,7 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
         const float cx = (xDip + orbW * 0.5f) * s;
         const float cy = 251.0f * s;
         const float rad = 18.5f * s;
-        LiquidGlass::DrawGlassOrb(ctx, cx, cy, rad, isHovered(hk), active, activeCol, m_theme.dark, s);
+        LiquidGlass::DrawGlassOrb(ctx, cx, cy, rad, isHovered(hk), active, activeCol, m_theme.dark, s, isPressed(hk));
 
         ID2D1Brush* gb = active ? whiteB.get() : textB.get();
         if (idx == 0) MacIcons::DrawPersonalHotspot(ctx, cx, cy, 15.5f * s, gb);
@@ -852,7 +952,7 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
             : (m_hotspot.enabled
                    ? (m_hotspot.clientCount > 0 ? (L"热点·" + std::to_wstring(m_hotspot.clientCount))
                                                 : std::wstring(L"热点已开"))
-                   : std::wstring(L"电脑热点"));
+                   : std::wstring(L"移动热点"));
     drawCrystalOrb(0, HitKind::HotspotTile, m_hotspot.enabled || m_hotspot.transitioning,
                    m_hotspot.transitioning ? D2D1::ColorF(1.0f, 159 / 255.0f, 10 / 255.0f, 0.96f)
                                            : D2D1::ColorF(48 / 255.0f, 209 / 255.0f, 88 / 255.0f, 0.96f),
@@ -866,14 +966,18 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
     drawCrystalOrb(4, HitKind::WidgetsOrb, m_state.desktopWidgetsEnabled,
                    D2D1::ColorF(48 / 255.0f, 209 / 255.0f, 88 / 255.0f, 0.96f), L"小组件");
 
-    // ---- 5. 声音液态玻璃胶囊（图2倒数第二条，支持直接点击切换耳机/音响输出设备！）----
+    // Audio and display are full-width controls below the five quick toggles.
+    drawButton(12,302,324,64,false,false,false);
+    drawButton(12,374,324,m_display.hardwareBrightnessSupported ? 62.f : 48.f,false,false,false);
+    // ---- 5. 声音 ----
     const float volY = 304.0f;
-    DrawLiquidCapsule(ctx, 14.0f * s, volY * s, 320.0f * s, 60.0f * s, 22.0f * s,
-                      isHovered(HitKind::SoundOpenSub) ? glassHover.get() : glassFill.get(),
-                      specTop.get(), glassRim.get(), s);
+    const bool volSubHov = isHovered(HitKind::SoundOpenSub);
+    const bool volSubPrs = isPressed(HitKind::SoundOpenSub);
+    DrawRowFeedback(ctx, D2D1::RectF(14 * s, volY * s, 334 * s, (volY + 28) * s),
+                    volSubHov, volSubPrs, m_theme.dark, s);
     if (m_titleFmt) {
         const std::wstring soundHdr =
-            m_defaultAudioName.empty() ? L"声音" : (L"声音 · " + m_defaultAudioName);
+            m_defaultAudioName.empty() ? L"声音" : (L"声音　" + m_defaultAudioName);
         ctx->DrawTextW(soundHdr.c_str(), static_cast<UINT32>(soundHdr.size()), m_titleFmt.get(),
                        D2D1::RectF(28.0f * s, (volY + 6.0f) * s, 204.0f * s, (volY + 25.0f) * s), textB.get(),
                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -885,17 +989,20 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
                      : (std::to_wstring(static_cast<int>(std::lround(m_volume * 100.0f))) + L"%"));
         ctx->DrawTextW(vtxt.c_str(), static_cast<UINT32>(vtxt.size()), m_rightFmt.get(),
                        D2D1::RectF(210.0f * s, (volY + 6.0f) * s, 304.0f * s, (volY + 25.0f) * s),
-                       isHovered(HitKind::SoundOpenSub) ? textB.get() : subB.get());
+                       volSubHov ? textB.get() : subB.get());
     }
     MacIcons::DrawChevron(ctx, 316.0f * s, (volY + 15.0f) * s, 10.5f * s,
-                          isHovered(HitKind::SoundOpenSub) ? textB.get() : subB.get(), true);
+                          volSubHov ? textB.get() : subB.get(), true);
     // 独立静音圆钮 + 音量滑块轨道（UX-17：视觉图标与点击区域 100% 物理分离）
     {
         const float muteCx = 37.0f * s;
         const float muteCy = (volY + 39.0f) * s;
-        const float muteR = 11.0f * s;
+        const bool muteHov = isHovered(HitKind::VolumeMute);
+        const bool mutePrs = isPressed(HitKind::VolumeMute);
+        const float muteR = (mutePrs ? 10.2f : 11.0f) * s;
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(muteCx, muteCy), muteR, muteR),
-                         m_muted ? accentB.get() : (isHovered(HitKind::VolumeMute) ? glassHover.get() : trackB.get()));
+                         m_muted ? (mutePrs ? accentPressB.get() : accentB.get())
+                                 : (mutePrs ? glassPress.get() : (muteHov ? iconHoverBg.get() : trackB.get())));
         MacIcons::DrawSpeaker(ctx, muteCx, muteCy, 13.0f * s,
                               m_muted ? whiteB.get() : textB.get(),
                               m_muted ? whiteB.get() : textB.get(),
@@ -903,16 +1010,17 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
     }
     DrawLiquidSliderTrack(ctx, m_activeVolTrack.x * s, m_activeVolTrack.y * s, m_activeVolTrack.w * s,
                           m_activeVolTrack.h * s, m_muted ? 0.0f : m_volume, trackB.get(), whiteB.get(),
-                          glassRim.get(), darkGlyphB.get(), false, m_muted, s, false);
+                          darkGlyphB.get(), false, m_muted, s, false, m_theme.dark,
+                          isHovered(HitKind::VolumeSlider), m_dragSlider == HitKind::VolumeSlider);
 
-    // ---- 6. 显示器液态玻璃胶囊（图2底部胶囊，硬件支持亮度时渲染真实滑块，绝无无效假进度条）----
+    // ---- 6. 显示器 ----
     const float dispY = 374.0f;
     const float dispH = m_display.hardwareBrightnessSupported ? 62.0f : 48.0f;
-    DrawLiquidCapsule(ctx, 14.0f * s, dispY * s, 320.0f * s, dispH * s, 22.0f * s,
-                      (!m_display.hardwareBrightnessSupported && isHovered(HitKind::DisplayOpenSub))
-                          ? glassHover.get()
-                          : glassFill.get(),
-                      specTop.get(), glassRim.get(), s);
+    const bool dispHov = isHovered(HitKind::DisplayOpenSub);
+    const bool dispPrs = isPressed(HitKind::DisplayOpenSub);
+    DrawRowFeedback(ctx, D2D1::RectF(14 * s, dispY * s, 334 * s,
+                    (dispY + (m_display.hardwareBrightnessSupported ? 28.0f : dispH)) * s),
+                    dispHov, dispPrs, m_theme.dark, s);
     if (m_display.hardwareBrightnessSupported) {
         if (m_titleFmt) {
             ctx->DrawTextW(L"显示器", 3, m_titleFmt.get(),
@@ -924,29 +1032,32 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
                 std::to_wstring(static_cast<int>(std::lround(m_display.brightness * 100.0f))) + L"%";
             ctx->DrawTextW(pct.c_str(), static_cast<UINT32>(pct.size()), m_rightFmt.get(),
                            D2D1::RectF(210.0f * s, (dispY + 6.0f) * s, 304.0f * s, (dispY + 25.0f) * s),
-                           subB.get());
+                           dispHov ? textB.get() : subB.get());
         }
-        MacIcons::DrawChevron(ctx, 316.0f * s, (dispY + 15.0f) * s, 10.5f * s, subB.get(), true);
+        MacIcons::DrawChevron(ctx, 316.0f * s, (dispY + 15.0f) * s, 10.5f * s,
+                              dispHov ? textB.get() : subB.get(), true);
         DrawLiquidSliderTrack(ctx, m_activeBriTrack.x * s, m_activeBriTrack.y * s, m_activeBriTrack.w * s,
                               m_activeBriTrack.h * s, m_display.brightness, trackB.get(), whiteB.get(),
-                              glassRim.get(), darkGlyphB.get(), true, false, s);
+                              darkGlyphB.get(), true, false, s, true, m_theme.dark,
+                              isHovered(HitKind::BrightnessSlider), m_dragSlider == HitKind::BrightnessSlider);
     } else {
         MacIcons::DrawDisplay(ctx, 38.0f * s, (dispY + dispH * 0.5f) * s, 16.0f * s, textB.get());
         if (m_titleFmt) {
             wchar_t dsub[80]{};
-            swprintf_s(dsub, L"显示器 · %d×%d %dHz", m_display.currentWidth, m_display.currentHeight,
+            swprintf_s(dsub, L"显示器　%d × %d　%d Hz", m_display.currentWidth, m_display.currentHeight,
                        m_display.currentHz);
             ctx->DrawTextW(dsub, static_cast<UINT32>(wcslen(dsub)), m_titleFmt.get(),
                            D2D1::RectF(58.0f * s, dispY * s, 302.0f * s, (dispY + dispH) * s), textB.get());
         }
-        MacIcons::DrawChevron(ctx, 316.0f * s, (dispY + dispH * 0.5f) * s, 11.0f * s, subB.get(), true);
+        MacIcons::DrawChevron(ctx, 316.0f * s, (dispY + dispH * 0.5f) * s, 11.0f * s,
+                              dispHov ? textB.get() : subB.get(), true);
     }
 
-    // ---- 7. 底部「编辑控制」液态胶囊（对应图2「编辑控制」）----
+    // ---- 7. 底部「编辑控制」液态胶囊 ----
     const float editY = dispY + dispH + 10.0f;
-    DrawLiquidCapsule(ctx, 114.0f * s, editY * s, 120.0f * s, 28.0f * s, 14.0f * s,
-                      isHovered(HitKind::EditControlsBtn) ? glassHover.get() : glassFill.get(), specTop.get(),
-                      glassRim.get(), s);
+    const bool editHov = isHovered(HitKind::EditControlsBtn);
+    const bool editPrs = isPressed(HitKind::EditControlsBtn);
+    drawButton(114, editY, 120, 28, editHov, editPrs, false);
     if (m_centerFmt) {
         ctx->DrawTextW(L"编辑控制…", 5, m_centerFmt.get(),
                        D2D1::RectF(114.0f * s, editY * s, 234.0f * s, (editY + 28.0f) * s), textB.get());
@@ -954,12 +1065,8 @@ void ControlCenterWindow::DrawMainView(ID2D1DeviceContext* ctx, float s) {
 }
 
 void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
-    winrt::com_ptr<ID2D1SolidColorBrush> cardBg, cardHover, sepB, greenB, accentB, amberB, amberTextB, redB,
-        whiteB, textB, subB, trackB;
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.11f) : D2D1::ColorF(1, 1, 1, 0.45f), cardBg.put());
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(1, 1, 1, 0.62f), cardHover.put());
+    winrt::com_ptr<ID2D1SolidColorBrush> sepB, greenB, accentB, amberB, amberTextB, redB,
+        textB, subB, trackB;
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.09f), sepB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(48 / 255.0f, 209 / 255.0f, 88 / 255.0f, 0.96f), greenB.put());
@@ -970,7 +1077,6 @@ void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
                      : D2D1::ColorF(0xB2 / 255.0f, 0x6A / 255.0f, 0.0f, 1.0f),
         amberTextB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.96f), redB.put());
-    ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), whiteB.put());
     ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
     D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
     sc.a *= 0.66f;
@@ -993,10 +1099,6 @@ void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
                   sepB.get(), std::max(1.0f, 1.0f * s));
 
     // 主电量与预计充满所需时间卡片
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, 58.0f * s, (m_panelW - 14.0f) * s, 194.0f * s), 16.0f * s,
-                          16.0f * s),
-        cardBg.get());
 
     const std::wstring pctStr = std::to_wstring(m_battery.percent) + L"%";
     if (m_bigPctFmt) {
@@ -1045,10 +1147,8 @@ void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
     // 省电模式一键切换卡片（与 Windows 系统节电/最佳能效及桌面电池小组件实时双向同步）
     const bool psHov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
                         m_zones[m_hoverZone].kind == HitKind::BatteryPowerSaverToggle);
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, 204.0f * s, (m_panelW - 14.0f) * s, 256.0f * s), 14.0f * s,
-                          14.0f * s),
-        psHov ? cardHover.get() : cardBg.get());
+    DrawRowFeedback(ctx, D2D1::RectF(14 * s, 204 * s, (m_panelW - 14) * s, 256 * s),
+                    psHov, false, m_theme.dark, s);
     if (m_titleFmt) {
         ctx->DrawTextW(L"省电模式", 4, m_titleFmt.get(),
                        D2D1::RectF(26.0f * s, 211.0f * s, (m_panelW - 80.0f) * s, 231.0f * s), textB.get());
@@ -1061,12 +1161,12 @@ void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
                        m_battery.powerSaver ? amberTextB.get() : subB.get());
     }
     DrawMacSwitch(ctx, (m_panelW - 64.0f) * s, 219.0f * s, 42.0f * s, 22.0f * s, m_battery.powerSaver,
-                  amberB.get(), trackB.get(), whiteB.get(), m_theme.dark);
+                  amberB.get(), m_theme.dark);
 
     // 底部按钮
     const D2D1_RECT_F bRc =
         D2D1::RectF(14.0f * s, 264.0f * s, (m_panelW - 14.0f) * s, 298.0f * s);
-    ctx->FillRoundedRectangle(D2D1::RoundedRect(bRc, 10.0f * s, 10.0f * s), cardHover.get());
+    LiquidGlass::DrawGlassPill(ctx, bRc, 17 * s, false, false, {}, m_theme.dark, s);
     if (m_centerFmt) {
         const wchar_t* bt = L"添加桌面「电池」小组件或管理设置…";
         ctx->DrawTextW(bt, static_cast<UINT32>(wcslen(bt)), m_centerFmt.get(), bRc, textB.get());
@@ -1074,10 +1174,8 @@ void ControlCenterWindow::DrawBatteryView(ID2D1DeviceContext* ctx, float s) {
 }
 
 void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
-    winrt::com_ptr<ID2D1SolidColorBrush> cardBg, cardHover, sepB, accentB, textB, subB, whiteB, trackB,
+    winrt::com_ptr<ID2D1SolidColorBrush> cardHover, sepB, accentB, textB, subB, whiteB, trackB,
         iconIdleBg;
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.095f) : D2D1::ColorF(0, 0, 0, 0.055f), cardBg.put());
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.105f), cardHover.put());
     ctx->CreateSolidColorBrush(
@@ -1108,10 +1206,6 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
         ctx->DrawLine(D2D1::Point2F(14.0f * s, 48.0f * s), D2D1::Point2F((m_panelW - 14.0f) * s, 48.0f * s),
                       sepB.get(), std::max(1.0f, 1.0f * s));
         const float y = 58.0f;
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 126.0f) * s),
-                              16.0f * s, 16.0f * s),
-            cardBg.get());
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(m_panelW * 0.5f * s, (y + 38.0f) * s), 20.0f * s, 20.0f * s),
                          m_wifi.ethernetConnected ? accentB.get() : iconIdleBg.get());
         MacIcons::DrawEthernetNetwork(ctx, m_panelW * 0.5f * s, (y + 38.0f) * s, 20.0f * s,
@@ -1120,14 +1214,15 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
         if (m_centerFmt) {
             const std::wstring name =
                 !m_wifi.ethernetName.empty() ? m_wifi.ethernetName : L"有线以太网";
-            const std::wstring line1 = m_wifi.ethernetConnected ? (name + L" · 已联网") : L"未检测到网络连接";
+            const std::wstring line1 = m_wifi.ethernetConnected
+                ? name + L" · " + network_route::WiredStatus(m_wifi.ethernetAccess) : L"未检测到有线连接";
             ctx->DrawTextW(line1.c_str(), static_cast<UINT32>(line1.size()), m_centerFmt.get(),
                            D2D1::RectF(20.0f * s, (y + 68.0f) * s, (m_panelW - 20.0f) * s, (y + 92.0f) * s),
                            textB.get());
         }
         if (m_subFmt) {
             const wchar_t* desc = m_wifi.ethernetConnected
-                                      ? L"本机未配备 Wi-Fi 无线网卡，当前通过有线网络正常联网"
+                                      ? L"本机未配备 Wi-Fi 无线网卡，当前有线链路已连接"
                                       : L"本机未配备 Wi-Fi 无线网卡，请检查网线或网络适配器状态";
             ctx->DrawTextW(desc, static_cast<UINT32>(wcslen(desc)), m_subFmt.get(),
                            D2D1::RectF(24.0f * s, (y + 94.0f) * s, (m_panelW - 24.0f) * s, (y + 118.0f) * s),
@@ -1142,16 +1237,12 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
     }
     MacIcons::DrawRefresh(ctx, (m_panelW - 79.0f) * s, 26.0f * s, 14.5f * s, subB.get());
     DrawMacSwitch(ctx, (m_panelW - 58.0f) * s, 15.0f * s, 42.0f * s, 22.0f * s, m_wifi.radioOn,
-                  accentB.get(), trackB.get(), whiteB.get(), m_theme.dark);
+                  accentB.get(), m_theme.dark);
     ctx->DrawLine(D2D1::Point2F(14.0f * s, 48.0f * s), D2D1::Point2F((m_panelW - 14.0f) * s, 48.0f * s),
                   sepB.get(), std::max(1.0f, 1.0f * s));
 
     float y = 56.0f;
     if (!m_wifi.radioOn) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 110.0f) * s),
-                              14.0f * s, 14.0f * s),
-            cardBg.get());
         MacIcons::DrawWifi(ctx, m_panelW * 0.5f * s, (y + 38.0f) * s, 26.0f * s, subB.get(), trackB.get(), 0,
                            true);
         if (m_centerFmt) {
@@ -1164,10 +1255,6 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
     }
 
     if (m_wifi.connected) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 52.0f) * s),
-                              12.0f * s, 12.0f * s),
-            cardBg.get());
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(38.0f * s, (y + 26.0f) * s), 13.5f * s, 13.5f * s),
                          accentB.get());
         MacIcons::DrawWifi(ctx, 38.0f * s, (y + 26.0f) * s, 14.5f * s, whiteB.get(), subB.get(),
@@ -1195,10 +1282,6 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
     }
 
     if (m_enteringWifiPwd) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 96.0f) * s),
-                              12.0f * s, 12.0f * s),
-            cardBg.get());
         if (m_titleFmt) {
             const std::wstring pt = L"输入「" + m_pwdTargetSsid + L"」密码";
             ctx->DrawTextW(pt.c_str(), static_cast<UINT32>(pt.size()), m_titleFmt.get(),
@@ -1245,10 +1328,6 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
         }
     }
     if (m_wifi.locationPermissionDenied && !hasOtherNetworks) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 100.0f) * s),
-                              12.0f * s, 12.0f * s),
-            cardBg.get());
         if (m_subFmt) {
             const wchar_t* locMsg = L"Windows 11 需要开启「位置服务」权限才允许扫描附近 Wi-Fi 列表";
             ctx->DrawTextW(locMsg, static_cast<UINT32>(wcslen(locMsg)), m_subFmt.get(),
@@ -1277,8 +1356,7 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
             }
             const D2D1_RECT_F rr =
                 D2D1::RectF(14.0f * s, rowY * s, (m_panelW - 14.0f) * s, (rowY + 36.0f) * s);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(rr, 9.0f * s, 9.0f * s),
-                                      hov ? cardHover.get() : cardBg.get());
+            DrawRowFeedback(ctx, rr, hov, false, m_theme.dark, s);
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(34.0f * s, (rowY + 18.0f) * s), 11.5f * s,
                                            11.5f * s),
                              iconIdleBg.get());
@@ -1313,11 +1391,7 @@ void ControlCenterWindow::DrawWifiView(ID2D1DeviceContext* ctx, float s) {
 }
 
 void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
-    winrt::com_ptr<ID2D1SolidColorBrush> cardBg, cardHover, sepB, accentB, textB, subB, whiteB, trackB, iconIdleBg;
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.095f) : D2D1::ColorF(0, 0, 0, 0.055f), cardBg.put());
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.105f), cardHover.put());
+    winrt::com_ptr<ID2D1SolidColorBrush> sepB, accentB, textB, subB, whiteB, iconIdleBg;
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.09f), sepB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.96f), accentB.put());
@@ -1326,8 +1400,6 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
     sc.a *= 0.62f;
     ctx->CreateSolidColorBrush(sc, subB.put());
     ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.98f), whiteB.put());
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.16f), trackB.put());
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.09f), iconIdleBg.put());
 
@@ -1341,20 +1413,15 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
                        D2D1::RectF(titleX * s, 13.0f * s, 220.0f * s, 39.0f * s), textB.get());
     }
     MacIcons::DrawRefresh(ctx, (m_panelW - 79.0f) * s, 26.0f * s, 14.5f * s, subB.get());
-    DrawMacSwitch(ctx, (m_panelW - 58.0f) * s, 15.0f * s, 42.0f * s, 22.0f * s, m_bt.radioOn, accentB.get(),
-                  trackB.get(), whiteB.get(), m_theme.dark);
+    DrawMacSwitch(ctx, (m_panelW - 58.0f) * s, 15.0f * s, 42.0f * s, 22.0f * s, m_bt.radioOn, accentB.get(), m_theme.dark);
     ctx->DrawLine(D2D1::Point2F(14.0f * s, 48.0f * s), D2D1::Point2F((m_panelW - 14.0f) * s, 48.0f * s),
                   sepB.get(), std::max(1.0f, 1.0f * s));
 
     float y = 58.0f;
-    if (!m_bt.radioOn) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 110.0f) * s),
-                              14.0f * s, 14.0f * s),
-            cardBg.get());
+    if (!bluetooth_snapshot::ShowDeviceList(m_bt)) {
         MacIcons::DrawBluetooth(ctx, m_panelW * 0.5f * s, (y + 38.0f) * s, 26.0f * s, subB.get(), true);
         if (m_centerFmt) {
-            const wchar_t* off = L"蓝牙已关闭 · 点击右上角开关开启";
+            const wchar_t* off = bluetooth_snapshot::PanelText(m_bt);
             ctx->DrawTextW(off, static_cast<UINT32>(wcslen(off)), m_centerFmt.get(),
                            D2D1::RectF(20.0f * s, (y + 68.0f) * s, (m_panelW - 20.0f) * s, (y + 92.0f) * s),
                            subB.get());
@@ -1363,20 +1430,17 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
     }
 
     if (m_smallFmt) {
-        const std::wstring hdr =
-            L"我的设备（" + std::to_wstring(m_bt.devices.size()) + L" 台已配对）";
+        const std::wstring hdr = m_bt.listState == BluetoothListState::Ready
+            ? L"我的设备（" + std::to_wstring(m_bt.devices.size()) + L" 台已配对）"
+            : m_bt.listState == BluetoothListState::Partial ? L"我的设备（列表可能不完整）" : L"我的设备";
         ctx->DrawTextW(hdr.c_str(), static_cast<UINT32>(hdr.size()), m_smallFmt.get(),
                        D2D1::RectF(18.0f * s, y * s, (m_panelW - 18.0f) * s, (y + 18.0f) * s), subB.get());
     }
     y += 22.0f;
 
     if (m_bt.devices.empty()) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 90.0f) * s),
-                              12.0f * s, 12.0f * s),
-            cardBg.get());
         if (m_centerFmt) {
-            const wchar_t* em = L"暂无已配对的蓝牙设备";
+            const wchar_t* em = bluetooth_snapshot::PanelText(m_bt);
             ctx->DrawTextW(em, static_cast<UINT32>(wcslen(em)), m_centerFmt.get(),
                            D2D1::RectF(20.0f * s, (y + 32.0f) * s, (m_panelW - 20.0f) * s, (y + 58.0f) * s),
                            subB.get());
@@ -1394,10 +1458,8 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
             const bool hov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
                               m_zones[m_hoverZone].kind == HitKind::BluetoothDeviceRow &&
                               m_zones[m_hoverZone].index == static_cast<int>(i));
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(14.0f * s, rowY * s, (m_panelW - 14.0f) * s, (rowY + 44.0f) * s),
-                                  10.0f * s, 10.0f * s),
-                hov ? cardHover.get() : cardBg.get());
+            DrawRowFeedback(ctx, D2D1::RectF(14 * s, rowY * s, (m_panelW - 14) * s, (rowY + 44) * s),
+                            hov, false, m_theme.dark, s);
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(36.0f * s, (rowY + 22.0f) * s), 13.0f * s,
                                            13.0f * s),
                              d.connected ? accentB.get() : iconIdleBg.get());
@@ -1410,7 +1472,7 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
                                textB.get());
             }
             if (m_subFmt) {
-                const wchar_t* st =
+                const wchar_t* st = d.cached ? L"上次列表 · 点击打开系统蓝牙设置" :
                     d.connected ? L"已连接 · 点击打开系统蓝牙设置" : L"已配对 · 点击打开系统蓝牙连接设置";
                 ctx->DrawTextW(st, static_cast<UINT32>(wcslen(st)), m_subFmt.get(),
                                D2D1::RectF(56.0f * s, (rowY + 23.0f) * s, (m_panelW - 22.0f) * s,
@@ -1424,10 +1486,8 @@ void ControlCenterWindow::DrawBluetoothView(ID2D1DeviceContext* ctx, float s) {
 }
 
 void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
-    winrt::com_ptr<ID2D1SolidColorBrush> cardBg, cardHover, sepB, accentB, amberB, cyanB, textB, subB,
-        whiteB, darkGlyphB, trackB, iconIdleBg;
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.095f) : D2D1::ColorF(0, 0, 0, 0.055f), cardBg.put());
+    winrt::com_ptr<ID2D1SolidColorBrush> cardHover, sepB, accentB, amberB, cyanB, textB, subB,
+        whiteB, darkGlyphB, trackB;
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.105f), cardHover.put());
     ctx->CreateSolidColorBrush(
@@ -1443,8 +1503,6 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
     ctx->CreateSolidColorBrush(D2D1::ColorF(0.20f, 0.22f, 0.26f, 0.90f), darkGlyphB.put());
     ctx->CreateSolidColorBrush(
         m_theme.dark ? D2D1::ColorF(0, 0, 0, 0.28f) : D2D1::ColorF(0, 0, 0, 0.12f), trackB.put());
-    ctx->CreateSolidColorBrush(
-        m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.15f) : D2D1::ColorF(0, 0, 0, 0.09f), iconIdleBg.put());
 
     float titleX = 18.0f;
     if (m_drilledFromMain) {
@@ -1468,10 +1526,6 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
     float y = 56.0f;
 
     if (m_display.hardwareBrightnessSupported) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 64.0f) * s),
-                              16.0f * s, 16.0f * s),
-            cardBg.get());
         if (m_titleFmt) {
             ctx->DrawTextW(L"亮度", 2, m_titleFmt.get(),
                            D2D1::RectF(26.0f * s, (y + 6.0f) * s, 140.0f * s, (y + 26.0f) * s), textB.get());
@@ -1483,20 +1537,25 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
                            D2D1::RectF(210.0f * s, (y + 6.0f) * s, (m_panelW - 26.0f) * s, (y + 26.0f) * s),
                            subB.get());
         }
+        const bool briHov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
+                             m_zones[m_hoverZone].kind == HitKind::BrightnessSlider);
         DrawLiquidSliderTrack(ctx, m_activeBriTrack.x * s, m_activeBriTrack.y * s, m_activeBriTrack.w * s,
                               m_activeBriTrack.h * s, m_display.brightness, trackB.get(), whiteB.get(),
-                              sepB.get(), darkGlyphB.get(), true, false, s);
+                              darkGlyphB.get(), true, false, s, true, m_theme.dark,
+                              briHov, m_dragSlider == HitKind::BrightnessSlider);
         y += 74.0f;
     }
 
     const float modeW = (m_panelW - 44.0f) / 3.0f;
-    auto drawModeCard = [&](int idx, float xDip, bool active, ID2D1Brush* activeB, const wchar_t* lbl) {
-        const D2D1_RECT_F rc = D2D1::RectF(xDip * s, y * s, (xDip + modeW) * s, (y + 74.0f) * s);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 14.0f * s, 14.0f * s), cardBg.get());
+    auto drawModeCard = [&](int idx, HitKind hk, float xDip, bool active, ID2D1SolidColorBrush* activeB, const wchar_t* lbl) {
+        const bool hov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
+                          m_zones[m_hoverZone].kind == hk);
+        const bool prs = (m_pressedZone >= 0 && static_cast<size_t>(m_pressedZone) < m_zones.size() &&
+                          m_zones[m_pressedZone].kind == hk);
         const float cx = (xDip + modeW * 0.5f) * s;
         const float cy = (y + 27.0f) * s;
-        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 15.0f * s, 15.0f * s),
-                         active ? activeB : iconIdleBg.get());
+        LiquidGlass::DrawGlassOrb(ctx, cx, cy, 15.0f * s, hov, active,
+                                  activeB ? activeB->GetColor() : D2D1_COLOR_F{}, m_theme.dark, s, prs);
         ID2D1Brush* gb = active ? whiteB.get() : textB.get();
         if (idx == 0) MacIcons::DrawDarkMode(ctx, cx, cy, 15.5f * s, gb);
         else if (idx == 1) MacIcons::DrawNightShift(ctx, cx, cy, 16.0f * s, gb);
@@ -1507,16 +1566,12 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
                            textB.get());
         }
     };
-    drawModeCard(0, 14.0f, m_state.darkMode, accentB.get(), L"深色模式");
-    drawModeCard(1, 14.0f + modeW + 8.0f, m_display.nightShiftEnabled, amberB.get(), L"夜览模式");
-    drawModeCard(2, 14.0f + (modeW + 8.0f) * 2.0f, m_display.trueToneEnabled, cyanB.get(), L"原彩柔和");
+    drawModeCard(0, HitKind::DarkModeTile, 14.0f, m_state.darkMode, accentB.get(), L"深色模式");
+    drawModeCard(1, HitKind::NightShiftTile, 14.0f + modeW + 8.0f, m_display.nightShiftEnabled, amberB.get(), L"夜览模式");
+    drawModeCard(2, HitKind::TrueToneTile, 14.0f + (modeW + 8.0f) * 2.0f, m_display.trueToneEnabled, cyanB.get(), L"原彩柔和");
     y += 86.0f;
 
     if (!m_display.availableRefreshRates.empty()) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + 64.0f) * s),
-                              14.0f * s, 14.0f * s),
-            cardBg.get());
         if (m_smallFmt) {
             ctx->DrawTextW(L"刷新率", 3, m_smallFmt.get(),
                            D2D1::RectF(24.0f * s, (y + 7.0f) * s, 160.0f * s, (y + 23.0f) * s), subB.get());
@@ -1527,10 +1582,13 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
         for (size_t i = 0; i < nHz; ++i) {
             const int hz = m_display.availableRefreshRates[i];
             const bool cur = (hz == m_display.currentHz);
+            const bool hovHz = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
+                                m_zones[m_hoverZone].kind == HitKind::DisplayHzPill &&
+                                m_zones[m_hoverZone].index == static_cast<int>(i));
             const D2D1_RECT_F pr = D2D1::RectF((22.0f + i * (pillW + gap)) * s, (y + 28.0f) * s,
                                                (22.0f + i * (pillW + gap) + pillW) * s, (y + 56.0f) * s);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(pr, 8.0f * s, 8.0f * s),
-                                      cur ? accentB.get() : iconIdleBg.get());
+            if (cur || hovHz) LiquidGlass::DrawGlassPill(ctx, pr, 14 * s, hovHz, cur, D2D1::ColorF(0x0878fc),
+                                                          m_theme.dark, s);
             if (m_centerFmt) {
                 const std::wstring t = std::to_wstring(hz) + L" Hz";
                 ctx->DrawTextW(t.c_str(), static_cast<UINT32>(t.size()), m_centerFmt.get(), pr,
@@ -1540,11 +1598,6 @@ void ControlCenterWindow::DrawDisplayView(ID2D1DeviceContext* ctx, float s) {
         y += 72.0f;
     }
 
-    const float resCardH = std::max(60.0f, m_panelH - y - 14.0f);
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, y * s, (m_panelW - 14.0f) * s, (y + resCardH) * s),
-                          14.0f * s, 14.0f * s),
-        cardBg.get());
     if (m_smallFmt) {
         const wchar_t* rl = L"缩放与分辨率（点击直接切换）";
         ctx->DrawTextW(rl, static_cast<UINT32>(wcslen(rl)), m_smallFmt.get(),
@@ -1626,11 +1679,7 @@ void ControlCenterWindow::DrawSoundView(ID2D1DeviceContext* ctx, float s) {
     ctx->DrawLine(D2D1::Point2F(14.0f * s, 48.0f * s), D2D1::Point2F((m_panelW - 14.0f) * s, 48.0f * s),
                   sepB.get(), std::max(1.0f, 1.0f * s));
 
-    // 1. 输出音量卡片
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, 56.0f * s, (m_panelW - 14.0f) * s, 156.0f * s), 16.0f * s,
-                          16.0f * s),
-        cardBg.get());
+    // 1. 输出音量
     if (m_smallFmt) {
         const wchar_t* ol = L"输出音量（点击左侧喇叭图标可静音）";
         ctx->DrawTextW(ol, static_cast<UINT32>(wcslen(ol)), m_smallFmt.get(),
@@ -1650,32 +1699,32 @@ void ControlCenterWindow::DrawSoundView(ID2D1DeviceContext* ctx, float s) {
                               m_muted ? whiteB.get() : textB.get(),
                               m_muted ? 0.0f : m_volume, m_muted);
     }
+    const bool volHov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
+                         m_zones[m_hoverZone].kind == HitKind::VolumeSlider);
     DrawLiquidSliderTrack(ctx, m_activeVolTrack.x * s, m_activeVolTrack.y * s, m_activeVolTrack.w * s,
                           m_activeVolTrack.h * s, m_muted ? 0.0f : m_volume, trackB.get(), whiteB.get(),
-                          sepB.get(), darkGlyphB.get(), false, m_muted, s, false);
+                          darkGlyphB.get(), false, m_muted, s, false, m_theme.dark,
+                          volHov, m_dragSlider == HitKind::VolumeSlider);
 
-    auto drawPreset = [&](float xDip, const wchar_t* lbl, bool active) {
+    auto drawPreset = [&](HitKind hk, float xDip, const wchar_t* lbl, bool active) {
+        const bool hov = (m_hoverZone >= 0 && static_cast<size_t>(m_hoverZone) < m_zones.size() &&
+                          m_zones[m_hoverZone].kind == hk);
         const D2D1_RECT_F pr = D2D1::RectF(xDip * s, 118.0f * s, (xDip + 94.0f) * s, 144.0f * s);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(pr, 8.0f * s, 8.0f * s),
-                                  active ? accentB.get() : iconIdleBg.get());
+        if (active || hov) LiquidGlass::DrawGlassPill(ctx, pr, 13 * s, hov, active, D2D1::ColorF(0x0878fc),
+                                                      m_theme.dark, s);
         if (m_centerFmt) {
             ctx->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), m_centerFmt.get(), pr,
                            active ? whiteB.get() : textB.get());
         }
     };
-    drawPreset(24.0f, L"静音", m_muted || m_volume < 0.01f);
-    drawPreset(127.0f, L"50%", !m_muted && std::fabs(m_volume - 0.5f) < 0.06f);
-    drawPreset(230.0f, L"100%", !m_muted && m_volume > 0.94f);
+    drawPreset(HitKind::SoundPresetMute, 24.0f, L"静音", m_muted || m_volume < 0.01f);
+    drawPreset(HitKind::SoundPreset50, 127.0f, L"50%", !m_muted && std::fabs(m_volume - 0.5f) < 0.06f);
+    drawPreset(HitKind::SoundPreset100, 230.0f, L"100%", !m_muted && m_volume > 0.94f);
 
     // 2. macOS 风格「输出设备」一键切换列表卡（隐藏 Dock 后在 Finder 栏也能直接切换耳机/扬声器/显示器音频！）
     const size_t visDevs = std::clamp<size_t>(m_audioDevices.size(), 1, 4);
     const float devCardTop = 166.0f;
     const float devCardH = 34.0f + static_cast<float>(visDevs) * 38.0f + 8.0f;
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, devCardTop * s, (m_panelW - 14.0f) * s,
-                                      (devCardTop + devCardH) * s),
-                          16.0f * s, 16.0f * s),
-        cardBg.get());
     if (m_smallFmt) {
         const std::wstring hdr =
             m_audioDevices.size() > 4
@@ -1739,10 +1788,6 @@ void ControlCenterWindow::DrawSoundView(ID2D1DeviceContext* ctx, float s) {
 
     // 3. 底部媒体播放卡片
     const float mediaTop = devCardTop + devCardH + 10.0f;
-    ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f * s, mediaTop * s, (m_panelW - 14.0f) * s, (mediaTop + 64.0f) * s),
-                          16.0f * s, 16.0f * s),
-        cardBg.get());
     ctx->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(24.0f * s, (mediaTop + 14.0f) * s, 60.0f * s, (mediaTop + 50.0f) * s),
                           9.0f * s, 9.0f * s),
@@ -1889,10 +1934,6 @@ void ControlCenterWindow::DrawNetSpeedView(ID2D1DeviceContext* ctx, float s) {
     const float listTop = 162.0f;
     const float listBot = m_panelH - 28.0f;
     if (m_netUsage.apps.empty()) {
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, listTop * s, (m_panelW - 14.0f) * s, (listTop + 96.0f) * s),
-                              14.0f * s, 14.0f * s),
-            cardBg.get());
         if (m_centerFmt) {
             const wchar_t* em = L"正在监测各软件活跃网络流量，请稍候…";
             ctx->DrawTextW(em, static_cast<UINT32>(wcslen(em)), m_centerFmt.get(),
@@ -1901,14 +1942,16 @@ void ControlCenterWindow::DrawNetSpeedView(ID2D1DeviceContext* ctx, float s) {
                            subB.get());
         }
     } else {
-        double maxMetric = 1.0;
-        for (const auto& a : m_netUsage.apps) {
-            const double cur = a.downloadBps + a.uploadBps;
-            const double tot = static_cast<double>(a.totalDownBytes + a.totalUpBytes);
-            maxMetric = std::max(maxMetric, cur > 1.0 ? cur : tot);
-        }
+        // 模块5 #1：先确定排行模式，再严格按同一量纲计算 maxMetric，根治 B/s 与累计 Bytes 混用把进度条压塌成 4%！
         const bool rankByLiveSpeed =
             (m_netUsage.totalDownloadBps + m_netUsage.totalUploadBps) >= 512.0;
+        double maxMetric = 1.0;
+        for (const auto& a : m_netUsage.apps) {
+            const double val = rankByLiveSpeed
+                                   ? (a.downloadBps + a.uploadBps)
+                                   : static_cast<double>(a.totalDownBytes + a.totalUpBytes);
+            maxMetric = std::max(maxMetric, val);
+        }
 
         const auto bmpProps = D2D1::BitmapProperties1(
             D2D1_BITMAP_OPTIONS_NONE,
@@ -2005,6 +2048,110 @@ void ControlCenterWindow::DrawNetSpeedView(ID2D1DeviceContext* ctx, float s) {
     }
 }
 
+std::optional<ControlCenterWindow::InputBinding> ControlCenterWindow::BindInput(
+    int zone, bool right) const {
+    if (!m_visible || zone < 0 || static_cast<size_t>(zone) >= m_zones.size()) return std::nullopt;
+    const auto& z = m_zones[zone];
+    if (z.kind == HitKind::None || (right && z.kind != HitKind::HotspotTile)) return std::nullopt;
+    InputBinding b{};
+    b.kind = z.kind; b.zone = zone; b.row = z.index;
+    b.mode = m_mode; b.monitor = m_monitor; b.right = right;
+    b.anchorX = m_anchorScreenX; b.anchorY = m_anchorScreenY;
+    b.dpi = m_dpiScale; b.scroll = m_listScrollDip; b.enteringPwd = m_enteringWifiPwd;
+    b.x = z.rc.x; b.y = z.rc.y; b.w = z.rc.w; b.h = z.rc.h;
+    const auto row = static_cast<size_t>(z.index);
+    switch (z.kind) {
+        case HitKind::DesktopBoxesOrb: b.enabled = m_state.desktopBoxesEnabled; break;
+        case HitKind::DesktopIconsOrb: b.enabled = m_desktopIconsVisible; break;
+        case HitKind::TaskbarRow: b.enabled = m_state.nativeTaskbarHidden; break;
+        case HitKind::StageTile: b.enabled = m_state.stageManagerEnabled; break;
+        case HitKind::IslandOrb: b.enabled = m_state.smartHideEnabled; break;
+        case HitKind::WidgetsOrb: b.enabled = m_state.desktopWidgetsEnabled; break;
+        case HitKind::DarkModeTile: b.enabled = m_state.darkMode; break;
+        case HitKind::NightShiftTile: b.enabled = m_display.nightShiftEnabled; break;
+        case HitKind::TrueToneTile: b.enabled = m_display.trueToneEnabled; break;
+        case HitKind::BatteryPowerSaverToggle: b.enabled = m_battery.powerSaver; break;
+        case HitKind::VolumeMute: b.enabled = m_muted; break;
+        case HitKind::HotspotTile:
+            b.enabled = m_hotspot.enabled; b.supported = m_hotspot.supported;
+            b.available = m_hotspot.probed; b.connected = m_hotspot.transitioning;
+            break;
+        case HitKind::WifiToggleCircle:
+        case HitKind::BtToggleCircle:
+        case HitKind::SubMasterToggle:
+            if (z.kind == HitKind::WifiToggleCircle ||
+                (z.kind == HitKind::SubMasterToggle && m_mode == ControlPanelMode::Wifi)) {
+                b.enabled = m_wifi.radioOn; b.available = m_wifi.hasAdapter;
+            } else {
+                b.enabled = m_bt.radioOn; b.available = m_bt.hasAdapter; b.supported = m_bt.radioKnown;
+            }
+            break;
+        case HitKind::AudioDeviceRow:
+            if (row >= m_audioDevices.size() || m_audioDevices[row].id.empty()) return std::nullopt;
+            b.key = m_audioDevices[row].id; b.enabled = m_audioDevices[row].isDefault;
+            break;
+        case HitKind::BluetoothDeviceRow:
+            if (row >= m_bt.devices.size()) return std::nullopt;
+            b.id = m_bt.devices[row].address; b.key = m_bt.devices[row].name;
+            b.connected = m_bt.devices[row].connected;
+            break;
+        case HitKind::WifiNetworkRow: {
+            if (row >= m_wifi.networks.size()) return std::nullopt;
+            const auto& net = m_wifi.networks[row];
+            b.key = net.ssid; b.detail = net.profileName;
+            b.supported = net.secured; b.available = net.hasProfile;
+            b.connected = net.connected; b.enabled = m_wifi.radioOn;
+            break;
+        }
+        case HitKind::WifiDisconnect:
+            b.key = m_wifi.connectedSsid; b.connected = m_wifi.connected;
+            break;
+        case HitKind::WifiPwdConnect:
+        case HitKind::WifiPwdCancel:
+            if (!m_enteringWifiPwd) return std::nullopt;
+            // Never copy or inspect the password.
+            b.key = m_pwdTargetSsid;
+            break;
+        case HitKind::MediaOpenPlayer:
+        case HitKind::MediaPrev:
+        case HitKind::MediaPlay:
+        case HitKind::MediaNext:
+            b.key = m_mediaSnap.rawAppId; b.detail = m_mediaSnap.sourceApp;
+            b.available = m_mediaSnap.hasSession;
+            b.enabled = z.kind == HitKind::MediaPlay && m_mediaSnap.playing;
+            break;
+        case HitKind::BrightnessSlider:
+            if (!m_display.hardwareBrightnessSupported) return std::nullopt;
+            b.key = m_display.monitorName;
+            break;
+        case HitKind::DisplayHzPill:
+        case HitKind::DisplayResRow:
+            b.key = m_display.monitorName;
+            b.currentW = m_display.currentWidth; b.currentH = m_display.currentHeight;
+            b.currentHz = m_display.currentHz;
+            if (z.kind == HitKind::DisplayHzPill) {
+                if (row >= m_display.availableRefreshRates.size()) return std::nullopt;
+                b.hz = m_display.availableRefreshRates[row];
+            } else {
+                if (row >= m_display.resolutionOptions.size()) return std::nullopt;
+                const auto& opt = m_display.resolutionOptions[row];
+                b.width = opt.width; b.height = opt.height; b.hz = opt.refreshHz;
+                b.enabled = opt.current;
+            }
+            break;
+        default: break;
+    }
+    return b;
+}
+
+void ControlCenterWindow::CancelInput(bool release) {
+    ++m_pressEpoch;
+    m_press.reset();
+    m_pressedZone = -1;
+    const bool dragging = std::exchange(m_dragSlider, HitKind::None) != HitKind::None;
+    if (release && dragging && m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
+}
+
 int ControlCenterWindow::HitTestIndex(float lx, float ly) const {
     for (size_t i = 0; i < m_zones.size(); ++i) {
         if (m_zones[i].rc.Contains(lx, ly)) return static_cast<int>(i);
@@ -2015,18 +2162,26 @@ int ControlCenterWindow::HitTestIndex(float lx, float ly) const {
 void ControlCenterWindow::UpdateSlider(HitKind kind, float lx) {
     if (kind == HitKind::VolumeSlider && m_activeVolTrack.w > 1.0f) {
         const float ratio = mathx::Clamp((lx - m_activeVolTrack.x) / m_activeVolTrack.w, 0.0f, 1.0f);
+        if (std::fabs(ratio - m_volume) < 0.002f && m_muted == (ratio <= 0.005f)) {
+            return;
+        }
         m_volume = ratio;
-        m_muted = (ratio < 0.005f);
+        m_muted = (ratio <= 0.005f);
+        // BUG-10：1) SystemAudio::SetVolume 已升级为 0ms 乐观缓存 + 后台合并 CoreAudio 写入（自动同步静音位，无需重复 SetMute）；
+        // 2) 先立即重绘滑块提供 240Hz 跟手反馈，再走轻量级 onVolumeChanged 仅同步顶栏音量图标，彻底斩断每像素强制重扫网卡/电池/托盘的卡顿！
         SystemAudio::SetVolume(ratio);
-        SystemAudio::SetMute(m_muted);
-        if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
         Redraw();
+        if (m_callbacks.onVolumeChanged) m_callbacks.onVolumeChanged(m_volume, m_muted);
+        else if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
     } else if (kind == HitKind::BrightnessSlider && m_display.hardwareBrightnessSupported &&
                m_activeBriTrack.w > 1.0f) {
         const float ratio = mathx::Clamp((lx - m_activeBriTrack.x) / m_activeBriTrack.w, 0.0f, 1.0f);
+        if (std::fabs(ratio - m_display.brightness) < 0.004f) {
+            return;
+        }
         m_display.brightness = ratio;
-        SystemControl::SetHardwareBrightness(m_monitor, ratio);
         Redraw();
+        SystemControl::SetHardwareBrightness(m_monitor, ratio);
     }
 }
 
@@ -2048,45 +2203,107 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             if (LOWORD(wParam) == WA_INACTIVE) Hide();
             return 0;
 
-        case kMsgHotspotUpdated:
+        case kMsgHotspotUpdated: {
+            const bool wasOn = m_hotspot.enabled;
             m_hotspot = SystemControl::QueryHotspotState();
-            if (lParam == 1 && wParam == 0 && !m_hotspot.supported) {
+            if (lParam == 1 && wParam == 0 && !m_hotspot.supported && !m_hotspot.transitioning) {
                 // 系统硬件/策略禁止直接开启时，温和引导至 Windows 移动热点设置页
                 Launcher::Launch(L"ms-settings:network-mobilehotspot");
             }
-            if (m_visible) {
-                Redraw();
+            if (m_visible && m_mode == ControlPanelMode::Main) Redraw();
+            if ((lParam == 1 || wasOn != m_hotspot.enabled) && m_callbacks.onStatusChanged) {
+                m_callbacks.onStatusChanged();
             }
-            if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
             return 0;
+        }
 
         case kMsgBtUpdated:
-            m_bt = SystemControl::QueryBluetoothState();
             if (m_visible && (m_mode == ControlPanelMode::Bluetooth || m_mode == ControlPanelMode::Main)) {
+                const bool wasOn = m_bt.radioOn;
+                m_bt = SystemControl::QueryBluetoothState(m_hwnd, kMsgBtUpdated);
                 RebuildZones();
                 Redraw();
+                if (wasOn != m_bt.radioOn && m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
             }
-            if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
             return 0;
 
-        case WM_TIMER:
-            if (wParam == kTimerRefresh && m_visible && m_dragSlider == HitKind::None && !m_enteringWifiPwd) {
-                const size_t prevAudioCount = m_audioDevices.size();
-                const bool prevHasAdapter = m_wifi.hasAdapter;
-                const bool prevBriSup = m_display.hardwareBrightnessSupported;
-                RefreshLiveValues();
-                if ((m_mode == ControlPanelMode::Sound && m_audioDevices.size() != prevAudioCount) ||
-                    (m_mode == ControlPanelMode::Wifi && prevHasAdapter != m_wifi.hasAdapter) ||
-                    ((m_mode == ControlPanelMode::Main || m_mode == ControlPanelMode::Display) &&
-                     prevBriSup != m_display.hardwareBrightnessSupported)) {
-                    ConfigurePanelSizeAndPosition();
+        case kMsgLiveValuesReady: {
+            AsyncLiveBundle bundle{};
+            if (m_asyncRefresh) {
+                std::lock_guard<std::mutex> lk(m_asyncRefresh->mu);
+                if (m_asyncRefresh->pending.valid) {
+                    bundle = std::move(m_asyncRefresh->pending);
+                    m_asyncRefresh->pending.valid = false;
                 }
-                RebuildZones();
-                Redraw();
+            }
+            if (m_forceWifiPending && m_visible && m_mode != ControlPanelMode::NetSpeed) {
+                RefreshLiveValuesAsync(false);
+            }
+            if (!bundle.valid || !m_visible || m_dragSlider != HitKind::None) return 0;
+
+            const size_t prevAudioCount = m_audioDevices.size();
+            const bool prevHasAdapter = m_wifi.hasAdapter;
+            const bool prevBriSup = m_display.hardwareBrightnessSupported;
+
+            if (bundle.hasNetUsage && m_mode == ControlPanelMode::NetSpeed) {
+                m_netUsage = std::move(bundle.netUsage);
+                if (m_netAppIcons.size() > 64) m_netAppIcons.clear();
+                for (auto& [k, v] : bundle.newIcons) {
+                    m_netAppIcons[k] = std::move(v);
+                }
+            } else if (bundle.hasHardware) {
+                if (bundle.wifiRevision == m_wifiRevision) m_wifi = std::move(bundle.wifi);
+                // Do not let a slow WMI/audio completion roll back the newer Bluetooth callback.
+                if (m_mode == ControlPanelMode::Bluetooth || m_mode == ControlPanelMode::Main) {
+                    m_bt = SystemControl::QueryBluetoothState(m_hwnd, kMsgBtUpdated);
+                }
+                if (m_mode == ControlPanelMode::Main) m_hotspot = SystemControl::QueryHotspotState();
+                m_display = std::move(bundle.display);
+                m_battery = bundle.battery;
+                m_desktopIconsVisible = bundle.desktopIconsVisible;
+                m_audioDevices = std::move(bundle.audioDevices);
+                m_defaultAudioName.clear();
+                for (const auto& d : m_audioDevices) {
+                    if (d.isDefault) {
+                        m_defaultAudioName = d.name;
+                        break;
+                    }
+                }
+                if (m_defaultAudioName.empty() && !m_audioDevices.empty()) {
+                    m_defaultAudioName = m_audioDevices.front().name;
+                }
+                // A hardware refresh may predate the latest slider/mute action.
+                // A failed or stale sample must not restore the bundle's default.
+                if (m_dragSlider != HitKind::VolumeSlider) SystemAudio::GetVolume(m_volume, m_muted);
+                if (m_media) m_mediaSnap = m_media->Snapshot();
+            }
+
+            if ((m_mode == ControlPanelMode::Sound && m_audioDevices.size() != prevAudioCount) ||
+                (m_mode == ControlPanelMode::Wifi && prevHasAdapter != m_wifi.hasAdapter) ||
+                ((m_mode == ControlPanelMode::Main || m_mode == ControlPanelMode::Display) &&
+                 prevBriSup != m_display.hardwareBrightnessSupported)) {
+                ConfigurePanelSizeAndPosition();
+            }
+            RebuildZones();
+            Redraw();
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wParam == kTimerAudioSwitchSync) {
+                KillTimer(hwnd, kTimerAudioSwitchSync);
+                if (m_visible) {
+                    RefreshLiveValuesAsync(false);
+                }
+                return 0;
+            }
+            if (wParam == kTimerRefresh && m_visible && m_dragSlider == HitKind::None && !m_enteringWifiPwd) {
+                RefreshLiveValues();
             }
             return 0;
 
         case WM_MOUSEWHEEL: {
+            CancelInput();
             if (m_mode == ControlPanelMode::Wifi || m_mode == ControlPanelMode::Bluetooth ||
                 m_mode == ControlPanelMode::Sound || m_mode == ControlPanelMode::NetSpeed) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -2102,13 +2319,14 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             if (wParam == VK_ESCAPE) {
                 if (m_enteringWifiPwd) {
                     m_enteringWifiPwd = false;
-                    m_pwdInput.clear();
+                    ClearWifiPasswordBuffer();
                     ConfigurePanelSizeAndPosition();
                     RebuildZones();
                     Redraw();
                 } else if (m_drilledFromMain && m_mode != ControlPanelMode::Main) {
                     m_mode = ControlPanelMode::Main;
                     m_drilledFromMain = false;
+                    ClearWifiPasswordBuffer();
                     ConfigurePanelSizeAndPosition();
                     RebuildZones();
                     Redraw();
@@ -2118,25 +2336,10 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 return 0;
             }
             if (m_enteringWifiPwd && wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-                if (OpenClipboard(hwnd)) {
-                    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-                    if (hData) {
-                        const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
-                        if (ptr) {
-                            std::wstring clip;
-                            for (const wchar_t* p = ptr; *p; ++p) {
-                                if (*p >= 32 && *p != 127) clip.push_back(*p);
-                            }
-                            GlobalUnlock(hData);
-                            text_edit::TextEditState st{};
-                            st.ResetToEnd(m_pwdInput.size());
-                            if (text_edit::InsertText(m_pwdInput, st, clip, 64)) {
-                                Redraw();
-                            }
-                        }
-                    }
-                    CloseClipboard();
-                }
+                const auto clip = clipboard_io::ReadText(hwnd, 64, clipboard_io::TextMode::Password);
+                text_edit::TextEditState st{};
+                st.ResetToEnd(m_pwdInput.size());
+                if (text_edit::InsertText(m_pwdInput, st, clip, 64)) Redraw();
                 return 0;
             }
             if (m_enteringWifiPwd && wParam == VK_BACK && !m_pwdInput.empty()) {
@@ -2169,8 +2372,18 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             if (m_dragSlider != HitKind::None) {
+                if (!(wParam & MK_LBUTTON) || GetCapture() != hwnd || !m_press ||
+                    m_press != BindInput(m_pressedZone)) {
+                    CancelInput();
+                    if (m_visible) Redraw();
+                    return 0;
+                }
                 UpdateSlider(m_dragSlider, lx);
                 return 0;
+            }
+            if (m_press && !(wParam & (m_press->right ? MK_RBUTTON : MK_LBUTTON))) {
+                CancelInput(false);
+                if (m_visible) Redraw();
             }
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
@@ -2183,56 +2396,107 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
         }
 
         case WM_MOUSELEAVE:
-            if (m_hoverZone != -1) {
+            if (m_hoverZone != -1 || m_press) {
                 m_hoverZone = -1;
-                Redraw();
+                if (m_dragSlider == HitKind::None) CancelInput(false);
+                if (m_visible) Redraw();
             }
             return 0;
 
-        case WM_CAPTURECHANGED:
-            m_dragSlider = HitKind::None;
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED: {
+            const bool active = m_press.has_value();
+            CancelInput(msg == WM_CANCELMODE);
+            if (active && m_visible) Redraw();
             return 0;
+        }
 
-        case WM_LBUTTONDOWN: {
-            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            const int zi = HitTestIndex(lx, ly);
-            if (zi >= 0) {
-                const HitKind hk = m_zones[zi].kind;
-                if (hk == HitKind::VolumeSlider ||
-                    (hk == HitKind::BrightnessSlider && m_display.hardwareBrightnessSupported)) {
-                    m_dragSlider = hk;
-                    SetCapture(hwnd);
-                    UpdateSlider(hk, lx);
+        case WM_SETTINGCHANGE:
+            if (wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
+            if (m_visible) {
+                CancelInput();
+                m_monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+                ConfigurePanelSizeAndPosition();
+                RebuildZones();
+                Redraw();
+            }
+            return 0;
+        case WM_DPICHANGED: {
+            CancelInput();
+            if (lParam) m_monitor=MonitorFromRect(reinterpret_cast<const RECT*>(lParam),MONITOR_DEFAULTTONEAREST);
+            const float newDpi = std::max(1.0f, static_cast<float>(HIWORD(wParam)) / 96.0f);
+            if (std::fabs(newDpi - m_dpiScale) > 0.01f) {
+                m_dpiScale = newDpi;
+                if (m_visible) {
+                    ConfigurePanelSizeAndPosition();
+                    RebuildZones();
+                    Redraw();
                 }
             }
             return 0;
         }
 
-        case WM_RBUTTONUP: {
-            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            const int zi = HitTestIndex(lx, ly);
-            if (zi >= 0 && m_zones[zi].kind == HitKind::HotspotTile) {
-                Hide();
-                Launcher::Launch(L"ms-settings:network-mobilehotspot");
-            }
-            return 0;
-        }
-
-        case WM_LBUTTONUP: {
-            if (m_dragSlider != HitKind::None) {
-                m_dragSlider = HitKind::None;
-                if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_RBUTTONDOWN:
+        case WM_LBUTTONDOWN: {
+            if (m_dragSlider != HitKind::None || (wParam & (MK_LBUTTON | MK_RBUTTON)) ==
+                                                 (MK_LBUTTON | MK_RBUTTON)) {
+                CancelInput();
+                if (m_visible) Redraw();
                 return 0;
             }
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             const int zi = HitTestIndex(lx, ly);
-            if (zi < 0) return 0;
+            const auto epoch = ++m_pressEpoch;
+            m_press = BindInput(zi, msg == WM_RBUTTONDOWN);
+            m_pressedZone = m_press ? zi : -1;
+            if (m_press) {
+                const HitKind hk = m_press->kind;
+                if (hk == HitKind::VolumeSlider || hk == HitKind::BrightnessSlider) {
+                    m_dragSlider = hk;
+                    SetCapture(hwnd);
+                    // Capture changes can run nested messages, including Hide().
+                    if (epoch != m_pressEpoch) return 0;
+                    if (GetCapture() != hwnd || !m_press || m_press != BindInput(zi)) {
+                        CancelInput();
+                        if (m_visible) Redraw();
+                        return 0;
+                    }
+                    UpdateSlider(hk, lx);
+                    return 0;
+                }
+            }
+            if (m_visible) Redraw();
+            return 0;
+        }
+
+        case WM_RBUTTONUP:
+        case WM_LBUTTONUP: {
+            if (m_dragSlider != HitKind::None) {
+                CancelInput();
+                if (m_visible) Redraw();
+                return 0;
+            }
+            const auto old = std::exchange(m_press, std::nullopt);
+            const int prevPressed = std::exchange(m_pressedZone, -1);
+            ++m_pressEpoch;
+            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
+            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const int zi = HitTestIndex(lx, ly);
+            const bool right = msg == WM_RBUTTONUP;
+            if (!old || prevPressed != zi || old != BindInput(zi, right)) {
+                if (prevPressed != -1 && m_visible) Redraw();
+                return 0;
+            }
+            if (right) {
+                Hide();
+                Launcher::Launch(L"ms-settings:network-mobilehotspot");
+                return 0;
+            }
 
             const HitZone z = m_zones[zi];
             auto drillTo = [&](ControlPanelMode nextMode) {
@@ -2241,11 +2505,12 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 m_listScrollDip = 0.0f;
                 m_statusHint.clear();
                 m_enteringWifiPwd = false;
+                ClearWifiPasswordBuffer();
                 m_hoverZone = -1;
-                RefreshLiveValues();
                 ConfigurePanelSizeAndPosition();
                 RebuildZones();
                 Redraw();
+                RefreshLiveValues();
             };
 
             switch (z.kind) {
@@ -2253,21 +2518,22 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                     m_mode = ControlPanelMode::Main;
                     m_drilledFromMain = false;
                     m_enteringWifiPwd = false;
+                    ClearWifiPasswordBuffer();
                     m_hoverZone = -1;
-                    RefreshLiveValues();
                     ConfigurePanelSizeAndPosition();
                     RebuildZones();
                     Redraw();
+                    RefreshLiveValues();
                     break;
 
                 case HitKind::WifiToggleCircle:
                     if (m_wifi.hasAdapter) {
                         SystemControl::SetWifiRadioEnabled(!m_wifi.radioOn);
-                        SystemAudio::QueryNetworkStatus(true);
+                        m_wifi.radioOn = !m_wifi.radioOn;
                     }
-                    RefreshLiveValues();
                     RebuildZones();
                     Redraw();
+                    RefreshLiveValuesAsync(true);
                     if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
@@ -2387,55 +2653,65 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                     SystemAudio::SetSystemDarkTheme(m_state.darkMode);
                     m_theme = m_state.darkMode ? Theme::Dark(m_theme.transparency)
                                                : Theme::Light(m_theme.transparency);
-                    m_glass.ApplyTheme(m_theme, (m_mode == ControlPanelMode::Main)
-                                                    ? (m_theme.dark ? 0.28f : 0.42f)
-                                                    : (m_theme.dark ? 0.36f : 0.52f));
+                    m_glass.ApplyTheme(m_theme, LiquidGlass::ContentTint(m_theme.dark));
                     if (m_callbacks.onSetDarkMode) m_callbacks.onSetDarkMode(m_state.darkMode);
                     Redraw();
                     break;
 
-                case HitKind::NightShiftTile:
-                    m_display.nightShiftEnabled = !m_display.nightShiftEnabled;
-                    SystemControl::SetNightShiftEnabled(m_display.nightShiftEnabled);
+                case HitKind::NightShiftTile: {
+                    const bool want = !m_display.nightShiftEnabled;
+                    const bool ok = SystemControl::SetNightShiftEnabled(want);
+                    m_display.nightShiftEnabled = SystemControl::IsNightShiftEnabled();
+                    if (want && !ok) {
+                        m_statusHint = L"HDR 模式下系统限制硬件 Gamma 色温调节";
+                    }
                     Redraw();
                     break;
+                }
 
-                case HitKind::TrueToneTile:
-                    m_display.trueToneEnabled = !m_display.trueToneEnabled;
-                    SystemControl::SetTrueToneEnabled(m_display.trueToneEnabled);
+                case HitKind::TrueToneTile: {
+                    const bool want = !m_display.trueToneEnabled;
+                    const bool ok = SystemControl::SetTrueToneEnabled(want);
+                    m_display.trueToneEnabled = SystemControl::IsTrueToneEnabled();
+                    if (want && !ok) {
+                        m_statusHint = L"HDR 模式下系统限制硬件 Gamma 原彩调节";
+                    }
                     Redraw();
                     break;
+                }
 
                 case HitKind::VolumeMute:
                     m_muted = !m_muted;
                     SystemAudio::SetMute(m_muted);
-                    if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     Redraw();
+                    if (m_callbacks.onVolumeChanged) m_callbacks.onVolumeChanged(m_volume, m_muted);
+                    else if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
                 case HitKind::SoundPresetMute:
                     m_muted = true;
                     SystemAudio::SetMute(true);
-                    if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     Redraw();
+                    if (m_callbacks.onVolumeChanged) m_callbacks.onVolumeChanged(m_volume, m_muted);
+                    else if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
                 case HitKind::SoundPreset50:
                     m_muted = false;
                     m_volume = 0.5f;
-                    SystemAudio::SetMute(false);
                     SystemAudio::SetVolume(0.5f);
-                    if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     Redraw();
+                    if (m_callbacks.onVolumeChanged) m_callbacks.onVolumeChanged(m_volume, m_muted);
+                    else if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
                 case HitKind::SoundPreset100:
                     m_muted = false;
                     m_volume = 1.0f;
-                    SystemAudio::SetMute(false);
                     SystemAudio::SetVolume(1.0f);
-                    if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     Redraw();
+                    if (m_callbacks.onVolumeChanged) m_callbacks.onVolumeChanged(m_volume, m_muted);
+                    else if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
                 case HitKind::MediaPrev:
@@ -2468,32 +2744,25 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 case HitKind::SubMasterToggle:
                     if (m_mode == ControlPanelMode::Wifi) {
                         SystemControl::SetWifiRadioEnabled(!m_wifi.radioOn);
-                        SystemAudio::QueryNetworkStatus(true);
+                        m_wifi.radioOn = !m_wifi.radioOn;
                     } else if (m_mode == ControlPanelMode::Bluetooth) {
                         SystemControl::SetBluetoothRadioEnabled(!m_bt.radioOn);
+                        SystemControl::RequestBluetoothRefresh(m_hwnd, kMsgBtUpdated);
+                        m_bt = SystemControl::QueryBluetoothState(m_hwnd, kMsgBtUpdated);
                     }
-                    RefreshLiveValues();
                     RebuildZones();
                     Redraw();
+                    RefreshLiveValuesAsync(m_mode == ControlPanelMode::Wifi);
                     if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                     break;
 
                 case HitKind::SubRefresh: {
-                    const size_t prevAudioCount = m_audioDevices.size();
-                    const bool prevHasAdapter = m_wifi.hasAdapter;
                     if (m_mode == ControlPanelMode::Wifi) {
                         SystemControl::TriggerWifiScan();
-                        SystemAudio::QueryNetworkStatus(true);
                     } else if (m_mode == ControlPanelMode::Bluetooth) {
                         SystemControl::RequestBluetoothRefresh(m_hwnd, kMsgBtUpdated);
                     }
-                    RefreshLiveValues();
-                    if ((m_mode == ControlPanelMode::Sound && m_audioDevices.size() != prevAudioCount) ||
-                        (m_mode == ControlPanelMode::Wifi && prevHasAdapter != m_wifi.hasAdapter)) {
-                        ConfigurePanelSizeAndPosition();
-                    }
-                    RebuildZones();
-                    Redraw();
+                    RefreshLiveValuesAsync(m_mode == ControlPanelMode::Wifi);
                     break;
                 }
 
@@ -2504,12 +2773,11 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                             if (SystemAudio::SetDefaultOutputDevice(dev.id)) {
                                 m_listScrollDip = 0.0f;
                                 m_statusHint = L"已切换至 " + dev.name;
-                                // 稍作极短让步等待 CoreAudio 默认路由生效再回读新设备音量与默认勾选态
-                                Sleep(45);
-                                RefreshLiveValues();
-                                ConfigurePanelSizeAndPosition();
-                                RebuildZones();
+                                for (auto& d : m_audioDevices) d.isDefault = (d.id == dev.id);
+                                m_defaultAudioName = dev.name;
                                 Redraw();
+                                // 彻底移除 UI 主线程 Sleep(45)，60ms 后异步回读新默认设备音量状态
+                                SetTimer(hwnd, kTimerAudioSwitchSync, 60, nullptr);
                                 if (m_callbacks.onStatusChanged) m_callbacks.onStatusChanged();
                             } else {
                                 m_statusHint = L"切换失败，请重试或在系统声音设置中切换";
@@ -2558,7 +2826,7 @@ LRESULT ControlCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
 
                 case HitKind::WifiPwdCancel:
                     m_enteringWifiPwd = false;
-                    m_pwdInput.clear();
+                    ClearWifiPasswordBuffer();
                     ConfigurePanelSizeAndPosition();
                     RebuildZones();
                     Redraw();

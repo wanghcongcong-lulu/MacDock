@@ -1,6 +1,9 @@
 #include "pch.h"
 
+#include "core/Log.h"
+
 #include "core/MathUtil.h"
+#include <utility>
 #include "dock/DockTrayPopupWindow.h"
 #include "render/CompositionHost.h"
 #include "render/GraphicsDevice.h"
@@ -24,6 +27,8 @@ constexpr float kRowH = 34.0f;
 constexpr float kRowGap = 7.0f;
 constexpr UINT_PTR kTimerTrayAnim = 612;
 constexpr UINT_PTR kTimerTrayOutsideGuard = 613;
+constexpr UINT_PTR kTimerNativeTrayMenu = 614;
+constexpr UINT_PTR kTimerTrayClick = 615;
 constexpr UINT kMsgTrayAsyncRefreshed = WM_APP + 62;
 
 void DrawPinVectorGlyph(ID2D1DeviceContext* ctx, float cx, float cy, float s, bool pinned,
@@ -48,6 +53,8 @@ void DrawPinVectorGlyph(ID2D1DeviceContext* ctx, float cx, float cy, float s, bo
 }  // namespace
 
 DockTrayPopupWindow::~DockTrayPopupWindow() {
+    m_trayLifetime->store(false);
+    CancelTrayMenuRequest();
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerTrayAnim);
         KillTimer(m_hwnd, kTimerTrayOutsideGuard);
@@ -57,6 +64,8 @@ DockTrayPopupWindow::~DockTrayPopupWindow() {
 
 void DockTrayPopupWindow::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx,
                                      Callbacks callbacks, ContextMenuWindow* contextMenu) {
+    m_trayLifetime->store(false);
+    m_trayLifetime = std::make_shared<std::atomic<bool>>(true);
     m_callbacks = std::move(callbacks);
     m_contextMenu = contextMenu;
 
@@ -142,6 +151,7 @@ void DockTrayPopupWindow::RefreshIcons(bool useCacheFirst) {
         auto cached = TrayBridge::GetCachedBackgroundApps();
         if (!cached.empty()) {
             m_bgApps = std::move(cached);
+            m_trayMenuRequest.ObserveRows(m_bgApps);
             sortApps(m_bgApps);
             RebuildVisibleTrayRects();
         }
@@ -151,27 +161,32 @@ void DockTrayPopupWindow::RefreshIcons(bool useCacheFirst) {
     bool expected = false;
     const bool forceRefresh = !useCacheFirst;
     if (m_asyncBusy->compare_exchange_strong(expected, true)) {
-        HWND targetHwnd = m_hwnd;
         auto busy = m_asyncBusy;
-        std::thread([targetHwnd, busy, forceRefresh]() {
-            try {
+        try {
+            auto notify = TrayBridge::RefreshSignal(m_hwnd, kMsgTrayAsyncRefreshed, 0, m_trayLifetime);
+            std::thread([busy, forceRefresh, notify]() {
                 const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                TrayBridge::EnumerateBackgroundApps(96, forceRefresh);
+                bool fresh = false;
+                try {
+                    TrayBridge::EnumerateBackgroundApps(96, forceRefresh);
+                    fresh = true;
+                } catch (...) {
+                    LOG(L"Tray drawer refresh failed; retaining the previous list");
+                }
                 if (SUCCEEDED(hr)) CoUninitialize();
-            } catch (...) {
-            }
+                busy->store(false);
+                if (fresh) notify();
+            }).detach();
+        } catch (...) {
             busy->store(false);
-            if (targetHwnd && IsWindow(targetHwnd)) {
-                PostMessageW(targetHwnd, kMsgTrayAsyncRefreshed, 0, 0);
-            }
-        }).detach();
+            LOG(L"Tray drawer refresh could not start");
+        }
     }
 
     if (m_bgApps.empty()) {
+        // 首开仅读缓存，绝不在 UI 线程与上方已启动的后台 STA 线程重复跑第二遍同步枚举造成双倍卡顿！
         m_bgApps = TrayBridge::GetCachedBackgroundApps();
-        if (m_bgApps.empty()) {
-            m_bgApps = TrayBridge::EnumerateBackgroundApps(96, forceRefresh);
-        }
+        m_trayMenuRequest.ObserveRows(m_bgApps);
         sortApps(m_bgApps);
         RebuildVisibleTrayRects();
     }
@@ -183,10 +198,21 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
         Hide();
         return;
     }
+    // Item 7：点击托盘图标本身触发外部失焦收起时，220ms 防抖避免先收起又在同一点击中立即重开
+    if (m_lastHideTickMs != 0 && (GetTickCount64() - m_lastHideTickMs) < 220) {
+        return;
+    }
     if (!m_hwnd) return;
 
+    HMONITOR mon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST);
+    float targetDpiScale = std::max(1.0f, dpiScale);
+    UINT monDpiX = 96, monDpiY = 96;
+    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &monDpiX, &monDpiY)) && monDpiX > 0) {
+        targetDpiScale = std::max(1.0f, static_cast<float>(monDpiX) / 96.0f);
+    }
+
     m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
+    m_dpiScale = targetDpiScale;
     m_anchorSource = anchorSource;
     m_scrollDip = 0.0f;
     m_hoverTray = -1;
@@ -196,6 +222,7 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
     m_hoverFooter = false;
     m_hoverRefresh = false;
     m_hoverCollapse = false;
+    m_hoverClose = false;
 
     RefreshIcons(true);
 
@@ -207,7 +234,6 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
     m_centerFmt = m_glass.CreateTextFormat(11.4f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_smallFmt = m_glass.CreateTextFormat(10.6f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
 
-    HMONITOR mon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) {
@@ -255,8 +281,11 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
 
     Redraw();
     m_visible = true;
+    m_openedTickMs = GetTickCount64();
+    m_lastContextMenuTickMs = 0;
     m_outsideGuardPrevDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                             ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                             ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                             ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
     if (m_glass.Root()) {
         m_glass.Root().Opacity(0.0f);
     }
@@ -265,6 +294,7 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
     SetForegroundWindow(m_hwnd);
     if (m_visible) {
         SetTimer(m_hwnd, kTimerTrayAnim, 16, nullptr);
+        SetTimer(m_hwnd, kTimerTrayOutsideGuard, 45, nullptr);
     }
 }
 
@@ -284,8 +314,13 @@ void DockTrayPopupWindow::StepPopAnim() {
 }
 
 void DockTrayPopupWindow::Hide() {
+    ++m_trayPressEpoch;
+    m_trayPress.Cancel();
+    CancelTrayMenuRequest();
+    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
     if (!m_visible) return;
     m_visible = false;
+    m_lastHideTickMs = GetTickCount64();
     m_outsideGuardPrevDown = false;
     KillTimer(m_hwnd, kTimerTrayAnim);
     KillTimer(m_hwnd, kTimerTrayOutsideGuard);
@@ -293,16 +328,35 @@ void DockTrayPopupWindow::Hide() {
     m_glass.ReleaseSurfaces();
 }
 
-void DockTrayPopupWindow::ShowAppContextMenu(const BackgroundTrayApp& app, int screenX, int screenY) {
-    if (m_contextMenu && m_contextMenu->IsVisible()) {
-        m_contextMenu->Hide();
-    }
-    // v4.0.0 约定：操作系统托盘或后台应用右键菜单时保持托盘面板打开，由用户手动点击关闭或再次点击图标关闭！
-    if (TrayBridge::TriggerNativeTrayContextMenuAt(app, screenX, screenY)) {
+void DockTrayPopupWindow::CancelTrayMenuRequest() {
+    m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+    m_exitViaTrayMenu = false;
+    m_trayMenuRequest.Cancel();
+    if (m_hwnd) KillTimer(m_hwnd, kTimerNativeTrayMenu);
+}
+
+void DockTrayPopupWindow::ShowAppContextMenu(const BackgroundTrayApp& app, int screenX, int screenY,
+                                              bool exitRequested) {
+    if (m_trayMenuRequest.ForSameTarget(app)) return;
+    BackgroundTrayApp selected = app;
+    selected.origin = exitRequested ? BackgroundTrayApp::Origin::DrawerExit : BackgroundTrayApp::Origin::Drawer;
+    CancelTrayMenuRequest();
+    if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
+    if (!m_visible) return;
+    m_lastContextMenuTickMs = GetTickCount64();
+    if (SetTimer(m_hwnd, kTimerNativeTrayMenu, 32, nullptr) &&
+        m_trayMenuRequest.Start(m_hwnd, selected, screenX, screenY)) {
+        m_exitViaTrayMenu = exitRequested;
         return;
     }
-    if (!m_contextMenu) return;
-    const BackgroundTrayApp appCopy = app;
+    CancelTrayMenuRequest();
+    if (exitRequested) Launcher::ReportExitUnverified();
+    else ShowTrayFallback(selected, screenX, screenY);
+}
+
+void DockTrayPopupWindow::ShowTrayFallback(const BackgroundTrayApp& appCopy, int screenX, int screenY) {
+    if (!m_contextMenu || !m_visible || m_contextMenu->IsVisible()) return;
+    const auto notify = TrayBridge::RefreshSignal(m_hwnd, kMsgTrayAsyncRefreshed, 1, m_trayLifetime);
     std::vector<ContextMenuItem> items;
     items.push_back({1, L"打开 " + (appCopy.name.empty() ? L"应用窗口" : appCopy.name), true, false, false, false});
     if (!appCopy.exePath.empty()) {
@@ -313,20 +367,14 @@ void DockTrayPopupWindow::ShowAppContextMenu(const BackgroundTrayApp& app, int s
 
     m_contextMenu->Show(
         screenX, screenY, items, m_theme, m_dpiScale,
-        [this, appCopy](int cmdId) {
+        [appCopy, notify, live = m_trayLifetime](int cmdId) {
+            if (!live->load()) return;
             if (cmdId == 1) {
                 TrayBridge::ActivateOrLaunchBackgroundApp(appCopy);
             } else if (cmdId == 2 && !appCopy.exePath.empty()) {
                 Launcher::OpenFileLocation(appCopy.exePath);
             } else if (cmdId == 3) {
-                auto onDone = m_callbacks.onBgAppQuit;
-                HWND popupHwnd = m_hwnd;
-                TrayBridge::QuitBackgroundApp(appCopy, [onDone, popupHwnd]() {
-                    if (onDone) onDone();
-                    if (popupHwnd && IsWindow(popupHwnd)) {
-                        PostMessageW(popupHwnd, kMsgTrayAsyncRefreshed, 1, 0);
-                    }
-                });
+                TrayBridge::QuitBackgroundApp(appCopy, notify);
             }
         },
         ContextMenuSource::Dock);
@@ -423,7 +471,6 @@ void DockTrayPopupWindow::Redraw() {
                 D2D1::RectF(m_rcListViewport.x * s, m_rcListViewport.y * s,
                             (m_rcListViewport.x + m_rcListViewport.w) * s,
                             (m_rcListViewport.y + m_rcListViewport.h) * s);
-            LiquidGlass::DrawGlassCard(ctx, emptyRc, 14.0f * s, false, m_theme.dark, s);
             if (m_smallFmt) {
                 const wchar_t* msg = L"当前没有检测到驻留系统托盘的第三方后台应用";
                 ctx->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), m_smallFmt.get(), emptyRc, subB.get());
@@ -444,8 +491,8 @@ void DockTrayPopupWindow::Redraw() {
                 const bool pinned = m_callbacks.isTrayAppPinned && m_callbacks.isTrayAppPinned(app.pinKey);
 
                 const D2D1_RECT_F dr = D2D1::RectF(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s);
-                LiquidGlass::DrawGlassPill(ctx, dr, 11.0f * s, hov && !m_hoverPin && !m_hoverQuit, false,
-                                           accentCol, m_theme.dark, s);
+                if (hov && !m_hoverPin && !m_hoverQuit)
+                    LiquidGlass::DrawGlassCard(ctx, dr, 10.0f * s, true, m_theme.dark, s);
 
                 // 恢复后台应用原始彩色高清图标！
                 const auto& ico = !app.colorIcon.Empty() ? app.colorIcon
@@ -483,7 +530,7 @@ void DockTrayPopupWindow::Redraw() {
                     const D2D1_RECT_F qr = D2D1::RectF(hit.quitRc.x * s, hit.quitRc.y * s,
                                                        (hit.quitRc.x + hit.quitRc.w) * s,
                                                        (hit.quitRc.y + hit.quitRc.h) * s);
-                    LiquidGlass::DrawGlassPill(ctx, qr, 7.0f * s, quitHov, quitHov, dangerCol, m_theme.dark, s);
+                    if (quitHov) LiquidGlass::DrawGlassPill(ctx, qr, 7.0f * s, true, true, dangerCol, m_theme.dark, s);
                     const float qcx = (hit.quitRc.x + hit.quitRc.w * 0.5f) * s;
                     const float qcy = (hit.quitRc.y + hit.quitRc.h * 0.5f) * s;
                     const float d = 3.2f * s;
@@ -524,7 +571,7 @@ void DockTrayPopupWindow::Redraw() {
         }
 
         if (m_smallFmt) {
-            const wchar_t* subHdr = L"左键唤醒 / 右键菜单（操作后保持打开，点右上角 × 或再点图标关闭）";
+            const wchar_t* subHdr = L"左键唤醒应用 · 右键原生菜单 · 点击面板外部或按 Esc 自动收起";
             ctx->DrawTextW(subHdr, static_cast<UINT32>(wcslen(subHdr)), m_smallFmt.get(),
                            D2D1::RectF(14.0f * s, 256.0f * s, (kPanelW - 14.0f) * s, 276.0f * s), subB.get());
         }
@@ -565,10 +612,85 @@ LRESULT CALLBACK DockTrayPopupWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam
     return self ? self->HandleMessage(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+int DockTrayPopupWindow::HitTrayPart(float x, float y, bool right, const BackgroundTrayApp*& app) const {
+    app = nullptr;
+    if (!right) {
+        if (m_rcClose.Contains(x, y)) return 4;
+        if (m_rcCollapse.Contains(x, y)) return 5;
+        if (m_rcRefresh.Contains(x, y)) return 6;
+        if (m_rcFooter.Contains(x, y)) return 7;
+    }
+    if (m_rcListViewport.Contains(x, y)) {
+        for (const auto& hit : m_trayHits) {
+            if (!hit.cardRc.Contains(x, y) || hit.appIndex >= m_bgApps.size()) continue;
+            app = &m_bgApps[hit.appIndex];
+            if (right) return 1;
+            return hit.pinRc.Contains(x, y) ? 2 : hit.quitRc.Contains(x, y) ? 3 : 1;
+        }
+    }
+    if (!right)
+        for (const auto& tile : m_tiles) if (tile.rc.Contains(x, y)) return 100 + tile.id;
+    return 0;
+}
+
 LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ACTIVATE: {
-            // v4.0.0 约定：操作托盘或后台应用右键菜单后不再因失焦自动隐藏，由用户手动点 × / Esc / 再点图标关闭！
+            // Item 7：点击托盘面板外部区域或切换到其它应用窗口时立即自动关闭；
+            // 若刚刚呼出应用右键菜单（原生 #32768 或自绘 ContextMenu 正在展示），则暂缓失焦关闭直至用户点击外部。
+            if (LOWORD(wParam) == WA_INACTIVE && m_visible) {
+                const ULONGLONG now = GetTickCount64();
+                if ((now - m_openedTickMs) < 120) return 0;
+                if (m_trayMenuRequest.Pending() || (m_contextMenu && m_contextMenu->IsVisible())) return 0;
+                {
+                    HWND menuHwnd = FindWindowW(L"#32768", nullptr);
+                    if (menuHwnd && IsWindowVisible(menuHwnd)) return 0;
+                }
+                if (m_lastContextMenuTickMs != 0 && (now - m_lastContextMenuTickMs) < 1900) return 0;
+                Hide();
+            }
+            return 0;
+        }
+
+        case WM_NCDESTROY:
+            m_trayLifetime->store(false);
+            CancelTrayMenuRequest();
+            m_trayPress.Cancel();
+            break;
+        case WM_SHOWWINDOW:
+            if (!wParam) {
+                CancelTrayMenuRequest();
+                ++m_trayPressEpoch;
+                m_trayPress.Cancel();
+            }
+            break;
+        case WM_DPICHANGED: {
+            CancelTrayMenuRequest();
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            const float newDpiScale = std::max(1.0f, static_cast<float>(HIWORD(wParam)) / 96.0f);
+            if (std::fabs(newDpiScale - m_dpiScale) > 0.01f) {
+                m_dpiScale = newDpiScale;
+                if (m_visible) {
+                    m_glass.ConfigureCard(kPanelW, kPanelH, kShadowPad, 22.0f, m_dpiScale, m_theme, 30.0f,
+                                          m_theme.dark ? 0.36f : 0.48f);
+                    m_titleFmt = m_glass.CreateTextFormat(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                          DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    m_itemFmt = m_glass.CreateTextFormat(11.4f, DWRITE_FONT_WEIGHT_MEDIUM,
+                                                         DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    m_centerFmt = m_glass.CreateTextFormat(11.4f, DWRITE_FONT_WEIGHT_MEDIUM,
+                                                           DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    m_smallFmt = m_glass.CreateTextFormat(10.6f, DWRITE_FONT_WEIGHT_MEDIUM,
+                                                          DWRITE_TEXT_ALIGNMENT_CENTER, true);
+                    Redraw();
+                    if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                        m_targetLeftPx = suggested->left;
+                        m_targetTopPx = suggested->top;
+                        SetWindowPos(hwnd, HWND_TOPMOST, m_targetLeftPx, m_targetTopPx, m_glass.WindowWidthPx(),
+                                     m_glass.WindowHeightPx(), SWP_NOACTIVATE);
+                    }
+                }
+            }
             return 0;
         }
 
@@ -586,16 +708,82 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                                  return a.name < b.name;
                              });
             m_bgApps = std::move(fresh);
+            m_trayMenuRequest.ObserveRows(m_bgApps);
             RebuildVisibleTrayRects();
             Redraw();
             return 0;
         }
 
         case WM_TIMER:
+            if (wParam == kTimerNativeTrayMenu) {
+                BackgroundTrayApp app;
+                int x = 0, y = 0;
+                const auto result = m_trayMenuRequest.Poll(m_bgApps, app, x, y);
+                if (result == TrayBridge::NativeMenuRequest::Result::Waiting) return 0;
+                KillTimer(hwnd, kTimerNativeTrayMenu);
+                const bool exitRequested = std::exchange(m_exitViaTrayMenu, false);
+                if (result == TrayBridge::NativeMenuRequest::Result::Fallback) {
+                    if (exitRequested) TrayBridge::QuitBackgroundApp(app,
+                        TrayBridge::RefreshSignal(m_hwnd, kMsgTrayAsyncRefreshed, 1, m_trayLifetime));
+                    else ShowTrayFallback(app, x, y);
+                }
+                return 0;
+            }
+            if (wParam == kTimerTrayClick) {
+                if (m_trayPress.armed && GetCapture() == hwnd) return 0;
+                BackgroundTrayApp app;
+                if (!m_visible) m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+                else if (m_trayClicks.Poll(m_hwnd, kTimerTrayClick, m_bgApps, app)) {
+                    Hide();
+                    app.origin = BackgroundTrayApp::Origin::Drawer;
+                    TrayBridge::ActivateOrLaunchBackgroundApp(app, nullptr, TrayBridge::TrayGesture::Single);
+                }
+                return 0;
+            }
             if (wParam == kTimerTrayAnim) {
                 StepPopAnim();
             } else if (wParam == kTimerTrayOutsideGuard) {
-                KillTimer(hwnd, kTimerTrayOutsideGuard);
+                if (!m_visible) {
+                    KillTimer(hwnd, kTimerTrayOutsideGuard);
+                    return 0;
+                }
+                const bool downNow = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                                     ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                                     ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+                const bool pressedEdge = (downNow && !m_outsideGuardPrevDown);
+                m_outsideGuardPrevDown = downNow;
+                if (pressedEdge && (GetTickCount64() - m_openedTickMs) >= 100) {
+                    if (m_contextMenu && m_contextMenu->IsVisible()) return 0;
+                    {
+                        HWND menuHwnd = FindWindowW(L"#32768", nullptr);
+                        if (menuHwnd && IsWindowVisible(menuHwnd)) return 0;
+                    }
+                    POINT pt{};
+                    RECT wr{};
+                    if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr)) {
+                        const int padPx = static_cast<int>(m_glass.ShadowPadPx());
+                        RECT cardScreenRc{wr.left + padPx, wr.top + padPx, wr.right - padPx, wr.bottom - padPx};
+                        if (!PtInRect(&cardScreenRc, pt)) {
+                            // 若处于右键自定义弹窗保护窗口内，检查鼠标点中的窗口是否属于第三方托盘弹窗
+                            if (m_lastContextMenuTickMs != 0 &&
+                                (GetTickCount64() - m_lastContextMenuTickMs) < 3500) {
+                                HWND hitWnd = WindowFromPoint(pt);
+                                if (hitWnd) {
+                                    HWND hitRoot = GetAncestor(hitWnd, GA_ROOT);
+                                    if (!hitRoot) hitRoot = hitWnd;
+                                    const LONG_PTR style = GetWindowLongPtrW(hitRoot, GWL_STYLE);
+                                    const LONG_PTR exStyle = GetWindowLongPtrW(hitRoot, GWL_EXSTYLE);
+                                    if ((style & WS_POPUP) != 0 && (exStyle & WS_EX_TOPMOST) != 0 &&
+                                        hitRoot != hwnd) {
+                                        m_lastContextMenuTickMs = 0;
+                                        return 0;
+                                    }
+                                }
+                            }
+                            Hide();
+                        }
+                    }
+                }
             }
             return 0;
 
@@ -612,6 +800,25 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 m_scrollDip = mathx::Clamp(m_scrollDip - (delta > 0 ? 38.0f : -38.0f), 0.0f, maxSc);
                 RebuildVisibleTrayRects();
+                POINT cp{};
+                if (GetCursorPos(&cp) && ScreenToClient(hwnd, &cp)) {
+                    const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
+                    const float lx = static_cast<float>(cp.x) / m_dpiScale - padDip;
+                    const float ly = static_cast<float>(cp.y) / m_dpiScale - padDip;
+                    m_hoverTray = -1;
+                    m_hoverPin = false;
+                    m_hoverQuit = false;
+                    if (m_rcListViewport.Contains(lx, ly)) {
+                        for (size_t i = 0; i < m_trayHits.size(); ++i) {
+                            if (m_trayHits[i].cardRc.Contains(lx, ly)) {
+                                m_hoverTray = static_cast<int>(i);
+                                m_hoverPin = m_trayHits[i].pinRc.Contains(lx, ly);
+                                m_hoverQuit = !m_hoverPin && m_trayHits[i].quitRc.Contains(lx, ly);
+                                break;
+                            }
+                        }
+                    }
+                }
                 Redraw();
             }
             return 0;
@@ -659,26 +866,68 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             return 0;
         }
 
-        case WM_RBUTTONUP: {
-            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            if (m_rcListViewport.Contains(lx, ly)) {
-                for (const auto& hit : m_trayHits) {
-                    if (!hit.cardRc.Contains(lx, ly) || hit.appIndex >= m_bgApps.size()) continue;
-                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                    ClientToScreen(hwnd, &pt);
-                    ShowAppContextMenu(m_bgApps[hit.appIndex], pt.x, pt.y);
-                    return 0;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            if (msg == WM_LBUTTONDOWN) m_trayClicks.CaptureDown();
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            if (!m_visible) return 0;
+            const float pad = m_glass.ShadowPadPx() / m_dpiScale;
+            const float x = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - pad;
+            const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - pad;
+            const bool right = msg == WM_RBUTTONDOWN;
+            const BackgroundTrayApp* app = nullptr;
+            const int part = HitTrayPart(x, y, right, app);
+            if ((!right && part != 3) || !app || !m_trayMenuRequest.ForSameTarget(*app)) {
+                m_trayMenuRequest.Cancel();
+                m_exitViaTrayMenu = false;
+                KillTimer(m_hwnd, kTimerNativeTrayMenu);
+            }
+            if (right || part != 1) m_trayClicks.Cancel(m_hwnd, kTimerTrayClick);
+            m_trayPress.Bind(right, part, app);
+            if (m_trayPress.armed) {
+                const auto epoch = m_trayPressEpoch;
+                SetCapture(hwnd);
+                if (epoch != m_trayPressEpoch) return 0;
+                if (GetCapture() != hwnd) m_trayPress.Cancel();
+                else if (!right && part == 1 && m_visible) {
+                    const BackgroundTrayApp* current = nullptr;
+                    if (HitTrayPart(x, y, false, current) == 1)
+                        m_trayClicks.ObserveDown(hwnd, kTimerTrayClick, m_trayPress, current);
                 }
             }
             return 0;
         }
 
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+            if (msg == WM_CAPTURECHANGED && m_releasingTrayCapture) return 0;
+            ++m_trayPressEpoch;
+            m_trayPress.Cancel();
+            CancelTrayMenuRequest();
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        case WM_RBUTTONUP:
         case WM_LBUTTONUP: {
+            const auto press = std::exchange(m_trayPress, {});
+            const auto epoch = m_trayPressEpoch;
+            if (GetCapture() != hwnd) return 0;
+            m_releasingTrayCapture = true;
+            ReleaseCapture();
+            m_releasingTrayCapture = false;
+            if (epoch != m_trayPressEpoch || !m_visible) return 0;
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const bool right = msg == WM_RBUTTONUP;
+            const BackgroundTrayApp* chosenApp = nullptr;
+            const int part = HitTrayPart(lx, ly, right, chosenApp);
+            if (!press.Matches(right, part, chosenApp)) return 0;
+            if (right) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (chosenApp && ClientToScreen(hwnd, &pt)) ShowAppContextMenu(*chosenApp, pt.x, pt.y);
+                return 0;
+            }
 
             if (m_rcClose.Contains(lx, ly)) {
                 Hide();
@@ -702,7 +951,8 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             if (m_rcListViewport.Contains(lx, ly)) {
                 for (const auto& hit : m_trayHits) {
                     if (!hit.cardRc.Contains(lx, ly) || hit.appIndex >= m_bgApps.size()) continue;
-                    const BackgroundTrayApp chosen = m_bgApps[hit.appIndex];
+                    BackgroundTrayApp chosen = m_bgApps[hit.appIndex];
+                    chosen.origin = BackgroundTrayApp::Origin::Drawer;
                     if (hit.pinRc.Contains(lx, ly)) {
                         if (m_callbacks.onTogglePinTrayApp) m_callbacks.onTogglePinTrayApp(chosen.pinKey);
                         RefreshIcons(true);
@@ -710,21 +960,21 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                         return 0;
                     }
                     if (hit.quitRc.Contains(lx, ly)) {
-                        m_bgApps.erase(m_bgApps.begin() + static_cast<ptrdiff_t>(hit.appIndex));
-                        m_hoverTray = -1;
-                        m_hoverQuit = false;
-                        RebuildVisibleTrayRects();
-                        Redraw();
-                        HWND popupHwnd = m_hwnd;
-                        TrayBridge::QuitBackgroundApp(chosen, [popupHwnd]() {
-                            if (popupHwnd && IsWindow(popupHwnd)) {
-                                PostMessageW(popupHwnd, kMsgTrayAsyncRefreshed, 1, 0);
-                            }
-                        });
+                        // TB-03：抽屉红「×」直接触发安全退出流程（已含文档软件保护与关闭到托盘 1s 宽限判定）
+                        TrayBridge::QuitBackgroundApp(chosen,
+                            TrayBridge::RefreshSignal(m_hwnd, kMsgTrayAsyncRefreshed, 1, m_trayLifetime));
                         return 0;
                     }
-                    // 操作后保持托盘抽屉打开，由用户手动关闭
-                    TrayBridge::ActivateOrLaunchBackgroundApp(chosen);
+                    // Item 7：唤醒后台应用后自动收起托盘抽屉，避免遮挡刚唤出的应用主窗
+                    const auto tap = m_trayClicks.Press(m_hwnd, kTimerTrayClick, chosen,
+                        {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+                    if (tap == TrayBridge::TrayClicks::Result::Pending ||
+                        tap == TrayBridge::TrayClicks::Result::Ignore) return 0;
+                    chosen.trayInputAt = m_trayClicks.InputAt();
+                    Hide();
+                    TrayBridge::ActivateOrLaunchBackgroundApp(chosen, nullptr,
+                        tap == TrayBridge::TrayClicks::Result::Double
+                            ? TrayBridge::TrayGesture::Double : TrayBridge::TrayGesture::Single);
                     return 0;
                 }
             }

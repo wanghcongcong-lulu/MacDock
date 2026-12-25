@@ -136,10 +136,14 @@ void GlassSurfaceWindow::Attach(HWND hwnd, CompositionHost& host, GraphicsDevice
 void GlassSurfaceWindow::SetCardTransform(float offsetXPx, float offsetYPx, float scale, float opacity) {
     if (!m_cardVisual) return;
     const float sc = mathx::Clamp(scale, 0.5f, 1.5f);
+    const bool unityScale = std::fabs(sc - 1.0f) < 0.001f;
+    const float effSc = unityScale ? 1.0f : sc;
+    const float effOffX = unityScale ? std::round(offsetXPx) : offsetXPx;
+    const float effOffY = unityScale ? std::round(offsetYPx) : offsetYPx;
     m_cardVisual.CenterPoint({static_cast<float>(m_winWidthPx) * 0.5f,
                               static_cast<float>(m_winHeightPx) * 0.5f, 0.0f});
-    m_cardVisual.Scale({sc, sc, 1.0f});
-    m_cardVisual.Offset({offsetXPx, offsetYPx, 0.0f});
+    m_cardVisual.Scale({effSc, effSc, 1.0f});
+    m_cardVisual.Offset({effOffX, effOffY, 0.0f});
     m_cardVisual.Opacity(mathx::Clamp(opacity, 0.0f, 1.0f));
 }
 
@@ -149,7 +153,8 @@ void GlassSurfaceWindow::ConfigureCard(float cardWidthDip, float cardHeightDip, 
     m_fullWindow = false;
     m_menuBarMode = false;
     m_useThemeTintRgb = useThemeTintRgb;
-    m_dpiScale = std::max(1.0f, dpiScale);
+    // Settings and search may be fitted below 96 DPI on a small work area.
+    m_dpiScale = std::max(0.01f, dpiScale);
     m_theme = theme;
     m_blurSigmaDip = blurSigmaDip;
     m_cornerRadiusDip = cornerRadiusDip;
@@ -295,13 +300,15 @@ void GlassSurfaceWindow::ConfigureMenuBar(int widthPx, int heightPx, float dpiSc
     RebuildBackdropBrush();
 }
 
-void GlassSurfaceWindow::SetMenuBarBackdropState(bool enableBlur, RgbaColor tint, float barOpacity) {
+void GlassSurfaceWindow::SetMenuBarBackdropState(bool enableBlur, RgbaColor tint, float barOpacity,
+                                                 float customBlurSigmaDip) {
     if (!m_menuBarMode || !m_hwnd) return;
     if (barOpacity >= 0.0f) {
         m_tintAlphaOverride = mathx::Clamp(barOpacity, 0.0f, 0.85f);
     }
     m_menuBarCustomBlur = enableBlur;
     m_menuBarCustomTint = tint;
+    m_menuBarCustomSigmaDip = customBlurSigmaDip;
     m_menuBarHasCustomState = true;
 
     // 关键修复（根治 Finder 栏设置透明度后自动变黑）：
@@ -315,10 +322,17 @@ void GlassSurfaceWindow::SetMenuBarBackdropState(bool enableBlur, RgbaColor tint
     }
 
     const float op = mathx::Clamp(m_tintAlphaOverride, 0.0f, 0.85f);
-    if (enableBlur && op > 0.001f && m_theme.transparency) {
+    const bool hasCustomSigma = (customBlurSigmaDip >= 0.0f);
+    const bool wantBlur = enableBlur && m_host && m_host->CanSampleBackdrop() && m_theme.transparency &&
+                          (hasCustomSigma ? (customBlurSigmaDip > 0.5f) : (op > 0.001f));
+    if (wantBlur) {
         if (m_backdropSupported && m_hostBackdrop && m_host) {
-            const float sigmaPx = std::max(3.0f, (5.0f + op * 28.0f) * m_dpiScale);
-            const float backdropOp = mathx::Clamp(op / 0.14f, 0.0f, 1.0f);
+            const float sigmaPx = hasCustomSigma
+                                      ? std::max(1.5f, customBlurSigmaDip * m_dpiScale)
+                                      : std::max(3.0f, (5.0f + op * 28.0f) * m_dpiScale);
+            const float backdropOp = hasCustomSigma
+                                         ? mathx::Clamp(customBlurSigmaDip / 6.0f, 0.0f, 1.0f)
+                                         : mathx::Clamp(op / 0.14f, 0.0f, 1.0f);
             const bool needRebuildBrush =
                 !m_lastMbValid || !m_lastMbBlur || std::fabs(m_lastMbSigmaPx - sigmaPx) > 0.35f;
             if (needRebuildBrush) {
@@ -349,7 +363,10 @@ void GlassSurfaceWindow::SetMenuBarBackdropState(bool enableBlur, RgbaColor tint
                 m_backdrop.IsVisible(true);
                 EnsureMicroNoise();
                 if (m_noise) {
-                    m_noise.Opacity(0.011f * mathx::Clamp(op / 0.16f, 0.0f, 1.0f));
+                    const float noiseScale = hasCustomSigma
+                                                 ? mathx::Clamp(customBlurSigmaDip / 14.0f, 0.0f, 1.0f)
+                                                 : mathx::Clamp(op / 0.16f, 0.0f, 1.0f);
+                    m_noise.Opacity(0.011f * noiseScale);
                     m_noise.IsVisible(true);
                 }
             }
@@ -359,7 +376,7 @@ void GlassSurfaceWindow::SetMenuBarBackdropState(bool enableBlur, RgbaColor tint
             m_lastMbValid = true;
             m_lastMbBlur = false;
             if (m_noise) m_noise.IsVisible(false);
-            if (op >= 0.08f) {
+            if (op >= 0.08f || (hasCustomSigma && customBlurSigmaDip >= 4.0f)) {
                 SetHwndBlurBehind(m_hwnd, true, false, 0);
                 m_wcaBlurActive = true;
             }
@@ -382,7 +399,8 @@ void GlassSurfaceWindow::ReapplyWindowBlurAccent() {
     EnableHwndHostBackdrop(m_hwnd);
     m_lastMbValid = false;
     if (m_menuBarHasCustomState) {
-        SetMenuBarBackdropState(m_menuBarCustomBlur, m_menuBarCustomTint, m_tintAlphaOverride);
+        SetMenuBarBackdropState(m_menuBarCustomBlur, m_menuBarCustomTint, m_tintAlphaOverride,
+                                m_menuBarCustomSigmaDip);
         return;
     }
     const auto a = static_cast<uint8_t>(std::lround(mathx::Clamp(m_tintAlphaOverride, 0.0f, 0.85f) * 255.0f));
@@ -454,7 +472,8 @@ void GlassSurfaceWindow::RebuildBackdropBrush() {
 
     if (m_menuBarMode) {
         if (m_menuBarHasCustomState) {
-            SetMenuBarBackdropState(m_menuBarCustomBlur, m_menuBarCustomTint, m_tintAlphaOverride);
+            SetMenuBarBackdropState(m_menuBarCustomBlur, m_menuBarCustomTint, m_tintAlphaOverride,
+                                    m_menuBarCustomSigmaDip);
             return;
         }
         ReapplyWindowBlurAccent();
@@ -462,7 +481,7 @@ void GlassSurfaceWindow::RebuildBackdropBrush() {
     }
 
     const bool hideForZeroAlpha = (m_tintAlphaOverride >= 0.0f && m_tintAlphaOverride < 0.012f);
-    const bool glass = !hideForZeroAlpha && m_backdropSupported && m_theme.transparency && m_hostBackdrop &&
+    const bool glass = !hideForZeroAlpha && m_host && m_host->CanSampleBackdrop() && m_backdropSupported && m_theme.transparency && m_hostBackdrop &&
                        (m_blurSigmaDip > 0.5f);
     // 当显式启用折射模糊 (m_blurSigmaDip >= 4.0) 且非零透明时（如纯液态玻璃卡片低底色 0.035~0.12），保持 100% 折射清晰度，
     // 仅在全透明无模糊卡片 (hideForZeroAlpha 或 m_blurSigmaDip <= 0.5) 时完全隐藏背景模糊与投影！
@@ -544,22 +563,35 @@ void GlassSurfaceWindow::RebuildBackdropBrush() {
                                    : mathx::Clamp(m_tintAlphaOverride, 0.0f, 0.96f);
         alpha = static_cast<uint8_t>(std::lround(effAlpha * 255.0f));
     }
+    // A missing or failed backdrop must not leave a transparent text panel.
+    // A deliberate clear launchpad / zero-alpha surface stays clear.
+    if (!hideForZeroAlpha && m_blurSigmaDip>0.5f && (!glass || !m_lastBgGlass)) {
+        if (!m_theme.transparency) alpha=255;
+        else if (m_tintAlphaOverride>=0.40f || m_tintAlphaOverride<0.0f)
+            alpha=std::max<uint8_t>(alpha,m_theme.dark ? 245 : 246);
+        else alpha=std::max<uint8_t>(alpha,m_theme.dark ? 145 : 128);
+    }
     const RgbaColor tint = m_useThemeTintRgb
                                ? RgbaColor{m_theme.tint.r, m_theme.tint.g, m_theme.tint.b, alpha}
-                               : (m_theme.dark ? RgbaColor{18, 22, 32, alpha} : RgbaColor{246, 250, 255, alpha});
+                               : (m_theme.dark ? RgbaColor{27, 29, 34, alpha} : RgbaColor{247, 249, 253, alpha});
     m_tintBrush.Color(tint.ToWinRT());
 }
 
 void GlassSurfaceWindow::RedrawShadow() {
     if (!m_host || !m_gfx || m_winWidthPx <= 0 || m_winHeightPx <= 0) return;
 
-    if (!m_shadowSurface) {
-        m_shadowSurface = m_host->CreateDrawingSurface(m_winWidthPx, m_winHeightPx);
-        auto b = m_host->GetCompositor().CreateSurfaceBrush(m_shadowSurface);
-        b.Stretch(wuc::CompositionStretch::Fill);
-        m_shadow.Brush(b);
-    } else {
-        m_shadowSurface.Resize({m_winWidthPx, m_winHeightPx});
+    try {
+        if (!m_shadowSurface) {
+            m_shadowSurface = m_host->CreateDrawingSurface(m_winWidthPx, m_winHeightPx);
+            auto b = m_host->GetCompositor().CreateSurfaceBrush(m_shadowSurface);
+            b.Stretch(wuc::CompositionStretch::Fill);
+            m_shadow.Brush(b);
+        } else {
+            m_shadowSurface.Resize({m_winWidthPx, m_winHeightPx});
+        }
+    } catch (const winrt::hresult_error& e) {
+        m_host->NoteFailure(e.code().value);
+        return;
     }
 
     const float rPx = std::round(m_cornerRadiusDip * m_dpiScale);
@@ -577,8 +609,12 @@ void GlassSurfaceWindow::RedrawShadow() {
                                       rPx, rPx),
                     black.get());
             }
-            resCtx->EndDraw();
+            const HRESULT endHr = resCtx->EndDraw();
             resCtx->SetTarget(nullptr);
+            if (FAILED(endHr)) {
+                m_host->NoteFailure(endHr);
+                return;
+            }
             cmd->Close();
         }
     }

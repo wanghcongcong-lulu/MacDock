@@ -27,30 +27,54 @@ struct Spring {
     float target = 0.0f;
 
     void Snap(float v) {
-        value = target = v;
+        const float safe = std::isfinite(v) ? v : 0.0f;
+        value = target = safe;
         velocity = 0.0f;
     }
 
     bool IsSettled(float epsilon) const {
-        return std::fabs(value - target) <= epsilon && std::fabs(velocity) <= epsilon * 10.0f;
+        if (!std::isfinite(value) || !std::isfinite(velocity) || !std::isfinite(target)) {
+            return false;
+        }
+        const float eps = (std::isfinite(epsilon) && epsilon >= 0.0f) ? epsilon : 1e-4f;
+        return std::fabs(value - target) <= eps && std::fabs(velocity) <= eps * 10.0f;
     }
 
     // 返回 true 表示仍在运动。
     bool Step(float dt, const SpringParams& p, float epsilon) {
-        if (IsSettled(epsilon)) {
+        // P1-2 防护：任意状态/参数出现 NaN/Inf 时立刻吸附到有限目标并返回静止，杜绝主循环永久空转！
+        if (!std::isfinite(value) || !std::isfinite(velocity) || !std::isfinite(target) ||
+            !std::isfinite(p.stiffness) || !std::isfinite(p.damping)) {
+            const float safeTarget = std::isfinite(target) ? target : 0.0f;
+            value = safeTarget;
+            target = safeTarget;
+            velocity = 0.0f;
+            return false;
+        }
+        const float eps = (std::isfinite(epsilon) && epsilon >= 0.0f) ? epsilon : 1e-4f;
+        if (IsSettled(eps)) {
             value = target;
             velocity = 0.0f;
             return false;
         }
+        if (!std::isfinite(dt) || dt <= 0.0f) {
+            return true;
+        }
+        const float clampedDt = std::min(dt, 0.25f);
         constexpr float kMaxSubStep = 1.0f / 480.0f;
-        const int steps = std::max(1, static_cast<int>(std::ceil(dt / kMaxSubStep)));
-        const float h = dt / static_cast<float>(steps);
+        const int steps = std::max(1, static_cast<int>(std::ceil(clampedDt / kMaxSubStep)));
+        const float h = clampedDt / static_cast<float>(steps);
         for (int i = 0; i < steps; ++i) {
             const float accel = -p.stiffness * (value - target) - p.damping * velocity;
             velocity += accel * h;
             value += velocity * h;
+            if (!std::isfinite(value) || !std::isfinite(velocity)) {
+                value = target;
+                velocity = 0.0f;
+                return false;
+            }
         }
-        if (IsSettled(epsilon)) {
+        if (IsSettled(eps)) {
             value = target;
             velocity = 0.0f;
             return false;

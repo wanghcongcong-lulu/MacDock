@@ -54,6 +54,8 @@ struct IslandHubAlert {
     Kind kind = Kind::WeChatMessage;
     std::wstring title;
     std::wstring body;
+    HWND popup = nullptr;
+    DWORD popupPid = 0;
 };
 
 class IslandHubService {
@@ -75,6 +77,7 @@ public:
                                          const std::wstring& title, const std::wstring& body,
                                          uintptr_t targetHwnd = 0);
     static void NotifyIslandAppHandled(const std::wstring& appKey);
+    static bool TakeIslandAction(const std::wstring& ticket, std::wstring& key, std::wstring& hint);
 
 private:
     struct SharedState {

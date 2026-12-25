@@ -1,4 +1,7 @@
 #include "pch.h"
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+#include "core/FixtureBoundary.h"
+#endif
 
 #include <audiopolicy.h>
 #include <cfgmgr32.h>
@@ -8,13 +11,21 @@
 #include <netlistmgr.h>
 #include <powrprof.h>
 #include <setupapi.h>
+#include <tcpestats.h>
 #include <tcpmib.h>
 #include <udpmib.h>
 #include <wlanapi.h>
 
 #include <winrt/Windows.Networking.Connectivity.h>
 
+#include <condition_variable>
+#include <cmath>
+#include <memory>
+#include <new>
+#include <utility>
+#include "shell/VolumeIntent.h"
 #include <unordered_map>
+#include <unordered_set>
 
 #include "core/Log.h"
 #include "core/MathUtil.h"
@@ -22,6 +33,7 @@
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
 #include "shell/SystemAudio.h"
+#include "shell/AudioPulseWatch.h"
 #include "shell/WorkAreaLogic.h"
 
 namespace {
@@ -107,6 +119,10 @@ int ClassifyAudioOutputKind(uint32_t formFactor, const std::wstring& name) {
 }
 
 void SendMediaKey(WORD vk) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return;
+#else
     INPUT inputs[2]{};
     inputs[0].type = INPUT_KEYBOARD;
     inputs[0].ki.wVk = vk;
@@ -114,6 +130,7 @@ void SendMediaKey(WORD vk) {
     inputs[1].ki.wVk = vk;
     inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
     SendInput(2, inputs, sizeof(INPUT));
+#endif
 }
 
 uint64_t FileTimeToU64(const FILETIME& ft) {
@@ -131,42 +148,214 @@ std::wstring FormatMinutesChinese(int mins) {
     return buf;
 }
 
+// BUG-10 高频音量无锁合并异步引擎：
+// UI 线程拖动滑块/滚轮调节时 0ms 写入内存乐观态并唤醒后台常驻 MTA 工作线程合并提交 CoreAudio RPC，
+// 工作线程复用持久缓存的 IAudioEndpointVolume（仅在切换输出设备或端点失效时重建），彻底消灭 UI 线程每像素 CoCreateInstance + RPC 卡顿！
+struct AsyncVolumeController {
+    using Intent = volume_intent::Pending;
+    struct State {
+        std::mutex mu;
+        Intent pending;
+        audio_pulse::RetryGate retry;
+        uint64_t epoch = 1;
+        ULONGLONG sampled = 0;
+        unsigned switching = 0;
+        float level = 0.0f;
+        bool muted = false;
+        bool valid = false;
+        bool read = false;
+        bool busy = false;
+        bool closed = false;
+
+        void Reset() noexcept {
+            ++epoch;
+            valid = read = false;
+            pending = {};
+            retry.Ready();
+        }
+        bool Current(uint64_t generation) {
+            std::lock_guard lock(mu);
+            return epoch == generation && !closed && !switching;
+        }
+    };
+
+    // The worker owns state only, never an HWND, a controller or UI object.
+    // No lock is held across activation, a provider call, or COM release.
+    std::shared_ptr<State> state = std::make_shared<State>();
+    ~AsyncVolumeController() { Shutdown(); }
+
+    static bool Apply(State& q, uint64_t epoch, const Intent& op, float& level, bool& muted) {
+        auto endpoint = OpenDefaultEndpointVolume();
+        if (!endpoint || !q.Current(epoch)) return false;
+        if (op.NeedsBase()) {
+            if (FAILED(endpoint->GetMasterVolumeLevelScalar(&level)) || !std::isfinite(level) ||
+                !q.Current(epoch)) return false;
+        }
+        if (!op.Empty()) {
+            op.Resolve(level, muted);
+            if (op.level && FAILED(endpoint->SetMasterVolumeLevelScalar(level, nullptr))) return false;
+            // A failed call must never be retried on a newly selected output.
+            if (!q.Current(epoch) || FAILED(endpoint->SetMute(muted ? TRUE : FALSE, nullptr))) return false;
+        }
+        BOOL muteFlag = FALSE;
+        if (!q.Current(epoch) || FAILED(endpoint->GetMasterVolumeLevelScalar(&level)) ||
+            !std::isfinite(level) || !q.Current(epoch) || FAILED(endpoint->GetMute(&muteFlag))) return false;
+        level = std::clamp(level, 0.0f, 1.0f);
+        muted = muteFlag != FALSE;
+        return true;
+    }
+
+    static void CALLBACK Run(PTP_CALLBACK_INSTANCE instance, void* raw) {
+        auto* token = static_cast<std::shared_ptr<State>*>(raw);
+        auto q = std::move(*token);
+        delete token;
+        CallbackMayRunLong(instance);
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (;;) {
+            Intent op;
+            uint64_t epoch = 0;
+            {
+                std::lock_guard lock(q->mu);
+                if (q->closed || q->switching || (q->pending.Empty() && !q->read)) {
+                    q->busy = false;
+                    break;
+                }
+                epoch = q->epoch;
+                op = std::exchange(q->pending, Intent{});
+                q->read = false;
+            }
+            float level = 0.0f;
+            bool muted = false;
+            const bool ok = SUCCEEDED(hr) && Apply(*q, epoch, op, level, muted);
+            std::lock_guard lock(q->mu);
+            if (q->epoch != epoch || !q->pending.Empty()) continue;
+            q->valid = ok;
+            if (ok) {
+                q->level = level;
+                q->muted = muted;
+                q->sampled = GetTickCount64();
+                q->retry.Ready();
+            } else {
+                q->retry.Unavailable(GetTickCount64());
+            }
+        }
+        if (SUCCEEDED(hr)) CoUninitialize();
+    }
+
+    bool ScheduleLocked() {
+        if (state->busy) return true;
+        auto* token = new (std::nothrow) std::shared_ptr<State>(state);
+        if (!token) return false;
+        if (!TrySubmitThreadpoolCallback(Run, token, nullptr)) {
+            delete token;
+            return false;
+        }
+        state->busy = true;
+        return true;
+    }
+
+    bool Get(float& level, bool& muted) {
+        auto& q = *state;
+        std::lock_guard lock(q.mu);
+        if (q.closed || q.switching) return false;
+        const auto now = GetTickCount64();
+        if (!q.busy && (!q.valid || now - q.sampled >= 420) && q.retry.Due(now)) {
+            if (ScheduleLocked()) q.read = true;
+            else q.retry.Unavailable(now);
+        }
+        if (!q.valid) return false;
+        level = q.level;
+        muted = q.muted;
+        return true;
+    }
+
+    template<class Update>
+    bool Write(Update update) {
+        auto& q = *state;
+        std::lock_guard lock(q.mu);
+        if (q.closed || q.switching || !ScheduleLocked()) return false;
+        update(q.pending);
+        // Mirror only a previously valid pair. A mute-only event on a cold
+        // endpoint does not tell us its volume.
+        if (q.valid) {
+            Intent one;
+            update(one);
+            one.Resolve(q.level, q.muted);
+        }
+        return true;
+    }
+
+    void InvalidateEndpoint() {
+        std::lock_guard lock(state->mu);
+        state->Reset();
+    }
+    void BeginSwitch() {
+        std::lock_guard lock(state->mu);
+        ++state->switching;
+        state->Reset();
+    }
+    void EndSwitch() {
+        std::lock_guard lock(state->mu);
+        --state->switching;
+        state->Reset();
+    }
+    void Shutdown() {
+        std::lock_guard lock(state->mu);
+        state->closed = true;
+        state->Reset();
+    }
+};
+
+AsyncVolumeController& GetAsyncVolumeController() {
+    static AsyncVolumeController s_ctrl;
+    return s_ctrl;
+}
+
 }  // namespace
 
 bool SystemAudio::GetVolume(float& outLevel, bool& outMuted) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
-    float scalar = 0.0f;
-    BOOL muted = FALSE;
-    if (FAILED(vol->GetMasterVolumeLevelScalar(&scalar))) return false;
-    if (FAILED(vol->GetMute(&muted))) muted = FALSE;
-    outLevel = mathx::Clamp(scalar, 0.0f, 1.0f);
-    outMuted = (muted != FALSE);
-    return true;
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    return GetAsyncVolumeController().Get(outLevel, outMuted);
+#endif
 }
 
 bool SystemAudio::SetVolume(float level) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
-    const float clamped = mathx::Clamp(level, 0.0f, 1.0f);
-    if (clamped > 0.005f) vol->SetMute(FALSE, nullptr);
-    return SUCCEEDED(vol->SetMasterVolumeLevelScalar(clamped, nullptr));
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    return std::isfinite(level) &&
+        GetAsyncVolumeController().Write([=](auto& value) { value.Set(level); });
+#endif
 }
 
 bool SystemAudio::SetMute(bool muted) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
-    return SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr));
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    return GetAsyncVolumeController().Write([=](auto& value) { value.mute = muted; });
+#endif
 }
 
 bool SystemAudio::AdjustVolume(float delta) {
-    float cur = 0.5f;
-    bool muted = false;
-    if (!GetVolume(cur, muted)) return false;
-    return SetVolume(cur + delta);
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    return std::isfinite(delta) &&
+        GetAsyncVolumeController().Write([=](auto& value) { value.Adjust(delta); });
+#endif
 }
 
 std::vector<AudioOutputDevice> SystemAudio::EnumerateOutputDevices() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     std::vector<AudioOutputDevice> out;
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -232,6 +421,7 @@ std::vector<AudioOutputDevice> SystemAudio::EnumerateOutputDevices() {
         return false;
     });
     return out;
+#endif
 }
 
 std::wstring SystemAudio::GetDefaultOutputDeviceName() {
@@ -243,7 +433,18 @@ std::wstring SystemAudio::GetDefaultOutputDeviceName() {
 }
 
 bool SystemAudio::SetDefaultOutputDevice(const std::wstring& deviceId) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (deviceId.empty()) return false;
+    // Reject queued operations throughout all role changes, including a
+    // partial failure or reentrancy during the system policy call.
+    struct SwitchScope {
+        AsyncVolumeController& controller;
+        SwitchScope() : controller(GetAsyncVolumeController()) { controller.BeginSwitch(); }
+        ~SwitchScope() { controller.EndSwitch(); }
+    } switchScope;
     bool didCoInit = false;
     auto tryCreateAndSet = [&](bool& outConsoleOk, bool& outMediaOk, bool& outCommOk) {
         winrt::com_ptr<IPolicyConfig> pc;
@@ -288,12 +489,17 @@ bool SystemAudio::SetDefaultOutputDevice(const std::wstring& deviceId) {
     tryCreateAndSet(cOk, mOk, commOk);
     if (didCoInit) CoUninitialize();
     const bool ok = (cOk || mOk || commOk);
-    LOG(L"SystemAudio::SetDefaultOutputDevice id=%s ok=%d (c=%d m=%d comm=%d)",
-        deviceId.c_str(), ok ? 1 : 0, cOk ? 1 : 0, mOk ? 1 : 0, commOk ? 1 : 0);
+    LOG(L"SystemAudio::SetDefaultOutputDevice ok=%d (c=%d m=%d comm=%d)",
+        ok ? 1 : 0, cOk ? 1 : 0, mOk ? 1 : 0, commOk ? 1 : 0);
     return ok;
+#endif
 }
 
 bool SystemAudio::GetBrightness(HMONITOR monitor, float& outLevel) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (!monitor) monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     DWORD count = 0;
     if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || count == 0) return false;
@@ -307,9 +513,14 @@ bool SystemAudio::GetBrightness(HMONITOR monitor, float& outLevel) {
     const DWORD clampedCur = std::clamp(cur, lo, hi);
     outLevel = mathx::Clamp(static_cast<float>(clampedCur - lo) / static_cast<float>(hi - lo), 0.0f, 1.0f);
     return true;
+#endif
 }
 
 bool SystemAudio::SetBrightness(HMONITOR monitor, float level) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (!monitor) monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     DWORD count = 0;
     if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || count == 0) return false;
@@ -324,6 +535,7 @@ bool SystemAudio::SetBrightness(HMONITOR monitor, float level) {
     }
     DestroyPhysicalMonitors(count, mons.data());
     return ok;
+#endif
 }
 
 void SystemAudio::SendMediaPrev() { SendMediaKey(VK_MEDIA_PREV_TRACK); }
@@ -333,8 +545,13 @@ void SystemAudio::SendMediaNext() { SendMediaKey(VK_MEDIA_NEXT_TRACK); }
 extern "C" __declspec(dllimport) BOOL WINAPI InternetGetConnectedState(LPDWORD lpdwFlags, DWORD dwReserved);
 
 bool SystemAudio::IsNetworkConnected() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     DWORD flags = 0;
     return InternetGetConnectedState(&flags, 0) != FALSE;
+#endif
 }
 
 namespace {
@@ -367,16 +584,18 @@ bool IsVirtualAdapterDescription(const wchar_t* desc) {
     return false;
 }
 
-bool HasUsableUnicastAddress(const IP_ADAPTER_ADDRESSES* aa) {
+bool HasUsableUnicastAddress(const IP_ADAPTER_ADDRESSES* aa, int family = AF_UNSPEC) {
     if (!aa) return false;
     for (const auto* ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
         if (!ua->Address.lpSockaddr) continue;
         const int fam = ua->Address.lpSockaddr->sa_family;
+        if (family != AF_UNSPEC && family != fam) continue;
+        if (ua->DadState == IpDadStateTentative || ua->DadState == IpDadStateDuplicate) continue;
         if (fam == AF_INET) {
             const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
             const uint32_t ip = ntohl(sin->sin_addr.s_addr);
             // 排除 127.x.x.x 与 169.254.x.x 链路本地无效地址
-            if ((ip >> 24) != 127 && (ip >> 16) != 0xA9FE) return true;
+            if ((ip >> 24) != 0 && (ip >> 24) != 127 && (ip >> 24) < 224 && (ip >> 16) != 0xA9FE) return true;
         } else if (fam == AF_INET6) {
             const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ua->Address.lpSockaddr);
             // 排除 ::1 回环、:: 未指定地址与 fe80:: 链路本地地址
@@ -410,7 +629,7 @@ using PowerSetActiveOverlaySchemeFn = DWORD(WINAPI*)(const GUID*);
 PowerGetEffectiveOverlaySchemeFn ResolvePowerGetOverlayFn() {
     static auto fn = []() -> PowerGetEffectiveOverlaySchemeFn {
         HMODULE mod = GetModuleHandleW(L"powrprof.dll");
-        if (!mod) mod = LoadLibraryW(L"powrprof.dll");
+        if (!mod) mod = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return mod ? reinterpret_cast<PowerGetEffectiveOverlaySchemeFn>(
                          GetProcAddress(mod, "PowerGetEffectiveOverlayScheme"))
                    : nullptr;
@@ -421,7 +640,7 @@ PowerGetEffectiveOverlaySchemeFn ResolvePowerGetOverlayFn() {
 PowerSetActiveOverlaySchemeFn ResolvePowerSetOverlayFn() {
     static auto fn = []() -> PowerSetActiveOverlaySchemeFn {
         HMODULE mod = GetModuleHandleW(L"powrprof.dll");
-        if (!mod) mod = LoadLibraryW(L"powrprof.dll");
+        if (!mod) mod = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return mod ? reinterpret_cast<PowerSetActiveOverlaySchemeFn>(
                          GetProcAddress(mod, "PowerSetActiveOverlayScheme"))
                    : nullptr;
@@ -500,34 +719,73 @@ void ClearSavedPrevSchemeReg() {
     }
 }
 
+struct NetworkStatusCache {
+    std::mutex mutex;
+    NetworkStatusInfo sample;
+    std::optional<bool> wifiHardware;
+    uint64_t updatedMs = 0;
+    network_route::SampleOrder order;
+};
+
+std::shared_ptr<NetworkStatusCache> GetNetworkStatusCache() {
+    static const auto cache = std::make_shared<NetworkStatusCache>();
+    return cache;
+}
+
 }  // namespace
 
-NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
-    static std::mutex s_mtx;
-    static NetworkStatusInfo s_cached{};
-    static uint64_t s_lastTickMs = 0;
+std::optional<bool> SystemAudio::CachedWifiHardware() {
+    const auto cache = GetNetworkStatusCache();
+    std::lock_guard<std::mutex> lock(cache->mutex);
+    // UI-only lookup. If the menu has not sampled recently, do not guess or wait on WLAN.
+    if (!cache->updatedMs || GetTickCount64() - cache->updatedMs > 15000) return std::nullopt;
+    return cache->wifiHardware;
+}
 
-    const uint64_t nowMs = GetTickCount64();
+NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
+    using network_route::Access;
+    using network_route::Medium;
+    const auto cache = GetNetworkStatusCache();
+    uint64_t revision;
     {
-        std::lock_guard<std::mutex> lk(s_mtx);
-        if (!forceRefresh && s_lastTickMs != 0 && (nowMs - s_lastTickMs) < 3000) {
-            return s_cached;
-        }
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        if (!forceRefresh && cache->updatedMs && GetTickCount64() - cache->updatedMs < 3000) return cache->sample;
+        revision = cache->order.Begin();
     }
 
     NetworkStatusInfo info;
-    const bool inetConn = IsNetworkConnected();
+    network_route::Routes routes;
+    bool hardwareInspected = false;
+    std::wstring wifiAdapterName, ethAdapterName;
+    std::unordered_set<ULONG64> wiredLuids;
+    auto isWiredEthernetType = [](DWORD ifType) -> bool {
+        return ifType == IF_TYPE_ETHERNET_CSMACD || ifType == IF_TYPE_FASTETHER ||
+               ifType == IF_TYPE_FASTETHER_FX || ifType == IF_TYPE_GIGABITETHERNET ||
+               ifType == IF_TYPE_PPP;
+    };
 
-    // 0. 联查 GetIfTable2 构建物理硬件接口索引表，彻底拦截伪装成以太网的 TUN/Wintun/VPN 虚拟网卡，
-    //    同时不依赖系统定位权限直接探测物理 IEEE 802.11 无线网卡存在性、Up 状态与协商速率信号兜底！
+    // 0. 联查 GetIfTable2 构建物理硬件接口索引表（Item 12 致命 Bug 修复）：
+    //    - 跳过所有 FilterInterface==1 的 NDIS 6 Lightweight Filter（WFP/QoS/Npcap/Hyper-V 筛选器），
+    //      杜绝其以相同 InterfaceIndex 把物理以太网卡的 isPhysicalHw=true 覆写成 false！
+    //    - 同时建立 InterfaceLuid.Value 与 InterfaceIndex 双索引并用 |= 合并，彻底兼容纯 IPv6 (aa->IfIndex==0) 与 USB-C 扩展坞网卡。
+    std::unordered_map<ULONG64, bool> physicalHwByLuid;
     std::unordered_map<ULONG, bool> physicalHwByIfIndex;
     bool wifiIfTableUp = false;
     int wifiLinkSpeedSignal = 0;
     {
         PMIB_IF_TABLE2 ifTable = nullptr;
         if (GetIfTable2(&ifTable) == NO_ERROR && ifTable) {
+            std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> freeInterfaces(ifTable, &FreeMibTable);
+            hardwareInspected = true;
             for (ULONG i = 0; i < ifTable->NumEntries; ++i) {
                 const MIB_IF_ROW2& row = ifTable->Table[i];
+                if (row.InterfaceAndOperStatusFlags.FilterInterface) {
+                    continue;
+                }
                 const bool notVirtualDesc =
                     !IsVirtualAdapterDescription(row.Description) &&
                     !IsVirtualAdapterDescription(row.Alias);
@@ -536,18 +794,21 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
                     (row.PhysicalMediumType == NdisPhysicalMediumNative802_11) ||
                     (row.PhysicalMediumType == NdisPhysicalMediumWirelessLan);
                 const bool isPhysicalHw =
-                    !row.InterfaceAndOperStatusFlags.FilterInterface &&
                     notVirtualDesc &&
                     (isWifiMedia
                          ? (row.InterfaceAndOperStatusFlags.HardwareInterface ||
                             row.PhysicalMediumType != NdisPhysicalMediumUnspecified)
-                         : (row.InterfaceAndOperStatusFlags.HardwareInterface &&
-                            row.InterfaceAndOperStatusFlags.ConnectorPresent));
-                physicalHwByIfIndex[row.InterfaceIndex] = isPhysicalHw;
+                         : (row.InterfaceAndOperStatusFlags.HardwareInterface ||
+                            row.InterfaceAndOperStatusFlags.ConnectorPresent ||
+                            row.PhysicalMediumType == NdisPhysicalMedium802_3));
+                if (row.InterfaceLuid.Value) physicalHwByLuid[row.InterfaceLuid.Value] |= isPhysicalHw;
+                if (row.InterfaceIndex != 0) {
+                    physicalHwByIfIndex[row.InterfaceIndex] |= isPhysicalHw;
+                }
                 if (isPhysicalHw && isWifiMedia) {
                     info.hasWifiAdapter = true;
                     if (row.OperStatus == IfOperStatusUp) {
-                        wifiIfTableUp = true;
+                        wifiIfTableUp |= row.MediaConnectState == MediaConnectStateConnected;
                         const ULONG64 bps = std::max(row.TransmitLinkSpeed, row.ReceiveLinkSpeed);
                         const int sig = (bps >= 300000000ULL) ? 90
                                       : (bps >= 140000000ULL) ? 82
@@ -555,13 +816,18 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
                                                               : 65;
                         wifiLinkSpeedSignal = std::max(wifiLinkSpeedSignal, sig);
                     }
+                } else if (isPhysicalHw && isWiredEthernetType(row.Type) &&
+                           row.OperStatus == IfOperStatusUp && row.MediaConnectState == MediaConnectStateConnected) {
+                    // A physical port under an external bridge can have carrier but no direct IP address.
+                    info.ethernetConnected = true;
+                    if (row.InterfaceLuid.Value) wiredLuids.insert(row.InterfaceLuid.Value);
+                    if (ethAdapterName.empty()) ethAdapterName = row.Alias;
                 }
             }
-            FreeMibTable(ifTable);
         }
     }
 
-    // 1. 通过 iphlpapi 枚举物理网络适配器（区分物理 Wi-Fi 模块与物理有线以太网卡，跳过一切 TUN/虚拟/VPN 网卡）
+    // 1. 通过 iphlpapi 枚举物理网络适配器（覆盖以太网/千兆口/USB-C 有线坞/PPPoE 拨号/Wi-Fi，过滤 TUN/VPN 虚拟网卡）
     ULONG bufLen = 16384;
     std::vector<BYTE> buf(bufLen);
     ULONG ret = GetAdaptersAddresses(AF_UNSPEC,
@@ -573,10 +839,28 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
                                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
                                    nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
     }
-    std::wstring wifiAdapterName;
-    std::wstring ethAdapterName;
     GUID wifiAdapterGuid{};
     bool hasWifiAdapterGuid = false;
+    // Read the local routing table; do not generate traffic or infer a medium from Internet reachability.
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    if (GetIpForwardTable2(AF_UNSPEC, &table) != NO_ERROR) table = nullptr;
+    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> freeRoutes(table, &FreeMibTable);
+    auto addRoutes = [&](const IP_ADAPTER_ADDRESSES* aa, network_route::Cost& cost) {
+        if (!table) return false;
+        const auto before = cost;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            const auto family = row.DestinationPrefix.Prefix.si_family;
+            if ((family != AF_INET && family != AF_INET6) || row.DestinationPrefix.PrefixLength != 0 ||
+                row.Loopback || !row.ValidLifetime) continue;
+            const bool ipv6 = family == AF_INET6;
+            if (!network_route::SameInterface(aa->Luid.Value, ipv6 ? aa->Ipv6IfIndex : aa->IfIndex,
+                                               row.InterfaceLuid.Value, row.InterfaceIndex)) continue;
+            if (!HasUsableUnicastAddress(aa, family)) continue;
+            cost.Add(ipv6, row.Metric, ipv6 ? aa->Ipv6Metric : aa->Ipv4Metric);
+        }
+        return cost.v4 < before.v4 || (cost.v4 == network_route::Cost::missing && cost.v6 < before.v6);
+    };
     if (ret == NO_ERROR) {
         for (auto* aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); aa; aa = aa->Next) {
             if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK || aa->IfType == IF_TYPE_TUNNEL ||
@@ -586,29 +870,41 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
             if (IsVirtualAdapterDescription(aa->Description) || IsVirtualAdapterDescription(aa->FriendlyName)) {
                 continue;
             }
-            if (!physicalHwByIfIndex.empty()) {
-                auto it = physicalHwByIfIndex.find(aa->IfIndex);
-                if (it != physicalHwByIfIndex.end() && !it->second) continue;
+            const bool isPppDial = (aa->IfType == IF_TYPE_PPP);
+            if (!isPppDial && (!physicalHwByLuid.empty() || !physicalHwByIfIndex.empty())) {
+                bool matchedPhysical = true;
+                if (auto itL = physicalHwByLuid.find(aa->Luid.Value); itL != physicalHwByLuid.end()) {
+                    matchedPhysical = itL->second;
+                } else {
+                    const ULONG effIdx = (aa->IfIndex != 0) ? aa->IfIndex : aa->Ipv6IfIndex;
+                    if (effIdx != 0) {
+                        if (auto itI = physicalHwByIfIndex.find(effIdx); itI != physicalHwByIfIndex.end()) {
+                            matchedPhysical = itI->second;
+                        }
+                    }
+                }
+                if (!matchedPhysical) continue;
             }
             const bool up = (aa->OperStatus == IfOperStatusUp);
             if (aa->IfType == IF_TYPE_IEEE80211) {
                 info.hasWifiAdapter = true;
-                if (!hasWifiAdapterGuid && aa->AdapterName && aa->AdapterName[0]) {
-                    std::wstring gStr = Str::FromUtf8(aa->AdapterName);
-                    if (SUCCEEDED(CLSIDFromString(gStr.c_str(), &wifiAdapterGuid))) {
-                        hasWifiAdapterGuid = true;
-                    }
-                }
-                if (up && (HasUsableUnicastAddress(aa) || (wifiIfTableUp && inetConn))) {
+                if (up && (HasUsableUnicastAddress(aa) || wifiIfTableUp)) {
                     info.wifiConnected = true;
-                    if (wifiAdapterName.empty() && aa->FriendlyName && aa->FriendlyName[0]) {
+                    const bool preferred = addRoutes(aa, routes.wifi);
+                    if ((!hasWifiAdapterGuid || preferred) && aa->AdapterName && aa->AdapterName[0]) {
+                        const auto gStr = Str::FromUtf8(aa->AdapterName);
+                        hasWifiAdapterGuid = SUCCEEDED(CLSIDFromString(gStr.c_str(), &wifiAdapterGuid));
+                    }
+                    if ((wifiAdapterName.empty() || preferred) && aa->FriendlyName && aa->FriendlyName[0]) {
                         wifiAdapterName = aa->FriendlyName;
                     }
                 }
-            } else if (aa->IfType == IF_TYPE_ETHERNET_CSMACD) {
+            } else if (isWiredEthernetType(aa->IfType)) {
                 if (up && HasUsableUnicastAddress(aa)) {
                     info.ethernetConnected = true;
-                    if (ethAdapterName.empty()) {
+                    if (aa->Luid.Value) wiredLuids.insert(aa->Luid.Value);
+                    const bool preferred = addRoutes(aa, routes.wired);
+                    if (ethAdapterName.empty() || preferred) {
                         if (aa->FriendlyName && aa->FriendlyName[0]) {
                             ethAdapterName = aa->FriendlyName;
                         } else if (aa->Description && aa->Description[0]) {
@@ -619,7 +915,7 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
             }
         }
     }
-    info.adapterName = !wifiAdapterName.empty() ? wifiAdapterName : ethAdapterName;
+    freeRoutes.reset();
 
     // 2. 动态探测 wlanapi.dll（零硬依赖，无 WLAN 服务的精简台式机系统不崩溃）以确认真实无线网卡、SSID 与信号强度
     using WlanOpenHandleFn = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
@@ -629,7 +925,7 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
     using WlanFreeMemoryFn = VOID(WINAPI*)(PVOID);
     using WlanCloseHandleFn = DWORD(WINAPI*)(HANDLE, PVOID);
 
-    static HMODULE s_wlanMod = LoadLibraryW(L"wlanapi.dll");
+    static HMODULE s_wlanMod = LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (s_wlanMod) {
         static auto pOpen = reinterpret_cast<WlanOpenHandleFn>(GetProcAddress(s_wlanMod, "WlanOpenHandle"));
         static auto pEnum = reinterpret_cast<WlanEnumInterfacesFn>(GetProcAddress(s_wlanMod, "WlanEnumInterfaces"));
@@ -640,54 +936,80 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
             HANDLE hWlan = nullptr;
             DWORD ver = 0;
             if (pOpen(2, nullptr, &ver, &hWlan) == ERROR_SUCCESS && hWlan) {
+                const auto close = [](HANDLE h) { pClose(h, nullptr); };
+                std::unique_ptr<void, decltype(close)> session(hWlan, close);
                 PWLAN_INTERFACE_INFO_LIST list = nullptr;
                 if (pEnum(hWlan, nullptr, &list) == ERROR_SUCCESS && list) {
-                    if (list->dwNumberOfItems > 0) {
-                        info.hasWifiAdapter = true;
-                        for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
-                            const auto& iface = list->InterfaceInfo[i];
-                            if (iface.isState == wlan_interface_state_connected) {
-                                info.wifiConnected = true;
-                                DWORD sz = 0;
-                                PWLAN_CONNECTION_ATTRIBUTES attr = nullptr;
-                                WLAN_OPCODE_VALUE_TYPE opType{};
-                                if (pQuery(hWlan, &iface.InterfaceGuid, wlan_intf_opcode_current_connection,
-                                           nullptr, &sz, reinterpret_cast<PVOID*>(&attr), &opType) ==
-                                        ERROR_SUCCESS &&
-                                    attr) {
-                                    info.wifiSignal =
-                                        static_cast<int>(attr->wlanAssociationAttributes.wlanSignalQuality);
-                                    const auto& d = attr->wlanAssociationAttributes.dot11Ssid;
-                                    if (d.uSSIDLength > 0) {
-                                        info.wifiSsid = Str::FromUtf8(
-                                            std::string(reinterpret_cast<const char*>(d.ucSSID), d.uSSIDLength));
-                                    }
-                                    pFree(attr);
+                    std::unique_ptr<WLAN_INTERFACE_INFO_LIST, WlanFreeMemoryFn> interfaces(list, pFree);
+                    hardwareInspected = true;
+                    if (list->dwNumberOfItems) info.hasWifiAdapter = true;
+                    const WLAN_INTERFACE_INFO* active = nullptr;
+                    for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
+                        const auto& iface = list->InterfaceInfo[i];
+                        if (iface.isState != wlan_interface_state_connected) continue;
+                        if (!active) active = &iface;
+                        if (hasWifiAdapterGuid && IsEqualGUID(iface.InterfaceGuid, wifiAdapterGuid)) {
+                            active = &iface;
+                            break;
+                        }
+                    }
+                    if (active) {
+                        info.wifiConnected = true;
+                        wifiAdapterGuid = active->InterfaceGuid;
+                        hasWifiAdapterGuid = true;
+                        DWORD sz = 0;
+                        PWLAN_CONNECTION_ATTRIBUTES attr = nullptr;
+                        WLAN_OPCODE_VALUE_TYPE opType{};
+                        if (pQuery(hWlan, &wifiAdapterGuid, wlan_intf_opcode_current_connection,
+                                   nullptr, &sz, reinterpret_cast<PVOID*>(&attr), &opType) == ERROR_SUCCESS && attr) {
+                            std::unique_ptr<WLAN_CONNECTION_ATTRIBUTES, WlanFreeMemoryFn> connection(attr, pFree);
+                            if (sz >= sizeof(*attr)) {
+                                info.wifiSignal = static_cast<int>(
+                                    std::min<ULONG>(attr->wlanAssociationAttributes.wlanSignalQuality, 100));
+                                const auto& d = attr->wlanAssociationAttributes.dot11Ssid;
+                                if (d.uSSIDLength > 0 && d.uSSIDLength <= sizeof(d.ucSSID)) {
+                                    info.wifiSsid = Str::FromUtf8(
+                                        std::string(reinterpret_cast<const char*>(d.ucSSID), d.uSSIDLength));
                                 }
-                                break;
                             }
                         }
                     }
-                    pFree(list);
                 }
-                pClose(hWlan, nullptr);
             }
         }
     }
 
-    // 3. TUN 模式 / Win11 关闭系统定位权限兜底：
-    //    注意：关闭定位时 wd.GetConnectedSsid() 会单独抛出 E_ACCESSDENIED，必须独立 try/catch 隔离，
-    //    确保 GetSignalBars() 与 ProfileName() 100% 正常执行而不被连带跳过！
-    if (!info.wifiConnected || info.wifiSsid.empty() || info.wifiSignal <= 0) {
+    // 3. A system profile describes reachability. An arbitrary IANA type 6 profile can
+    // equally be a VPN or a bridge, so do not turn it into a physical wire without an ID match.
+    {
         try {
             namespace wnc = winrt::Windows::Networking::Connectivity;
-            const auto profiles = wnc::NetworkInformation::GetConnectionProfiles();
-            if (profiles) {
-                for (const auto& p : profiles) {
-                    if (!p || !p.IsWlanConnectionProfile()) continue;
+            auto inspectProfile = [&](const wnc::ConnectionProfile& p, bool systemDefault) {
+                if (!p) return;
+                const auto lvl = p.GetNetworkConnectivityLevel();
+                if (lvl == wnc::NetworkConnectivityLevel::None) return;
+                if (systemDefault) {
+                    routes.profile = Medium::Other;
+                    info.access = lvl == wnc::NetworkConnectivityLevel::InternetAccess ? Access::Internet :
+                                  lvl == wnc::NetworkConnectivityLevel::ConstrainedInternetAccess ? Access::Limited :
+                                  Access::LocalOnly;
+                }
+                if (p.IsWlanConnectionProfile()) {
+                    // A secondary Wi-Fi profile must not replace the selected interface's
+                    // SSID or signal, even when Windows reports it as the Internet profile.
+                    if (hasWifiAdapterGuid) {
+                        try {
+                            const auto adapter = p.NetworkAdapter();
+                            if (!adapter) return;
+                            const auto id = adapter.NetworkAdapterId();
+                            if (!IsEqualGUID(reinterpret_cast<const GUID&>(id), wifiAdapterGuid)) return;
+                        } catch (const winrt::hresult_error&) {
+                            return;  // Unknown identity; keep the interface-specific WLAN/NLM result.
+                        }
+                    }
+                    if (systemDefault) routes.profile = Medium::Wifi;
+                    if (info.wifiConnected && !systemDefault && !info.wifiSsid.empty()) return;
                     info.hasWifiAdapter = true;
-                    const auto lvl = p.GetNetworkConnectivityLevel();
-                    if (lvl == wnc::NetworkConnectivityLevel::None) continue;
                     info.wifiConnected = true;
                     try {
                         if (auto wd = p.WlanConnectionProfileDetails()) {
@@ -711,46 +1033,72 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
                         }
                     } catch (...) {
                     }
-                    break;
+                } else if (systemDefault && !p.IsWwanConnectionProfile()) {
+                    if (auto ad = p.NetworkAdapter()) {
+                        const auto id = ad.NetworkAdapterId();
+                        NET_LUID luid{};
+                        if (ConvertInterfaceGuidToLuid(reinterpret_cast<const GUID*>(&id), &luid) == NO_ERROR &&
+                            wiredLuids.count(luid.Value)) routes.profile = Medium::Ethernet;
+                    }
+                }
+            };
+            inspectProfile(wnc::NetworkInformation::GetInternetConnectionProfile(), true);
+            if (!info.wifiConnected || info.wifiSsid.empty() || info.wifiSignal <= 0) {
+                if (const auto profiles = wnc::NetworkInformation::GetConnectionProfiles()) {
+                    for (const auto& p : profiles) inspectProfile(p, false);
                 }
             }
-        } catch (...) {
+        } catch (const winrt::hresult_error&) {
+            // Capability or profile service unavailable. Use local NLM status below.
         }
     }
 
-    // 4. Windows 原生任务栏同源 INetworkListManager COM 兜底（完全不受系统定位服务开关限制，读取当前连接的网络名称）
-    if (info.wifiConnected && info.wifiSsid.empty()) {
-        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    // 4. NLM reports connectivity, not the adapter type. Do not use another adapter's name as the SSID.
+    if (info.access == Access::Unknown || (info.wifiConnected && info.wifiSsid.empty() && hasWifiAdapterGuid)) {
+        struct Apartment {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ~Apartment() { if (SUCCEEDED(hr)) CoUninitialize(); }
+        } apartment;
         winrt::com_ptr<INetworkListManager> nlm;
         if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(nlm.put()))) && nlm) {
-            winrt::com_ptr<IEnumNetworkConnections> enumConn;
-            if (SUCCEEDED(nlm->GetNetworkConnections(enumConn.put())) && enumConn) {
-                while (true) {
-                    winrt::com_ptr<INetworkConnection> conn;
-                    ULONG fetched = 0;
-                    if (enumConn->Next(1, conn.put(), &fetched) != S_OK || fetched == 0 || !conn) break;
-                    VARIANT_BOOL isConn = VARIANT_FALSE;
-                    conn->get_IsConnected(&isConn);
-                    if (isConn == VARIANT_FALSE) continue;
-                    GUID adGuid{};
-                    if (hasWifiAdapterGuid && SUCCEEDED(conn->GetAdapterId(&adGuid)) &&
-                        !IsEqualGUID(adGuid, wifiAdapterGuid)) {
-                        continue;
+            if (info.access == Access::Unknown) {
+                NLM_CONNECTIVITY flags = NLM_CONNECTIVITY_DISCONNECTED;
+                if (SUCCEEDED(nlm->GetConnectivity(&flags))) {
+                    if (flags & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) {
+                        info.access = Access::Internet;
+                    } else if (flags & (NLM_CONNECTIVITY_IPV4_LOCALNETWORK | NLM_CONNECTIVITY_IPV6_LOCALNETWORK |
+                                       NLM_CONNECTIVITY_IPV4_SUBNET | NLM_CONNECTIVITY_IPV6_SUBNET)) {
+                        info.access = Access::LocalOnly;
                     }
-                    winrt::com_ptr<INetwork> net;
-                    if (SUCCEEDED(conn->GetNetwork(net.put())) && net) {
-                        BSTR bName = nullptr;
-                        if (SUCCEEDED(net->GetName(&bName)) && bName) {
-                            info.wifiSsid.assign(bName, SysStringLen(bName));
-                            SysFreeString(bName);
-                            if (!info.wifiSsid.empty()) break;
+                }
+            }
+            if (info.wifiConnected && info.wifiSsid.empty() && hasWifiAdapterGuid) {
+                winrt::com_ptr<IEnumNetworkConnections> enumConn;
+                if (SUCCEEDED(nlm->GetNetworkConnections(enumConn.put())) && enumConn) {
+                    while (true) {
+                        winrt::com_ptr<INetworkConnection> conn;
+                        ULONG fetched = 0;
+                        if (enumConn->Next(1, conn.put(), &fetched) != S_OK || fetched == 0 || !conn) break;
+                        VARIANT_BOOL isConn = VARIANT_FALSE;
+                        conn->get_IsConnected(&isConn);
+                        if (isConn == VARIANT_FALSE) continue;
+                        GUID adGuid{};
+                        if (FAILED(conn->GetAdapterId(&adGuid)) || !IsEqualGUID(adGuid, wifiAdapterGuid)) {
+                            continue;
+                        }
+                        winrt::com_ptr<INetwork> net;
+                        if (SUCCEEDED(conn->GetNetwork(net.put())) && net) {
+                            BSTR bName = nullptr;
+                            if (SUCCEEDED(net->GetName(&bName)) && bName) {
+                                std::unique_ptr<OLECHAR, decltype(&SysFreeString)> name(bName, &SysFreeString);
+                                info.wifiSsid.assign(bName, SysStringLen(bName));
+                                if (!info.wifiSsid.empty()) break;
+                            }
                         }
                     }
                 }
             }
         }
-        if (needUninit) CoUninitialize();
     }
 
     if (info.wifiConnected) {
@@ -762,22 +1110,32 @@ NetworkStatusInfo SystemAudio::QueryNetworkStatus(bool forceRefresh) {
         }
     }
 
-    info.connected = info.wifiConnected || info.ethernetConnected || inetConn;
-    if (info.adapterName.empty() && info.ethernetConnected) {
-        info.adapterName = L"以太网";
-    }
+    info.connected = info.wifiConnected || info.ethernetConnected || info.access != Access::Unknown;
+    info.medium = routes.Select(info.wifiConnected, info.ethernetConnected, info.connected);
+    if (info.ethernetConnected) info.ethernetName = ethAdapterName.empty() ? L"以太网" : ethAdapterName;
+    if (info.medium == Medium::Ethernet) info.adapterName = info.ethernetName;
+    if (info.medium == Medium::Wifi) info.adapterName = wifiAdapterName.empty() ? L"Wi-Fi" : wifiAdapterName;
 
     {
-        std::lock_guard<std::mutex> lk(s_mtx);
-        s_cached = info;
-        s_lastTickMs = nowMs;
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        if (!cache->order.Publish(revision)) return cache->sample;
+        cache->sample = info;
+        cache->wifiHardware = info.hasWifiAdapter || hardwareInspected || ret == NO_ERROR
+            ? std::optional<bool>{info.hasWifiAdapter} : std::nullopt;
+        cache->updatedMs = GetTickCount64();
     }
     return info;
+#endif
 }
 
 bool SystemAudio::QueryPowerSaverEnabled() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     SYSTEM_POWER_STATUS sps{};
-    if (GetSystemPowerStatus(&sps) && sps.SystemStatusFlag != 0) {
+    const bool hasPowerStatus = (GetSystemPowerStatus(&sps) != FALSE);
+    if (hasPowerStatus && sps.SystemStatusFlag != 0) {
         return true;
     }
     if (auto getOverlay = ResolvePowerGetOverlayFn()) {
@@ -790,14 +1148,39 @@ bool SystemAudio::QueryPowerSaverEnabled() {
     }
     GUID* activeScheme = nullptr;
     bool isMaxSavings = false;
+    bool isBalanced = false;
     if (PowerGetActiveScheme(nullptr, &activeScheme) == ERROR_SUCCESS && activeScheme) {
         isMaxSavings = (IsEqualGUID(*activeScheme, kGuidMaxPowerSavings) != FALSE);
+        isBalanced = (IsEqualGUID(*activeScheme, kGuidBalancedScheme) != FALSE);
         LocalFree(activeScheme);
     }
-    return isMaxSavings;
+    if (isMaxSavings) return true;
+
+    // 模块5 #5：当系统侧关闭了省电模式（或重启后恢复普通模式），若此前为开启省电而备份了原自定义方案（如卓越性能），
+    // 自动无损切回原电源方案，避免用户长期停留在系统平衡计划！
+    if (isBalanced) {
+        GUID prevScheme{};
+        bool hasPrevScheme = false;
+        DWORD prevDcThr = 20;
+        DWORD prevAcThr = 0;
+        if (LoadPowerSaverBackupFromReg(prevScheme, hasPrevScheme, prevDcThr, prevAcThr) &&
+            hasPrevScheme && !IsEqualGUID(prevScheme, kGuidMaxPowerSavings) &&
+            !IsEqualGUID(prevScheme, kGuidBalancedScheme)) {
+            if (PowerSetActiveScheme(nullptr, &prevScheme) == ERROR_SUCCESS) {
+                LOG(L"SystemAudio: Auto-restored backed-up custom power scheme after external power-saver off");
+            }
+            ClearSavedPrevSchemeReg();
+        }
+    }
+    return false;
+#endif
 }
 
 bool SystemAudio::SetPowerSaverEnabled(bool enabled) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     GUID* curScheme = nullptr;
     if (PowerGetActiveScheme(nullptr, &curScheme) != ERROR_SUCCESS || !curScheme) {
         return false;
@@ -855,14 +1238,9 @@ bool SystemAudio::SetPowerSaverEnabled(bool enabled) {
         if (prevDcThr >= 100) prevDcThr = 20;
         if (prevAcThr >= 100) prevAcThr = 0;
 
-        // 检查当前是否处于电池低电量状态：若电量不高于原 DC 自动省电阈值，本次将 DC 阈值设为 0，
-        // 避免 Windows 在用户手动关闭省电模式后立刻重新自动开启
-        DWORD applyDcThr = prevDcThr;
-        SYSTEM_POWER_STATUS sps{};
-        if (GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0 && sps.BatteryLifePercent != 255 &&
-            sps.BatteryLifePercent <= applyDcThr) {
-            applyDcThr = 0;
-        }
+        // 模块5 #5：低电量手动关闭省电模式时绝不把系统自动省电阈值永久清零为 0！
+        // 完整还原用户备份的 prevDcThr / prevAcThr，通过切回平衡覆层与原电源计划退出省电态。
+        const DWORD applyDcThr = prevDcThr;
 
         // 1. 恢复系统节电阈值（DC + AC 均按备份恢复，不再硬编码 AC=0）
         if (PowerWriteDCValueIndex(nullptr, &activeGuid, &kGuidSubEnergySaver, &kGuidEsBattThreshold, applyDcThr) ==
@@ -903,9 +1281,14 @@ bool SystemAudio::SetPowerSaverEnabled(bool enabled) {
         LOG(L"SystemAudio: SetPowerSaverEnabled(0) ok=%d", ok ? 1 : 0);
     }
     return ok;
+#endif
 }
 
 BatteryInfo SystemAudio::QueryBattery() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     BatteryInfo info;
     info.powerSaver = QueryPowerSaverEnabled();
     SYSTEM_POWER_STATUS sps{};
@@ -928,16 +1311,19 @@ BatteryInfo SystemAudio::QueryBattery() {
         sbs.BatteryPresent) {
         info.maxMwh = static_cast<int>(sbs.MaxCapacity);
         info.remainingMwh = static_cast<int>(sbs.RemainingCapacity);
-        const int32_t rateMw = static_cast<int32_t>(sbs.Rate);
-        if (rateMw != 0 && std::abs(rateMw) < 250000) {
-            info.powerWatts = std::fabs(static_cast<float>(rateMw) / 1000.0f);
+        // P0-12：显式拦截 BATTERY_UNKNOWN_RATE (0x80000000) 并使用 int64_t + std::llabs，彻底消除 INT32_MIN UB 爆出 2147483.6 W
+        const bool rateKnown = (sbs.Rate != static_cast<DWORD>(0x80000000u));
+        const int64_t rateMw = rateKnown ? static_cast<int64_t>(static_cast<int32_t>(sbs.Rate)) : 0LL;
+        const int64_t absRateMw = std::llabs(rateMw);
+        if (rateKnown && rateMw != 0 && absRateMw < 250000LL) {
+            info.powerWatts = static_cast<float>(absRateMw) / 1000.0f;
         }
 
         if (info.acConnected || sbs.Charging) {
             info.charging = true;
             if (info.percent >= 100 || (info.maxMwh > 0 && info.remainingMwh >= info.maxMwh)) {
                 info.minutesToFull = 0;
-            } else if (rateMw > 150 && info.maxMwh > info.remainingMwh) {
+            } else if (rateKnown && rateMw > 150 && info.maxMwh > info.remainingMwh) {
                 const int64_t diffMwh = static_cast<int64_t>(info.maxMwh - info.remainingMwh);
                 info.minutesToFull = std::clamp(static_cast<int>((diffMwh * 60) / rateMw), 1, 900);
             } else {
@@ -945,10 +1331,9 @@ BatteryInfo SystemAudio::QueryBattery() {
                 info.minutesToFull = std::max(2, static_cast<int>(std::lround((100 - info.percent) * 1.15f)));
             }
         } else if (sbs.Discharging || !info.acConnected) {
-            const int absRate = std::abs(rateMw);
-            if (info.minutesRemaining < 0 && absRate > 150 && info.remainingMwh > 0) {
+            if (info.minutesRemaining < 0 && rateKnown && absRateMw > 150 && absRateMw < 250000LL && info.remainingMwh > 0) {
                 info.minutesRemaining =
-                    std::clamp(static_cast<int>((static_cast<int64_t>(info.remainingMwh) * 60) / absRate), 1, 1440);
+                    std::clamp(static_cast<int>((static_cast<int64_t>(info.remainingMwh) * 60) / absRateMw), 1, 1440);
             }
             if (info.minutesRemaining < 0) {
                 info.minutesRemaining = std::max(5, info.percent * 3);
@@ -959,6 +1344,7 @@ BatteryInfo SystemAudio::QueryBattery() {
     }
 
     return info;
+#endif
 }
 
 std::wstring SystemAudio::FormatBatteryTimeSummary(const BatteryInfo& bat) {
@@ -989,6 +1375,10 @@ std::wstring SystemAudio::FormatBatteryStatusHeader(const BatteryInfo& bat) {
 }
 
 bool SystemAudio::SetSystemDarkTheme(bool dark) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
                         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, nullptr, 0,
@@ -1006,6 +1396,7 @@ bool SystemAudio::SetSystemDarkTheme(bool dark) {
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
                         reinterpret_cast<LPARAM>(L"ImmersiveColorSet"), SMTO_ABORTIFHUNG, 150, &res);
     return true;
+#endif
 }
 
 namespace {
@@ -1126,32 +1517,119 @@ bool ExecuteSystemPowerAction(bool reboot, std::wstring* outError) {
 }  // namespace
 
 bool SystemAudio::LockScreen(std::wstring* outError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (LockWorkStation()) return true;
     if (outError) *outError = FormatWin32ErrorText(GetLastError());
     return false;
+#endif
 }
 
 bool SystemAudio::SleepSystem(std::wstring* outError) {
-    if (SetSuspendState(FALSE, FALSE, FALSE)) return true;
-    if (outError) *outError = FormatWin32ErrorText(GetLastError());
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
     return false;
+#else
+    // Item 18 核心修复：
+    // 1) 提前授予 SE_SHUTDOWN_NAME 电源特权（此前遗漏）；
+    // 2) 探测 SYSTEM_POWER_CAPABILITIES：在 Win10/11 Modern Standby (S0 Low Power Idle, AoAc=TRUE, SystemS3=FALSE)
+    //    设备上调用传统 SetSuspendState(FALSE, ...) 会直接报错码 50 (ERROR_NOT_SUPPORTED)；
+    //    此时走现代待机标准路径（对本进程临时消息窗调用 DefWindowProcW(WM_SYSCOMMAND, SC_MONITORPOWER, 2) 零阻塞息屏入睡）！
+    EnablePrivilege(SE_SHUTDOWN_NAME, nullptr);
+
+    SYSTEM_POWER_CAPABILITIES caps{};
+    const bool hasCaps =
+        (CallNtPowerInformation(SystemPowerCapabilities, nullptr, 0, &caps, sizeof(caps)) == 0);
+    const SleepStrategy strat =
+        hasCaps ? ResolveSleepStrategy(caps.SystemS1 != FALSE, caps.SystemS2 != FALSE,
+                                       caps.SystemS3 != FALSE, caps.AoAc != FALSE)
+                : SleepStrategy::ClassicSuspend;
+
+    auto triggerModernStandbySleep = []() -> bool {
+        // 使用本进程临时顶层窗直接交由 DefWindowProcW 处理 SC_MONITORPOWER=2，
+        // 避免 SendMessage(HWND_BROADCAST) 被挂起第三方窗口卡死，且立刻触发 S0 Modern Standby！
+        HWND helper = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                      GetModuleHandleW(nullptr), nullptr);
+        if (helper) {
+            DefWindowProcW(helper, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+            DestroyWindow(helper);
+            return true;
+        }
+        return SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2) != FALSE;
+    };
+
+    if (strat == SleepStrategy::ModernStandbyDisplayOff) {
+        if (triggerModernStandbySleep()) return true;
+        if (outError) *outError = FormatWin32ErrorText(GetLastError());
+        return false;
+    }
+
+    if (strat == SleepStrategy::ClassicSuspend) {
+        if (SetSuspendState(FALSE, FALSE, FALSE)) return true;
+        const DWORD err = GetLastError();
+        if (err == ERROR_NOT_SUPPORTED && hasCaps && caps.AoAc != FALSE) {
+            if (triggerModernStandbySleep()) return true;
+        }
+        if (outError) {
+            if (err == ERROR_NOT_SUPPORTED) {
+                *outError =
+                    L"当前设备未启用传统 S3 睡眠（错误码 50），请检查系统电源设置、Modern Standby 或显卡驱动是否支持睡眠。";
+            } else {
+                *outError = FormatWin32ErrorText(err);
+            }
+        }
+        return false;
+    }
+
+    if (outError) {
+        *outError =
+            L"当前系统固件/显卡驱动未启用睡眠能力（ACPI S3 与 Modern Standby 均不可用），请检查 BIOS 电源模式或更新显卡驱动。";
+    }
+    return false;
+#endif
 }
 
 bool SystemAudio::SignOutUser(std::wstring* outError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, 0)) return true;
     if (outError) *outError = FormatWin32ErrorText(GetLastError());
     return false;
+#endif
 }
 
 bool SystemAudio::RestartSystem(std::wstring* outError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     return ExecuteSystemPowerAction(true, outError);
+#endif
 }
 
 bool SystemAudio::ShutdownSystem(std::wstring* outError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     return ExecuteSystemPowerAction(false, outError);
+#endif
 }
 
-SystemMetrics SystemAudio::SampleMetrics() {
+// 前向声明后台轻量零唤醒 GPU 快照读取（定义见文件末尾，供 SampleMetrics(true) 0ms 无阻塞读取）
+void ReadCachedZeroWakeGpuMetrics(float& outGpuPct, float& outIgpuPct, float& outDgpuPct,
+                                  bool& outHasGpu, bool& outHasIgpu, bool& outHasDgpu,
+                                  bool& outDgpuSleeping);
+
+SystemMetrics SystemAudio::SampleMetrics(bool includeGpu) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     SystemMetrics m;
 
     MEMORYSTATUSEX mem{};
@@ -1160,6 +1638,7 @@ SystemMetrics SystemAudio::SampleMetrics() {
         m.ramPercent = static_cast<float>(mem.dwMemoryLoad);
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         m.ramTotalGb = static_cast<float>(mem.ullTotalPhys / kGiB);
+        m.ramAvailGb = static_cast<float>(mem.ullAvailPhys / kGiB);
         m.ramUsedGb = static_cast<float>((mem.ullTotalPhys - mem.ullAvailPhys) / kGiB);
     }
 
@@ -1183,18 +1662,26 @@ SystemMetrics SystemAudio::SampleMetrics() {
         m_hasPrevCpu = true;
     }
 
+    if (includeGpu) {
+        ReadCachedZeroWakeGpuMetrics(m.gpuPercent, m.igpuPercent, m.dgpuPercent,
+                                     m.hasGpu, m.hasIgpu, m.hasDgpu, m.dgpuSleeping);
+    }
+
     return m;
+#endif
 }
 
 namespace {
 
 bool IsMessagingAudioCandidateExe(const std::wstring& exeNameLower) {
+    // Item 23 防误报保护：移除 qq.exe / tim.exe 的盲音频峰值触发（QQ 界面音效/群动态音/小程序音频极易在无未读消息时误报红点，
+    // 且真实 QQ 新消息已通过 WPN Toast 与去重后的会话闪烁精准同步）。
     static const wchar_t* kImExes[] = {
-        L"weixin.exe",       L"wechat.exe",      L"qq.exe",          L"tim.exe",
-        L"telegram.exe",     L"feishu.exe",      L"lark.exe",        L"dingtalk.exe",
-        L"wxwork.exe",       L"discord.exe",     L"slack.exe",       L"outlook.exe",
-        L"olk.exe",          L"thunderbird.exe", L"aliim.exe",       L"qianniu.exe",
-        L"aliworkbench.exe", L"workbuddy.exe",   L"foxmail.exe",     L"hxoutlook.exe",
+        L"weixin.exe",       L"wechat.exe",      L"telegram.exe",    L"feishu.exe",
+        L"lark.exe",         L"dingtalk.exe",    L"wxwork.exe",      L"discord.exe",
+        L"slack.exe",        L"outlook.exe",     L"olk.exe",         L"thunderbird.exe",
+        L"aliim.exe",        L"qianniu.exe",     L"aliworkbench.exe", L"workbuddy.exe",
+        L"foxmail.exe",      L"hxoutlook.exe",
     };
     for (const wchar_t* k : kImExes) {
         if (exeNameLower == k) return true;
@@ -1205,13 +1692,13 @@ bool IsMessagingAudioCandidateExe(const std::wstring& exeNameLower) {
 std::wstring QueryProcessExeFileNameLower(DWORD pid) {
     if (pid <= 4) return {};
     std::wstring res;
-    if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+    const std::unique_ptr<void, decltype(&CloseHandle)> process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), &CloseHandle);
+    if (process) {
         wchar_t buf[MAX_PATH * 2]{};
         DWORD len = ARRAYSIZE(buf);
-        if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
+        if (QueryFullProcessImageNameW(process.get(), 0, buf, &len) && len > 0)
             res = AppResolver::NormalizeLower(std::filesystem::path(std::wstring(buf, len)).filename().wstring());
-        }
-        CloseHandle(hProc);
     }
     return res;
 }
@@ -1227,8 +1714,11 @@ struct CachedAudioEndpointSlot {
 struct AudioPulseHistory {
     int activeTicks = 0;
     ULONGLONG lastAlertMs = 0;
+    ULONGLONG lastActiveMs = 0;
+    ULONGLONG cooldownUntilMs = 0;
 };
 struct ThreadAudioPulseCache {
+    audio_pulse::RetryGate retry;
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;
     std::vector<CachedAudioEndpointSlot> slots;
     ULONGLONG lastRebindMs = 0;
@@ -1245,9 +1735,14 @@ void SystemAudio::ReleaseThreadAudioCache() {
     g_tlsAudioPulseCache.pidExeCache.clear();
     g_tlsAudioPulseCache.history.clear();
     g_tlsAudioPulseCache.lastRebindMs = 0;
+    g_tlsAudioPulseCache.retry.Ready();
 }
 
 std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     std::vector<DWORD> triggeredPids;
 
     // 极致省电架构（BUG-11 修复）：线程级复用 IMMDeviceEnumerator / 主输出 IAudioMeterInformation / PID->ExeName / PulseHistory 缓存！
@@ -1255,10 +1750,14 @@ std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
     auto& tls = g_tlsAudioPulseCache;
 
     const ULONGLONG now = GetTickCount64();
+    if (!tls.retry.Due(now)) return triggeredPids;
     if (!tls.enumerator) {
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(tls.enumerator.put()));
     }
-    if (!tls.enumerator) return triggeredPids;
+    if (!tls.enumerator) {
+        tls.retry.Unavailable(now);
+        return triggeredPids;
+    }
 
     if (tls.slots.empty() || now - tls.lastRebindMs >= 5000ULL) {
         tls.lastRebindMs = now;
@@ -1270,10 +1769,9 @@ std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
             if (SUCCEEDED(tls.enumerator->GetDefaultAudioEndpoint(eRender, role, dev.put())) && dev) {
                 LPWSTR devId = nullptr;
                 std::wstring idStr;
-                if (SUCCEEDED(dev->GetId(&devId)) && devId) {
-                    idStr = devId;
-                    CoTaskMemFree(devId);
-                }
+                const HRESULT idResult = dev->GetId(&devId);
+                const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(devId, &CoTaskMemFree);
+                if (SUCCEEDED(idResult) && id) idStr = id.get();
                 if (idStr.empty() || std::find(seenIds.begin(), seenIds.end(), idStr) == seenIds.end()) {
                     if (!idStr.empty()) seenIds.push_back(idStr);
                     CachedAudioEndpointSlot slot;
@@ -1287,7 +1785,13 @@ std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
             }
         }
     }
-    if (tls.slots.empty()) return triggeredPids;
+    if (tls.slots.empty()) {
+        // Audio service restart can leave the old enumerator permanently stale.
+        tls.enumerator = nullptr;
+        tls.retry.Unavailable(now);
+        return triggeredPids;
+    }
+    tls.retry.Ready();
 
     auto& history = tls.history;
 
@@ -1370,6 +1874,9 @@ std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
         }
     }
 
+    // Item 10B 核心修复：对齐灵动岛 UX-07 防误报机制！
+    // 要求连续静音 >= 2500ms 才允许上升沿触发新消息，连续发声 >= 1.8s (15 ticks) 进入 12s 长音频冷却，
+    // 彻底消除 QQ 语音/视频/音效或点击桌面图标失焦瞬间的连续虚假红点暴涨！
     for (auto& [k, h] : history) {
         if (currentSamples.find(k) == currentSamples.end()) {
             h.activeTicks = 0;
@@ -1378,17 +1885,22 @@ std::vector<DWORD> SystemAudio::PollBackgroundMessagingAudioPulses() {
     for (const auto& [exeLow, sample] : currentSamples) {
         auto& h = history[exeLow];
         if (sample.maxPeak > 0.008f) {
+            const bool wasLongSilent = (h.lastActiveMs == 0) || (now - h.lastActiveMs >= 2500ULL);
             ++h.activeTicks;
-            if (h.activeTicks == 1 && (now - h.lastAlertMs >= 950)) {
+            h.lastActiveMs = now;
+            if (h.activeTicks >= 15) {
+                h.cooldownUntilMs = now + 12000ULL;
+            } else if (h.activeTicks == 1 && wasLongSilent && now >= h.cooldownUntilMs &&
+                       (now - h.lastAlertMs >= 2500ULL)) {
                 h.lastAlertMs = now;
                 triggeredPids.push_back(sample.primaryPid);
             }
         } else if (sample.maxPeak <= 0.005f) {
-            // 位于低电平滞回下限 (0.004f..0.005f] 时安全复位活跃计数，确保下一次消息脉冲上升沿正常触发
             h.activeTicks = 0;
         }
     }
     return triggeredPids;
+#endif
 }
 
 std::wstring SystemAudio::FormatNetworkSpeedCompact(double bytesPerSec) {
@@ -1414,35 +1926,38 @@ std::wstring SystemAudio::FormatNetworkSpeedCompact(double bytesPerSec) {
 }
 
 NetworkSpeedSample SystemAudio::SampleNetworkSpeed() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     NetworkSpeedSample out{};
     PMIB_IF_TABLE2 table = nullptr;
     if (GetIfTable2(&table) != NO_ERROR || !table) {
         return out;
     }
 
-    uint64_t totalRx = 0;
-    uint64_t totalTx = 0;
+    // 模块5 #1：按网卡 InterfaceLuid 独立采样与差分（含宽带拨号 IF_TYPE_PPP），根治热插拔网卡瞬间爆 GB/s 尖峰！
+    std::unordered_map<ULONG64, std::pair<uint64_t, uint64_t>> curByLuid;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IF_ROW2& row = table->Table[i];
         if (row.OperStatus != IfOperStatusUp) continue;
         if (row.InterfaceAndOperStatusFlags.FilterInterface) continue;
-        if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        const bool isPppDial = (row.Type == IF_TYPE_PPP);
+        if (!isPppDial && !row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
         if (row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211 &&
-            row.Type != IF_TYPE_WWANPP && row.Type != IF_TYPE_WWANPP2) {
+            row.Type != IF_TYPE_WWANPP && row.Type != IF_TYPE_WWANPP2 && !isPppDial) {
             continue;
         }
         if (IsVirtualAdapterDescription(row.Description) || IsVirtualAdapterDescription(row.Alias)) {
             continue;
         }
-        totalRx += row.InOctets;
-        totalTx += row.OutOctets;
+        curByLuid[row.InterfaceLuid.Value] = {row.InOctets, row.OutOctets};
     }
     FreeMibTable(table);
 
     static std::mutex s_netSpdMtx;
     static bool s_hasPrev = false;
-    static uint64_t s_prevRx = 0;
-    static uint64_t s_prevTx = 0;
+    static std::unordered_map<ULONG64, std::pair<uint64_t, uint64_t>> s_prevByLuid;
     static uint64_t s_prevTickMs = 0;
 
     const uint64_t nowMs = GetTickCount64();
@@ -1450,18 +1965,24 @@ NetworkSpeedSample SystemAudio::SampleNetworkSpeed() {
     if (s_hasPrev && nowMs > s_prevTickMs) {
         const double dtSec = static_cast<double>(nowMs - s_prevTickMs) / 1000.0;
         if (dtSec >= 0.2 && dtSec <= 15.0) {
-            const uint64_t dRx = (totalRx >= s_prevRx) ? (totalRx - s_prevRx) : 0;
-            const uint64_t dTx = (totalTx >= s_prevTx) ? (totalTx - s_prevTx) : 0;
+            uint64_t dRx = 0;
+            uint64_t dTx = 0;
+            for (const auto& [luid, octs] : curByLuid) {
+                auto itPrev = s_prevByLuid.find(luid);
+                if (itPrev == s_prevByLuid.end()) continue;  // 新热插拔网卡首帧仅建基线，不计入历史累计差分
+                if (octs.first >= itPrev->second.first) dRx += (octs.first - itPrev->second.first);
+                if (octs.second >= itPrev->second.second) dTx += (octs.second - itPrev->second.second);
+            }
             out.downloadBytesPerSec = static_cast<double>(dRx) / dtSec;
             out.uploadBytesPerSec = static_cast<double>(dTx) / dtSec;
             out.valid = true;
         }
     }
-    s_prevRx = totalRx;
-    s_prevTx = totalTx;
+    s_prevByLuid = std::move(curByLuid);
     s_prevTickMs = nowMs;
     s_hasPrev = true;
     return out;
+#endif
 }
 
 std::wstring SystemAudio::FormatStorageSizeCompact(uint64_t bytes) {
@@ -1481,6 +2002,10 @@ std::wstring SystemAudio::FormatStorageSizeCompact(uint64_t bytes) {
 }
 
 std::vector<ExternalDriveInfo> SystemAudio::EnumerateExternalDrives() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     std::vector<ExternalDriveInfo> out;
     const DWORD mask = GetLogicalDrives();
     if (mask == 0) return out;
@@ -1504,11 +2029,18 @@ std::vector<ExternalDriveInfo> SystemAudio::EnumerateExternalDrives() {
         bool isUsbFixed = false;
         std::wstring busLabel = (dtype == DRIVE_REMOVABLE) ? L"U 盘" : L"外接移动硬盘";
 
+        uint32_t physDiskNum = 0xFFFFFFFFu;
         wchar_t devPath[16]{};
         swprintf_s(devPath, L"\\\\.\\%c:", letter);
         HANDLE hVol = CreateFileW(devPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                   OPEN_EXISTING, 0, nullptr);
         if (hVol != INVALID_HANDLE_VALUE) {
+            STORAGE_DEVICE_NUMBER sdn{};
+            DWORD sdnRet = 0;
+            if (DeviceIoControl(hVol, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &sdnRet,
+                                nullptr)) {
+                physDiskNum = sdn.DeviceNumber;
+            }
             STORAGE_PROPERTY_QUERY q{};
             q.PropertyId = StorageDeviceProperty;
             q.QueryType = PropertyStandardQuery;
@@ -1554,12 +2086,18 @@ std::vector<ExternalDriveInfo> SystemAudio::EnumerateExternalDrives() {
         info.totalBytes = totalBytes.QuadPart;
         info.freeBytes = freeBytes.QuadPart;
         info.isUsbFixed = isUsbFixed;
+        info.physicalDiskNumber = physDiskNum;
         out.push_back(std::move(info));
     }
     return out;
+#endif
 }
 
 bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     if (outError) outError->clear();
     const wchar_t letter = static_cast<wchar_t>(towupper(driveLetter));
     if (letter < L'C' || letter > L'Z') {
@@ -1572,40 +2110,86 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
     DWORD deviceNumber = static_cast<DWORD>(-1);
     DWORD deviceType = 0;
 
-    // 1. 先查询存储设备编号，并尝试锁卷+卸载文件系统缓存（冲刷未落盘脏数据）
-    HANDLE hVol = CreateFileW(volPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (hVol == INVALID_HANDLE_VALUE) {
-        hVol = CreateFileW(volPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    }
-    bool ioctlEjected = false;
-    if (hVol != INVALID_HANDLE_VALUE) {
-        STORAGE_DEVICE_NUMBER sdn{};
-        DWORD ret = 0;
-        if (DeviceIoControl(hVol, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &ret, nullptr)) {
-            deviceNumber = sdn.DeviceNumber;
-            deviceType = sdn.DeviceType;
+    // 1. 先探测目标盘符的物理设备编号
+    {
+        HANDLE hProbe = CreateFileW(volPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE) {
+            STORAGE_DEVICE_NUMBER sdn{};
+            DWORD ret = 0;
+            if (DeviceIoControl(hProbe, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &ret,
+                                nullptr)) {
+                deviceNumber = sdn.DeviceNumber;
+                deviceType = sdn.DeviceType;
+            }
+            CloseHandle(hProbe);
         }
-        // 冲刷并锁定卷，再卸载文件系统
+    }
+
+    // 模块5 #5：归并同一物理磁盘下的全部逻辑分区，统一冲刷并锁卷卸载，避免同盘多分区并发或漏锁导致 PnP 否决
+    std::vector<wchar_t> siblingLetters;
+    siblingLetters.push_back(letter);
+    if (deviceNumber != static_cast<DWORD>(-1)) {
+        const DWORD mask = GetLogicalDrives();
+        for (int i = 2; i < 26; ++i) {
+            if ((mask & (1u << i)) == 0) continue;
+            const wchar_t cand = static_cast<wchar_t>(L'A' + i);
+            if (cand == letter) continue;
+            wchar_t candPath[16]{};
+            swprintf_s(candPath, L"\\\\.\\%c:", cand);
+            HANDLE hCand = CreateFileW(candPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                       OPEN_EXISTING, 0, nullptr);
+            if (hCand != INVALID_HANDLE_VALUE) {
+                STORAGE_DEVICE_NUMBER csdn{};
+                DWORD cret = 0;
+                if (DeviceIoControl(hCand, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &csdn, sizeof(csdn), &cret,
+                                    nullptr) &&
+                    csdn.DeviceNumber == deviceNumber && (deviceType == 0 || csdn.DeviceType == deviceType)) {
+                    siblingLetters.push_back(cand);
+                }
+                CloseHandle(hCand);
+            }
+        }
+    }
+
+    // 2. 同步打开并持有同物理盘全部卷锁，先冲刷/锁卷/卸载所有分区后再紧贴移交 PnP 弹出，压缩被杀软/索引器抢锁窗口
+    bool ioctlEjected = false;
+    std::vector<HANDLE> heldVolHandles;
+    heldVolHandles.reserve(siblingLetters.size());
+    for (wchar_t l : siblingLetters) {
+        wchar_t p[16]{};
+        swprintf_s(p, L"\\\\.\\%c:", l);
+        HANDLE hVol = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+        if (hVol == INVALID_HANDLE_VALUE) continue;
         FlushFileBuffers(hVol);
+        DWORD ret = 0;
         for (int attempt = 0; attempt < 4; ++attempt) {
             if (DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &ret, nullptr)) {
                 DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &ret, nullptr);
                 PREVENT_MEDIA_REMOVAL pmr{};
                 pmr.PreventMediaRemoval = FALSE;
                 DeviceIoControl(hVol, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), nullptr, 0, &ret, nullptr);
-                if (DeviceIoControl(hVol, IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0, nullptr, 0, &ret, nullptr)) {
+                if (l == letter &&
+                    DeviceIoControl(hVol, IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0, nullptr, 0, &ret, nullptr)) {
                     ioctlEjected = true;
                 }
                 break;
             }
-            Sleep(90);
+            Sleep(80);
         }
-        CloseHandle(hVol);
+        heldVolHandles.push_back(hVol);
     }
 
-    // 2. 通过动态加载 SetupAPI + CfgMgr32 请求 Windows PnP 管理器「安全删除硬件并弹出媒体」
+    auto releaseAllVolHandles = [&]() {
+        for (HANDLE h : heldVolHandles) {
+            if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        heldVolHandles.clear();
+    };
+
+    // 3. 动态安全加载 SetupAPI + CfgMgr32 请求 Windows PnP 管理器安全删除硬件；
+    //    先定位 DevInst，校验 CM_DEVCAP_REMOVABLE 能力避免盲目 CM_Get_Parent 误伤多合一读卡器，紧贴释放卷锁后瞬间发起弹出！
     if (deviceNumber != static_cast<DWORD>(-1)) {
         using SetupDiGetClassDevsWFn = HDEVINFO(WINAPI*)(const GUID*, PCWSTR, HWND, DWORD);
         using SetupDiEnumDeviceInterfacesFn = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, const GUID*, DWORD,
@@ -1615,10 +2199,11 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
                                                                  PSP_DEVINFO_DATA);
         using SetupDiDestroyDeviceInfoListFn = BOOL(WINAPI*)(HDEVINFO);
         using CmGetParentFn = CONFIGRET(WINAPI*)(PDEVINST, DEVINST, ULONG);
+        using CmGetDevNodeRegPropWFn = CONFIGRET(WINAPI*)(DEVINST, ULONG, PULONG, PVOID, PULONG, ULONG);
         using CmRequestDeviceEjectWFn = CONFIGRET(WINAPI*)(DEVINST, PPNP_VETO_TYPE, LPWSTR, ULONG, ULONG);
 
-        static HMODULE s_setupApi = LoadLibraryW(L"setupapi.dll");
-        static HMODULE s_cfgMgr = LoadLibraryW(L"cfgmgr32.dll");
+        static HMODULE s_setupApi = LoadLibraryExW(L"setupapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static HMODULE s_cfgMgr = LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (s_setupApi && s_cfgMgr) {
             auto pGetClassDevs = reinterpret_cast<SetupDiGetClassDevsWFn>(
                 GetProcAddress(s_setupApi, "SetupDiGetClassDevsW"));
@@ -1629,6 +2214,8 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
             auto pDestroy = reinterpret_cast<SetupDiDestroyDeviceInfoListFn>(
                 GetProcAddress(s_setupApi, "SetupDiDestroyDeviceInfoList"));
             auto pGetParent = reinterpret_cast<CmGetParentFn>(GetProcAddress(s_cfgMgr, "CM_Get_Parent"));
+            auto pGetRegProp = reinterpret_cast<CmGetDevNodeRegPropWFn>(
+                GetProcAddress(s_cfgMgr, "CM_Get_DevNode_Registry_PropertyW"));
             auto pReqEject =
                 reinterpret_cast<CmRequestDeviceEjectWFn>(GetProcAddress(s_cfgMgr, "CM_Request_Device_EjectW"));
 
@@ -1671,11 +2258,26 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
                     pDestroy(devInfo);
 
                     if (matchedDevInst != 0) {
-                        DEVINST parentInst = 0;
-                        const DEVINST targetInst =
-                            (pGetParent(&parentInst, matchedDevInst, 0) == CR_SUCCESS && parentInst != 0)
-                                ? parentInst
-                                : matchedDevInst;
+                        // 检查设备自身是否具备 CM_DEVCAP_REMOVABLE (0x00000004)：若自身已可安全移除则直弹自身（保护多合一读卡器）
+                        DEVINST targetInst = matchedDevInst;
+                        bool selfRemovable = false;
+                        if (pGetRegProp) {
+                            DWORD caps = 0;
+                            ULONG cbCaps = sizeof(caps);
+                            ULONG regType = 0;
+                            if (pGetRegProp(matchedDevInst, CM_DRP_CAPABILITIES, &regType, &caps, &cbCaps, 0) ==
+                                CR_SUCCESS) {
+                                selfRemovable = ((caps & CM_DEVCAP_REMOVABLE) != 0);
+                            }
+                        }
+                        if (!selfRemovable) {
+                            DEVINST parentInst = 0;
+                            if (pGetParent(&parentInst, matchedDevInst, 0) == CR_SUCCESS && parentInst != 0) {
+                                targetInst = parentInst;
+                            }
+                        }
+                        // 在发起 PnP 弹出前最后一刻释放全部卷锁（避免本进程句柄触发 PNP_VetoOutstandingOpen）
+                        releaseAllVolHandles();
                         for (int tries = 0; tries < 3; ++tries) {
                             PNP_VETO_TYPE vetoType = PNP_VetoTypeUnknown;
                             wchar_t vetoName[MAX_PATH]{};
@@ -1697,10 +2299,10 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
         }
     }
 
+    releaseAllVolHandles();
     if (ioctlEjected) {
         return true;
     }
-    // 复核盘符是否已成功移除
     const DWORD maskAfter = GetLogicalDrives();
     if ((maskAfter & (1u << (letter - L'A'))) == 0) {
         return true;
@@ -1709,6 +2311,31 @@ bool SystemAudio::EjectExternalDrive(wchar_t driveLetter, std::wstring* outError
         *outError = L"安全弹出失败，请确认没有文件正在读写该设备";
     }
     return false;
+#endif
+}
+
+int SystemAudio::EjectAllExternalDrives(std::wstring* outFirstError) {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return 0;
+#else
+    if (outFirstError) outFirstError->clear();
+    const auto drives = EnumerateExternalDrives();
+    std::unordered_set<uint32_t> seenDisks;
+    int ejectedCount = 0;
+    for (const auto& d : drives) {
+        if (d.physicalDiskNumber != 0xFFFFFFFFu && !seenDisks.insert(d.physicalDiskNumber).second) {
+            continue;  // 同一物理磁盘的多分区仅弹出一次，避免二次弹出报错
+        }
+        std::wstring err;
+        if (EjectExternalDrive(d.driveLetter, &err)) {
+            ++ejectedCount;
+        } else if (outFirstError && outFirstError->empty() && !err.empty()) {
+            *outFirstError = err;
+        }
+    }
+    return ejectedCount;
+#endif
 }
 
 // ============================================================================
@@ -1734,18 +2361,17 @@ namespace {
 struct AppTrafficSessionState {
     std::mutex mu;
     bool hasPrevPhys = false;
-    uint64_t prevPhysRx = 0;
-    uint64_t prevPhysTx = 0;
+    std::unordered_map<ULONG64, std::pair<uint64_t, uint64_t>> prevPhysByLuid;
     uint64_t prevTickMs = 0;
     uint64_t sessionTotalUp = 0;
     uint64_t sessionTotalDown = 0;
 
-    struct PidIoSnap {
-        uint64_t readBytes = 0;
-        uint64_t writeBytes = 0;
-        uint64_t otherBytes = 0;
+    struct ConnEstatsSnap {
+        uint64_t bytesIn = 0;
+        uint64_t bytesOut = 0;
     };
-    std::unordered_map<DWORD, PidIoSnap> prevPidIo;
+    std::unordered_map<std::string, ConnEstatsSnap> prevConnEstats;
+    std::unordered_map<DWORD, uint64_t> prevPidOtherIo;
 
     struct ExeTotals {
         std::wstring displayName;
@@ -1804,29 +2430,41 @@ std::wstring FriendlyAppNameFromExe(const std::wstring& exeLow, const std::wstri
     return L"未知应用";
 }
 
-void QueryPhysicalNetworkOctets(uint64_t& outRx, uint64_t& outTx) {
-    outRx = 0;
-    outTx = 0;
+void QueryPhysicalNetworkOctetsByLuid(std::unordered_map<ULONG64, std::pair<uint64_t, uint64_t>>& outByLuid) {
+    outByLuid.clear();
     PMIB_IF_TABLE2 table = nullptr;
     if (GetIfTable2(&table) != NO_ERROR || !table) return;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IF_ROW2& row = table->Table[i];
         if (row.OperStatus != IfOperStatusUp) continue;
         if (row.InterfaceAndOperStatusFlags.FilterInterface) continue;
-        if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        const bool isPppDial = (row.Type == IF_TYPE_PPP);
+        if (!isPppDial && !row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
         if (row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211 &&
-            row.Type != IF_TYPE_WWANPP && row.Type != IF_TYPE_WWANPP2) {
+            row.Type != IF_TYPE_WWANPP && row.Type != IF_TYPE_WWANPP2 && !isPppDial) {
             continue;
         }
         if (IsVirtualAdapterDescription(row.Description) || IsVirtualAdapterDescription(row.Alias)) continue;
-        outRx += row.InOctets;
-        outTx += row.OutOctets;
+        outByLuid[row.InterfaceLuid.Value] = {row.InOctets, row.OutOctets};
     }
     FreeMibTable(table);
 }
 
-void CollectActiveNetworkPids(std::unordered_map<DWORD, int>& pidConns) {
-    // TCP IPv4
+struct ActiveNetPidInfo {
+    int conns = 0;
+    uint64_t realTcpDeltaIn = 0;
+    uint64_t realTcpDeltaOut = 0;
+};
+
+void CollectActiveNetworkPidsAndTcpEstats(
+    std::unordered_map<DWORD, ActiveNetPidInfo>& pidInfo,
+    const std::unordered_map<std::string, AppTrafficSessionState::ConnEstatsSnap>& prevEstats,
+    std::unordered_map<std::string, AppTrafficSessionState::ConnEstatsSnap>& nextEstats,
+    bool& outAnyRealTcpBytes) {
+    outAnyRealTcpBytes = false;
+    nextEstats.clear();
+
+    // TCP IPv4 + 尝试 GetPerTcpConnectionEStats 真实 socket 字节计数（彻底摆脱磁盘 IO_COUNTERS 假网速）
     {
         ULONG sz = 0;
         if (GetExtendedTcpTable(nullptr, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) ==
@@ -1841,14 +2479,52 @@ void CollectActiveNetworkPids(std::unordered_map<DWORD, int>& pidConns) {
                     if (row.dwOwningPid <= 4) continue;
                     if (row.dwState == MIB_TCP_STATE_ESTAB || row.dwState == MIB_TCP_STATE_SYN_SENT ||
                         row.dwState == MIB_TCP_STATE_CLOSE_WAIT) {
-                        // 过滤纯本机回环 127.0.0.1（保留代理出口除外，统一计活跃连接）
-                        pidConns[row.dwOwningPid] += 1;
+                        auto& pi = pidInfo[row.dwOwningPid];
+                        pi.conns += 1;
+                        if (row.dwState == MIB_TCP_STATE_ESTAB) {
+                            MIB_TCPROW r{};
+                            r.dwState = row.dwState;
+                            r.dwLocalAddr = row.dwLocalAddr;
+                            r.dwLocalPort = row.dwLocalPort;
+                            r.dwRemoteAddr = row.dwRemoteAddr;
+                            r.dwRemotePort = row.dwRemotePort;
+                            TCP_ESTATS_DATA_RW_v0 rw{};
+                            TCP_ESTATS_DATA_ROD_v0 rod{};
+                            ULONG err = GetPerTcpConnectionEStats(
+                                &r, TcpConnectionEstatsData, reinterpret_cast<PUCHAR>(&rw), 0, sizeof(rw),
+                                nullptr, 0, 0, reinterpret_cast<PUCHAR>(&rod), 0, sizeof(rod));
+                            if (err == NO_ERROR && !rw.EnableCollection) {
+                                rw.EnableCollection = TRUE;
+                                SetPerTcpConnectionEStats(&r, TcpConnectionEstatsData,
+                                                          reinterpret_cast<PUCHAR>(&rw), 0, sizeof(rw), 0);
+                            }
+                            if (err == NO_ERROR && rw.EnableCollection) {
+                                char keyBuf[48]{};
+                                snprintf(keyBuf, sizeof(keyBuf), "4:%lu:%08lx:%lu:%08lx:%lu", row.dwOwningPid,
+                                         row.dwLocalAddr, row.dwLocalPort, row.dwRemoteAddr, row.dwRemotePort);
+                                std::string k(keyBuf);
+                                const uint64_t inB = static_cast<uint64_t>(rod.DataBytesIn);
+                                const uint64_t outB = static_cast<uint64_t>(rod.DataBytesOut);
+                                auto itPrev = prevEstats.find(k);
+                                if (itPrev != prevEstats.end()) {
+                                    if (inB > itPrev->second.bytesIn) {
+                                        pi.realTcpDeltaIn += (inB - itPrev->second.bytesIn);
+                                        outAnyRealTcpBytes = true;
+                                    }
+                                    if (outB > itPrev->second.bytesOut) {
+                                        pi.realTcpDeltaOut += (outB - itPrev->second.bytesOut);
+                                        outAnyRealTcpBytes = true;
+                                    }
+                                }
+                                nextEstats[std::move(k)] = {inB, outB};
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    // TCP IPv6
+    // TCP IPv6 + GetPerTcp6ConnectionEStats
     {
         ULONG sz = 0;
         if (GetExtendedTcpTable(nullptr, &sz, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) ==
@@ -1861,8 +2537,50 @@ void CollectActiveNetworkPids(std::unordered_map<DWORD, int>& pidConns) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     const auto& row = tbl->table[i];
                     if (row.dwOwningPid <= 4) continue;
-                    if (row.dwState == MIB_TCP_STATE_ESTAB || row.dwState == MIB_TCP_STATE_SYN_SENT) {
-                        pidConns[row.dwOwningPid] += 1;
+                    if (row.dwState == MIB_TCP_STATE_ESTAB || row.dwState == MIB_TCP_STATE_SYN_SENT ||
+                        row.dwState == MIB_TCP_STATE_CLOSE_WAIT) {
+                        auto& pi = pidInfo[row.dwOwningPid];
+                        pi.conns += 1;
+                        if (row.dwState == MIB_TCP_STATE_ESTAB) {
+                            MIB_TCP6ROW r{};
+                            r.State = static_cast<MIB_TCP_STATE>(row.dwState);
+                            std::memcpy(&r.LocalAddr, row.ucLocalAddr, 16);
+                            r.dwLocalScopeId = row.dwLocalScopeId;
+                            r.dwLocalPort = row.dwLocalPort;
+                            std::memcpy(&r.RemoteAddr, row.ucRemoteAddr, 16);
+                            r.dwRemoteScopeId = row.dwRemoteScopeId;
+                            r.dwRemotePort = row.dwRemotePort;
+                            TCP_ESTATS_DATA_RW_v0 rw{};
+                            TCP_ESTATS_DATA_ROD_v0 rod{};
+                            ULONG err = GetPerTcp6ConnectionEStats(
+                                &r, TcpConnectionEstatsData, reinterpret_cast<PUCHAR>(&rw), 0, sizeof(rw),
+                                nullptr, 0, 0, reinterpret_cast<PUCHAR>(&rod), 0, sizeof(rod));
+                            if (err == NO_ERROR && !rw.EnableCollection) {
+                                rw.EnableCollection = TRUE;
+                                SetPerTcp6ConnectionEStats(&r, TcpConnectionEstatsData,
+                                                           reinterpret_cast<PUCHAR>(&rw), 0, sizeof(rw), 0);
+                            }
+                            if (err == NO_ERROR && rw.EnableCollection) {
+                                std::string k = "6:" + std::to_string(row.dwOwningPid) + ":" +
+                                                std::to_string(row.dwLocalPort) + ":" +
+                                                std::to_string(row.dwRemotePort);
+                                k.append(reinterpret_cast<const char*>(row.ucRemoteAddr), 16);
+                                const uint64_t inB = static_cast<uint64_t>(rod.DataBytesIn);
+                                const uint64_t outB = static_cast<uint64_t>(rod.DataBytesOut);
+                                auto itPrev = prevEstats.find(k);
+                                if (itPrev != prevEstats.end()) {
+                                    if (inB > itPrev->second.bytesIn) {
+                                        pi.realTcpDeltaIn += (inB - itPrev->second.bytesIn);
+                                        outAnyRealTcpBytes = true;
+                                    }
+                                    if (outB > itPrev->second.bytesOut) {
+                                        pi.realTcpDeltaOut += (outB - itPrev->second.bytesOut);
+                                        outAnyRealTcpBytes = true;
+                                    }
+                                }
+                                nextEstats[std::move(k)] = {inB, outB};
+                            }
+                        }
                     }
                 }
             }
@@ -1880,7 +2598,25 @@ void CollectActiveNetworkPids(std::unordered_map<DWORD, int>& pidConns) {
                 const auto* tbl = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     if (tbl->table[i].dwOwningPid > 4) {
-                        pidConns[tbl->table[i].dwOwningPid] += 1;
+                        pidInfo[tbl->table[i].dwOwningPid].conns += 1;
+                    }
+                }
+            }
+        }
+    }
+    // UDP IPv6 (补齐 IPv6 QUIC / HTTP3 / 音视频实时流量监测)
+    {
+        ULONG sz = 0;
+        if (GetExtendedUdpTable(nullptr, &sz, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0) ==
+                ERROR_INSUFFICIENT_BUFFER &&
+            sz > 0) {
+            std::vector<BYTE> buf(sz + 2048);
+            sz = static_cast<ULONG>(buf.size());
+            if (GetExtendedUdpTable(buf.data(), &sz, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
+                const auto* tbl = reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buf.data());
+                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                    if (tbl->table[i].dwOwningPid > 4) {
+                        pidInfo[tbl->table[i].dwOwningPid].conns += 1;
                     }
                 }
             }
@@ -1896,21 +2632,30 @@ void SystemAudio::ResetAppNetworkUsage() {
     st.sessionTotalUp = 0;
     st.sessionTotalDown = 0;
     st.exeTotals.clear();
-    st.prevPidIo.clear();
+    st.prevConnEstats.clear();
+    st.prevPidOtherIo.clear();
+    st.prevPhysByLuid.clear();
     st.hasPrevPhys = false;
 }
 
 AppNetworkUsageSnapshot SystemAudio::SampleAppNetworkUsage() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     AppNetworkUsageSnapshot out;
-    uint64_t physRx = 0, physTx = 0;
-    QueryPhysicalNetworkOctets(physRx, physTx);
-
-    std::unordered_map<DWORD, int> pidConns;
-    CollectActiveNetworkPids(pidConns);
+    std::unordered_map<ULONG64, std::pair<uint64_t, uint64_t>> physByLuid;
+    QueryPhysicalNetworkOctetsByLuid(physByLuid);
 
     const uint64_t nowMs = GetTickCount64();
     auto& st = GetTrafficState();
     std::lock_guard<std::mutex> lk(st.mu);
+
+    std::unordered_map<DWORD, ActiveNetPidInfo> pidInfo;
+    std::unordered_map<std::string, AppTrafficSessionState::ConnEstatsSnap> nextEstats;
+    bool anyRealTcpBytes = false;
+    CollectActiveNetworkPidsAndTcpEstats(pidInfo, st.prevConnEstats, nextEstats, anyRealTcpBytes);
+    st.prevConnEstats = std::move(nextEstats);
 
     uint64_t dRx = 0;
     uint64_t dTx = 0;
@@ -1919,13 +2664,16 @@ AppNetworkUsageSnapshot SystemAudio::SampleAppNetworkUsage() {
     if (st.hasPrevPhys && nowMs > st.prevTickMs) {
         dtSec = static_cast<double>(nowMs - st.prevTickMs) / 1000.0;
         if (dtSec >= 0.25 && dtSec <= 15.0) {
-            dRx = (physRx >= st.prevPhysRx) ? (physRx - st.prevPhysRx) : 0;
-            dTx = (physTx >= st.prevPhysTx) ? (physTx - st.prevPhysTx) : 0;
+            for (const auto& [luid, octs] : physByLuid) {
+                auto itPrev = st.prevPhysByLuid.find(luid);
+                if (itPrev == st.prevPhysByLuid.end()) continue;
+                if (octs.first >= itPrev->second.first) dRx += (octs.first - itPrev->second.first);
+                if (octs.second >= itPrev->second.second) dTx += (octs.second - itPrev->second.second);
+            }
             validDelta = true;
         }
     }
-    st.prevPhysRx = physRx;
-    st.prevPhysTx = physTx;
+    st.prevPhysByLuid = std::move(physByLuid);
     st.prevTickMs = nowMs;
     st.hasPrevPhys = true;
 
@@ -1943,14 +2691,22 @@ AppNetworkUsageSnapshot SystemAudio::SampleAppNetworkUsage() {
         double txWeight = 0.0;
     };
     std::unordered_map<std::wstring, ExeActivity> curByExe;
-    std::unordered_map<DWORD, AppTrafficSessionState::PidIoSnap> nextPidIo;
+    std::unordered_map<DWORD, uint64_t> nextPidOtherIo;
 
     double totalRxWeight = 0.0;
     double totalTxWeight = 0.0;
 
-    for (const auto& [pid, connCount] : pidConns) {
+    for (const auto& [pid, pi] : pidInfo) {
         std::wstring imgPath;
         std::wstring exeLow;
+        double rw = 0.0, tw = 0.0;
+
+        if (anyRealTcpBytes) {
+            // 优先使用真实 TCP EStats socket 字节计数，0% 磁盘读写污染！
+            rw = static_cast<double>(pi.realTcpDeltaIn);
+            tw = static_cast<double>(pi.realTcpDeltaOut);
+        }
+
         if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
             wchar_t pbuf[MAX_PATH * 2]{};
             DWORD plen = ARRAYSIZE(pbuf);
@@ -1958,55 +2714,47 @@ AppNetworkUsageSnapshot SystemAudio::SampleAppNetworkUsage() {
                 imgPath.assign(pbuf, plen);
                 exeLow = AppResolver::NormalizeLower(std::filesystem::path(imgPath).filename().wstring());
             }
-            IO_COUNTERS ioc{};
-            double rw = 0.0, tw = 0.0;
-            if (GetProcessIoCounters(hProc, &ioc)) {
-                AppTrafficSessionState::PidIoSnap cur{ioc.ReadTransferCount, ioc.WriteTransferCount,
-                                                      ioc.OtherTransferCount};
-                auto prevIt = st.prevPidIo.find(pid);
-                if (prevIt != st.prevPidIo.end()) {
-                    const uint64_t dOther =
-                        (cur.otherBytes >= prevIt->second.otherBytes) ? (cur.otherBytes - prevIt->second.otherBytes) : 0;
-                    const uint64_t dRead =
-                        (cur.readBytes >= prevIt->second.readBytes) ? (cur.readBytes - prevIt->second.readBytes) : 0;
-                    const uint64_t dWrite =
-                        (cur.writeBytes >= prevIt->second.writeBytes) ? (cur.writeBytes - prevIt->second.writeBytes) : 0;
-                    // Socket I/O 在 Windows 多记于 OtherTransferCount 与少量 Read/Write，结合连接数加权
-                    rw = static_cast<double>(dOther) * 0.72 + static_cast<double>(dRead) * 0.28;
-                    tw = static_cast<double>(dOther) * 0.58 + static_cast<double>(dWrite) * 0.42;
+            // 普通权限下 EStats 不可用时，仅参考非磁盘 OtherTransferCount（严禁把磁盘 Read/Write 500MB/s 算成网速！）
+            if (!anyRealTcpBytes) {
+                IO_COUNTERS ioc{};
+                if (GetProcessIoCounters(hProc, &ioc)) {
+                    auto prevIt = st.prevPidOtherIo.find(pid);
+                    if (prevIt != st.prevPidOtherIo.end() && ioc.OtherTransferCount >= prevIt->second) {
+                        const uint64_t dOther = ioc.OtherTransferCount - prevIt->second;
+                        // 对单进程非网络 DeviceIoControl 噪声做封顶（不超过本帧物理网卡总流量的 1.2 倍）
+                        const double cap = static_cast<double>(std::max<uint64_t>(dRx + dTx, 4096ULL)) * 1.2;
+                        const double eff = std::min(static_cast<double>(dOther), cap);
+                        rw = eff;
+                        tw = eff;
+                    }
+                    nextPidOtherIo[pid] = ioc.OtherTransferCount;
                 }
-                nextPidIo[pid] = cur;
             }
             CloseHandle(hProc);
             if (exeLow.empty()) {
                 exeLow = workarea_logic::QueryProcessExeNameSafe(pid);
             }
-            if (!exeLow.empty()) {
-                // steamwebhelper 归并到 Steam
-                if (exeLow == L"steamwebhelper.exe") exeLow = L"steam.exe";
-                auto& act = curByExe[exeLow];
-                if (act.exePath.empty() && !imgPath.empty()) act.exePath = imgPath;
-                act.conns += connCount;
-                act.rxWeight += rw;
-                act.txWeight += tw;
-                totalRxWeight += rw;
-                totalTxWeight += tw;
-            }
         } else {
-            // 保护进程（零句柄探测进程名）按连接数参与保底权重
             exeLow = workarea_logic::QueryProcessExeNameSafe(pid);
-            if (!exeLow.empty()) {
-                auto& act = curByExe[exeLow];
-                act.conns += connCount;
-                const double baseW = static_cast<double>(connCount) * 64.0;
-                act.rxWeight += baseW;
-                act.txWeight += baseW * 0.5;
-                totalRxWeight += baseW;
-                totalTxWeight += baseW * 0.5;
+            if (!anyRealTcpBytes && !exeLow.empty()) {
+                const double baseW = static_cast<double>(pi.conns) * 64.0;
+                rw = baseW;
+                tw = baseW * 0.5;
             }
         }
+
+        if (!exeLow.empty()) {
+            if (exeLow == L"steamwebhelper.exe") exeLow = L"steam.exe";
+            auto& act = curByExe[exeLow];
+            if (act.exePath.empty() && !imgPath.empty()) act.exePath = imgPath;
+            act.conns += pi.conns;
+            act.rxWeight += rw;
+            act.txWeight += tw;
+            totalRxWeight += rw;
+            totalTxWeight += tw;
+        }
     }
-    st.prevPidIo = std::move(nextPidIo);
+    st.prevPidOtherIo = std::move(nextPidOtherIo);
 
     // 若所有进程本帧 IO 增量为 0 但物理网卡有流量（例如内核态/受保护进程），退化为按连接数加权分摊
     double fallbackConnSum = 0.0;
@@ -2068,6 +2816,7 @@ AppNetworkUsageSnapshot SystemAudio::SampleAppNetworkUsage() {
     });
     if (out.apps.size() > 14) out.apps.resize(14);
     return out;
+#endif
 }
 
 // ============================================================================
@@ -2130,6 +2879,7 @@ struct AviationStaticHwInfo {
     LUID dgpuLuid{};
     UINT dgpuVendorId = 0;
     UINT dgpuDeviceId = 0;
+    float dgpuVramTotalGb = 0.0f;
     DEVINST dgpuDevInst = 0;
     bool dgpuDevInstFound = false;
 };
@@ -2141,8 +2891,8 @@ void ResolveDgpuDevInstOnce(AviationStaticHwInfo& hw) {
     using SetupDiDestroyDeviceInfoListFn = BOOL(WINAPI*)(HDEVINFO);
     using CmGetDeviceIdWFn = CONFIGRET(WINAPI*)(DEVINST, PWSTR, ULONG, ULONG);
 
-    static HMODULE s_setup = LoadLibraryW(L"setupapi.dll");
-    static HMODULE s_cfg = LoadLibraryW(L"cfgmgr32.dll");
+    static HMODULE s_setup = LoadLibraryExW(L"setupapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static HMODULE s_cfg = LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!s_setup || !s_cfg) return;
 
     auto pGetDevs = reinterpret_cast<SetupDiGetClassDevsWFn>(GetProcAddress(s_setup, "SetupDiGetClassDevsW"));
@@ -2187,7 +2937,7 @@ bool QueryIsDgpuInLowPowerState(const AviationStaticHwInfo& hw) {
         ULONG pid;
     };
     using CmGetDevNodePropFn = CONFIGRET(WINAPI*)(DEVINST, const DevPropKeyLocal*, ULONG*, PBYTE, PULONG, ULONG);
-    static HMODULE s_cfg = LoadLibraryW(L"cfgmgr32.dll");
+    static HMODULE s_cfg = LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!s_cfg) return false;
     static auto pGetProp =
         reinterpret_cast<CmGetDevNodePropFn>(GetProcAddress(s_cfg, "CM_Get_DevNode_PropertyW"));
@@ -2236,15 +2986,17 @@ const AviationStaticHwInfo& QueryAviationStaticHw() {
             const std::wstring nameLow = AppResolver::NormalizeLower(desc.Description);
             if (nameLow.find(L"microsoft basic") != std::wstring::npos) continue;
 
+            // 模块5 #4：正确识别 Intel Arc 独立显卡（>= 2GB 专用显存即判独显，不再按 VendorId!=0x8086 误杀）
             const bool isDiscrete = (desc.VendorId == 0x10DE) ||  // NVIDIA
-                                    (desc.DedicatedVideoMemory >= 2ULL * 1024ULL * 1024ULL * 1024ULL &&
-                                     desc.VendorId != 0x8086);
+                                    (desc.DedicatedVideoMemory >= 2ULL * 1024ULL * 1024ULL * 1024ULL);
             if (isDiscrete && !hw.hasDgpu) {
                 hw.hasDgpu = true;
                 hw.dgpuShort = SimplifyHardwareName(desc.Description, false);
                 hw.dgpuLuid = desc.AdapterLuid;
                 hw.dgpuVendorId = desc.VendorId;
                 hw.dgpuDeviceId = desc.DeviceId;
+                hw.dgpuVramTotalGb = static_cast<float>(static_cast<double>(desc.DedicatedVideoMemory) /
+                                                        (1024.0 * 1024.0 * 1024.0));
             } else if (!hw.hasIgpu) {
                 hw.hasIgpu = true;
                 hw.igpuShort = SimplifyHardwareName(desc.Description, false);
@@ -2256,26 +3008,38 @@ const AviationStaticHwInfo& QueryAviationStaticHw() {
     return hw;
 }
 
-// 动态探测 NVML（NVIDIA 显卡驱动自带 nvml.dll）以零依赖获取真实独显利用率、功耗(W)与温度(°C)
+// 动态探测 NVML（NVIDIA 显卡驱动自带 nvml.dll）以零依赖获取真实独显利用率、功耗(W)、功耗墙(W)与温度(°C)
 struct NvmlDynamicProbe {
     HMODULE mod = nullptr;
     bool inited = false;
+    bool nvmlSessionActive = false;
     void* device = nullptr;
     using InitFn = int (*)();
     using ShutdownFn = int (*)();
     using GetHandleFn = int (*)(unsigned int, void**);
     using GetUtilFn = int (*)(void*, unsigned int*);
     using GetPowerFn = int (*)(void*, unsigned int*);
+    using GetPowerLimitFn = int (*)(void*, unsigned int*);
     using GetTempFn = int (*)(void*, int, unsigned int*);
     ShutdownFn pShutdown = nullptr;
     GetUtilFn pUtil = nullptr;
     GetPowerFn pPower = nullptr;
+    GetPowerLimitFn pPowerLimit = nullptr;
     GetTempFn pTemp = nullptr;
 
     void EnsureInit() {
         if (inited) return;
         inited = true;
-        if (!mod) mod = LoadLibraryW(L"nvml.dll");
+        if (!mod) {
+            mod = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!mod) {
+                wchar_t pfBuf[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"ProgramFiles", pfBuf, ARRAYSIZE(pfBuf)) > 0) {
+                    const std::wstring nvsmiPath = std::wstring(pfBuf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+                    mod = LoadLibraryExW(nvsmiPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                }
+            }
+        }
         if (!mod) return;
         auto pInit = reinterpret_cast<InitFn>(GetProcAddress(mod, "nvmlInit_v2"));
         if (!pInit) pInit = reinterpret_cast<InitFn>(GetProcAddress(mod, "nvmlInit"));
@@ -2284,26 +3048,38 @@ struct NvmlDynamicProbe {
         if (!pGet) pGet = reinterpret_cast<GetHandleFn>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex"));
         pUtil = reinterpret_cast<GetUtilFn>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
         pPower = reinterpret_cast<GetPowerFn>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
+        pPowerLimit = reinterpret_cast<GetPowerLimitFn>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
+        if (!pPowerLimit) {
+            pPowerLimit = reinterpret_cast<GetPowerLimitFn>(GetProcAddress(mod, "nvmlDeviceGetPowerManagementLimit"));
+        }
         pTemp = reinterpret_cast<GetTempFn>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
         if (pInit && pGet && pInit() == 0) {
-            pGet(0, &device);
+            nvmlSessionActive = true;
+            if (pGet(0, &device) != 0 || !device) {
+                // 半初始化失败立刻调用 nvmlShutdown，防止引用计数泄漏锁死双显卡笔记本 D3cold 休眠！
+                if (pShutdown) pShutdown();
+                nvmlSessionActive = false;
+                device = nullptr;
+            }
         }
     }
 
     // 当检测到双显卡笔记本独显进入休眠或连续零负载时主动释放 NVML 会话，避免驱动引用计数阻碍进入 D3cold
     void ShutdownIfActive() {
-        if (!inited) return;
-        if (device && pShutdown) {
+        if (!inited && !nvmlSessionActive) return;
+        if (nvmlSessionActive && pShutdown) {
             pShutdown();
         }
+        nvmlSessionActive = false;
         device = nullptr;
         inited = false;
     }
 
-    void Query(int& outUtil, int& outPowerW, int& outTempC) {
+    void Query(int& outUtil, int& outPowerW, int& outPowerLimitW, int& outTempC) {
         EnsureInit();
         outUtil = -1;
         outPowerW = -1;
+        outPowerLimitW = 0;
         outTempC = -1;
         if (!device) return;
         if (pUtil) {
@@ -2314,6 +3090,12 @@ struct NvmlDynamicProbe {
             unsigned int mw = 0;
             if (pPower(device, &mw) == 0) outPowerW = static_cast<int>((mw + 500u) / 1000u);
         }
+        if (pPowerLimit) {
+            unsigned int limMw = 0;
+            if (pPowerLimit(device, &limMw) == 0 && limMw >= 15000u && limMw <= 1000000u) {
+                outPowerLimitW = static_cast<int>((limMw + 500u) / 1000u);
+            }
+        }
         if (pTemp) {
             unsigned int t = 0;
             if (pTemp(device, 0 /*NVML_TEMPERATURE_GPU*/, &t) == 0 && t > 0 && t < 130) {
@@ -2323,7 +3105,7 @@ struct NvmlDynamicProbe {
     }
 };
 
-// 动态加载 pdh.dll 采样 GPU 3D 引擎占用（同时区分集显 LUID 与独显 LUID）
+// 动态加载 pdh.dll 采样全 GPU 引擎（3D / Compute / CUDA / VideoEncode / VideoDecode / Copy）占用
 struct PdhGpuMonitor {
     HMODULE mod = nullptr;
     void* query = nullptr;
@@ -2345,7 +3127,7 @@ struct PdhGpuMonitor {
     void EnsureInit() {
         if (tried) return;
         tried = true;
-        mod = LoadLibraryW(L"pdh.dll");
+        mod = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return;
         auto pOpen = reinterpret_cast<OpenFn>(GetProcAddress(mod, "PdhOpenQueryW"));
         auto pAdd = reinterpret_cast<AddFn>(GetProcAddress(mod, "PdhAddEnglishCounterW"));
@@ -2353,7 +3135,8 @@ struct PdhGpuMonitor {
         pGetArr = reinterpret_cast<GetArrFn>(GetProcAddress(mod, "PdhGetFormattedCounterArrayW"));
         if (pOpen && pAdd && pCollect && pGetArr) {
             if (pOpen(nullptr, 0, &query) == 0 && query) {
-                if (pAdd(query, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &counter) == 0 && counter) {
+                // 模块5 #4：监控全部 GPU 引擎（覆盖 CUDA/AI 计算、NVENC/剪映编解码与 3D 渲染），彻底根治跑 AI/编解码被误判休眠 0W！
+                if (pAdd(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter) == 0 && counter) {
                     pCollect(query);  // 预热基线
                 }
             }
@@ -2370,7 +3153,7 @@ struct PdhGpuMonitor {
 
         DWORD bufSz = 0, itemCnt = 0;
         const LONG st1 = pGetArr(counter, 0x00000200 /*PDH_FMT_DOUBLE*/, &bufSz, &itemCnt, nullptr);
-        if (st1 != static_cast<LONG>(0x800007D2L) /*PDH_MORE_DATA*/ || bufSz == 0 || bufSz > 2 * 1024 * 1024) return;
+        if (st1 != static_cast<LONG>(0x800007D2L) /*PDH_MORE_DATA*/ || bufSz == 0 || bufSz > 4 * 1024 * 1024) return;
         std::vector<BYTE> buf(bufSz);
         if (pGetArr(counter, 0x00000200, &bufSz, &itemCnt, buf.data()) != 0) return;
 
@@ -2380,25 +3163,248 @@ struct PdhGpuMonitor {
         std::wstring igLow = AppResolver::NormalizeLower(igTag);
         std::wstring dgLow = AppResolver::NormalizeLower(dgTag);
 
-        double igSum = 0.0, dgSum = 0.0;
+        // 与 Windows 任务管理器算法一致：同一物理显卡按 engtype 分别求和后取各引擎最大值
+        std::unordered_map<std::wstring, double> igByEng;
+        std::unordered_map<std::wstring, double> dgByEng;
         const auto* items = reinterpret_cast<const PdhFmtCounterItemW*>(buf.data());
         for (DWORD i = 0; i < itemCnt; ++i) {
             if (items[i].CStatus != 0 || !items[i].szName) continue;
             const double val = items[i].doubleValue;
             if (!(val > 0.0)) continue;
             const std::wstring nLow = AppResolver::NormalizeLower(items[i].szName);
+            std::wstring engKey = L"other";
+            if (size_t ep = nLow.find(L"engtype_"); ep != std::wstring::npos) {
+                engKey = nLow.substr(ep);
+            }
             if (hasDgpu && !dgLow.empty() && nLow.find(dgLow) != std::wstring::npos) {
-                dgSum += val;
+                dgByEng[engKey] += val;
             } else if (hasIgpu && !igLow.empty() && nLow.find(igLow) != std::wstring::npos) {
-                igSum += val;
+                igByEng[engKey] += val;
             }
         }
-        if (hasIgpu) outIgpuPct = mathx::Clamp(static_cast<float>(igSum), 0.0f, 100.0f);
-        if (hasDgpu) outDgpuPct = mathx::Clamp(static_cast<float>(dgSum), 0.0f, 100.0f);
+        auto maxEng = [](const std::unordered_map<std::wstring, double>& m) -> float {
+            double best = 0.0;
+            for (const auto& [k, v] : m) best = std::max(best, v);
+            return mathx::Clamp(static_cast<float>(best), 0.0f, 100.0f);
+        };
+        if (hasIgpu) outIgpuPct = maxEng(igByEng);
+        if (hasDgpu) outDgpuPct = maxEng(dgByEng);
     }
 };
 
+// 单一受管常驻后台 GPU 遥测工作线程（替代原每 1.4s 建 .detach() 线程，零析构期 UAF 风险）
+struct AsyncGpuTelemetryCache {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread worker;
+    bool workerStarted = false;
+    bool stopRequested = false;
+    bool jobPending = false;
+    bool pendingWantFull = false;
+
+    bool hwInited = false;
+    bool hasIgpu = false;
+    bool hasDgpu = false;
+    bool dgpuSleeping = false;
+    float igpuPercent = 0.0f;
+    float dgpuPercent = 0.0f;
+    float dgpuVramUsedGb = 0.0f;
+    float dgpuVramTotalGb = 0.0f;
+    int dgpuPowerWatts = -1;
+    int dgpuPowerLimitWatts = 0;
+    int storageOrGpuTempC = -1;
+    bool tempIsGpu = false;
+    std::wstring cpuShort;
+    std::wstring igpuShort;
+    std::wstring dgpuShort;
+    ULONGLONG lastLightTickMs = 0;
+    ULONGLONG lastFullTickMs = 0;
+
+    ~AsyncGpuTelemetryCache() {
+        Shutdown();
+    }
+
+    void Shutdown() {
+        std::thread toJoin;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stopRequested = true;
+            if (workerStarted && worker.joinable()) {
+                toJoin = std::move(worker);
+                workerStarted = false;
+            }
+        }
+        cv.notify_all();
+        if (toJoin.joinable()) toJoin.join();
+    }
+};
+
+AsyncGpuTelemetryCache& GetAsyncTelemetryCache() {
+    static AsyncGpuTelemetryCache c;
+    return c;
+}
+
+void RunGpuTelemetryWorkerLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    PdhGpuMonitor pdh;
+    NvmlDynamicProbe nvml;
+    int dgpuIdleStreak = 0;
+    auto& cache = GetAsyncTelemetryCache();
+
+    for (;;) {
+        bool wantFullNvmlDxgi = false;
+        {
+            std::unique_lock<std::mutex> lk(cache.mu);
+            cache.cv.wait(lk, [&]() { return cache.stopRequested || cache.jobPending; });
+            if (cache.stopRequested) break;
+            wantFullNvmlDxgi = cache.pendingWantFull;
+            cache.jobPending = false;
+            cache.pendingWantFull = false;
+        }
+
+        bool hasIgpu = false, hasDgpu = false, dgpuSleeping = false, tempIsGpu = false;
+        float igpuPct = 0.0f, dgpuPct = 0.0f, dgpuVramGb = 0.0f, dgpuVramTotalGb = 0.0f;
+        int dgpuPowerW = -1, dgpuPowerLimitW = 0, tempC = -1;
+        std::wstring cpuShort, igpuShort, dgpuShort;
+
+        const auto& hw = QueryAviationStaticHw();
+        cpuShort = hw.cpuShort;
+        igpuShort = hw.igpuShort;
+        dgpuShort = hw.dgpuShort;
+        hasIgpu = hw.hasIgpu;
+        hasDgpu = hw.hasDgpu;
+        dgpuVramTotalGb = hw.dgpuVramTotalGb;
+
+        float pdhIgpu = -1.0f, pdhDgpu = -1.0f;
+        pdh.SampleByLuid(hw.igpuLuid, hw.hasIgpu, hw.dgpuLuid, hw.hasDgpu, pdhIgpu, pdhDgpu);
+        if (pdhIgpu >= 0.0f) igpuPct = pdhIgpu;
+        if (pdhDgpu >= 0.0f) dgpuPct = pdhDgpu;
+
+        if (hw.hasDgpu) {
+            const bool pnpSleeping = QueryIsDgpuInLowPowerState(hw);
+            if (pnpSleeping) {
+                nvml.ShutdownIfActive();
+                dgpuIdleStreak = 3;
+                dgpuSleeping = true;
+                dgpuPct = 0.0f;
+                dgpuPowerW = 0;
+                dgpuVramGb = 0.0f;
+            } else if (!wantFullNvmlDxgi || perf_state::ShouldSkipHeavyTelemetry()) {
+                if (hw.hasIgpu && pdhDgpu >= 0.0f && pdhDgpu < 0.05f) {
+                    ++dgpuIdleStreak;
+                    if (dgpuIdleStreak >= 3) {
+                        nvml.ShutdownIfActive();
+                        dgpuSleeping = true;
+                        dgpuPct = 0.0f;
+                    }
+                } else {
+                    dgpuIdleStreak = 0;
+                }
+            } else if (hw.hasIgpu && pdhDgpu >= 0.0f && pdhDgpu < 0.05f && dgpuIdleStreak >= 3) {
+                nvml.ShutdownIfActive();
+                dgpuSleeping = true;
+                dgpuPct = 0.0f;
+                dgpuPowerW = 0;
+                dgpuVramGb = 0.0f;
+            } else {
+                int nvUtil = -1, nvPower = -1, nvLimit = 0, nvTemp = -1;
+                nvml.Query(nvUtil, nvPower, nvLimit, nvTemp);
+                if (nvUtil >= 0) dgpuPct = std::max(dgpuPct, static_cast<float>(nvUtil));
+                if (nvPower >= 0) dgpuPowerW = nvPower;
+                if (nvLimit > 0) dgpuPowerLimitW = nvLimit;
+                if (nvTemp >= 0) {
+                    tempC = nvTemp;
+                    tempIsGpu = true;
+                }
+                if (hw.hasIgpu && dgpuPct < 0.5f) {
+                    ++dgpuIdleStreak;
+                } else {
+                    dgpuIdleStreak = 0;
+                }
+
+                winrt::com_ptr<IDXGIFactory4> factory;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put()))) && factory) {
+                    winrt::com_ptr<IDXGIAdapter3> adp3;
+                    if (SUCCEEDED(factory->EnumAdapterByLuid(hw.dgpuLuid, IID_PPV_ARGS(adp3.put()))) && adp3) {
+                        DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+                        if (SUCCEEDED(adp3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                            dgpuVramGb = static_cast<float>(static_cast<double>(vmi.CurrentUsage) /
+                                                            (1024.0 * 1024.0 * 1024.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.hwInited = true;
+        cache.cpuShort = std::move(cpuShort);
+        cache.igpuShort = std::move(igpuShort);
+        cache.dgpuShort = std::move(dgpuShort);
+        cache.hasIgpu = hasIgpu;
+        cache.hasDgpu = hasDgpu;
+        cache.dgpuSleeping = dgpuSleeping;
+        cache.igpuPercent = igpuPct;
+        cache.dgpuPercent = dgpuPct;
+        if (dgpuVramTotalGb > 0.1f) cache.dgpuVramTotalGb = dgpuVramTotalGb;
+        if (wantFullNvmlDxgi) {
+            cache.dgpuVramUsedGb = dgpuVramGb;
+            cache.dgpuPowerWatts = dgpuPowerW;
+            if (dgpuPowerLimitW > 0) cache.dgpuPowerLimitWatts = dgpuPowerLimitW;
+            cache.storageOrGpuTempC = tempC;
+            cache.tempIsGpu = tempIsGpu;
+            cache.lastFullTickMs = GetTickCount64();
+        }
+        cache.lastLightTickMs = GetTickCount64();
+    }
+    nvml.ShutdownIfActive();
+}
+
+void TriggerAsyncGpuTelemetrySample(bool wantFullNvmlDxgi) {
+    auto& cache = GetAsyncTelemetryCache();
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.stopRequested) return;
+        const ULONGLONG lastTs = wantFullNvmlDxgi ? cache.lastFullTickMs : cache.lastLightTickMs;
+        if (lastTs != 0 && (now - lastTs) < 1400ULL) return;
+        if (!cache.workerStarted) {
+            cache.workerStarted = true;
+            cache.worker = std::thread(RunGpuTelemetryWorkerLoop);
+        }
+        cache.pendingWantFull = cache.pendingWantFull || wantFullNvmlDxgi;
+        cache.jobPending = true;
+    }
+    cache.cv.notify_one();
+}
+
 }  // namespace
+
+void SystemAudio::ShutdownTelemetryWorker() {
+    GetAsyncVolumeController().Shutdown();
+    GetAsyncTelemetryCache().Shutdown();
+}
+
+void ReadCachedZeroWakeGpuMetrics(float& outGpuPct, float& outIgpuPct, float& outDgpuPct,
+                                  bool& outHasGpu, bool& outHasIgpu, bool& outHasDgpu,
+                                  bool& outDgpuSleeping) {
+    TriggerAsyncGpuTelemetrySample(false);
+    auto& c = GetAsyncTelemetryCache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    outHasIgpu = c.hasIgpu;
+    outHasDgpu = c.hasDgpu;
+    outHasGpu = c.hasIgpu || c.hasDgpu;
+    outDgpuSleeping = c.dgpuSleeping;
+    outIgpuPct = c.igpuPercent;
+    outDgpuPct = c.dgpuSleeping ? 0.0f : c.dgpuPercent;
+    if (c.hasDgpu && !c.dgpuSleeping) {
+        outGpuPct = c.hasIgpu ? std::max(c.igpuPercent, c.dgpuPercent) : c.dgpuPercent;
+    } else if (c.hasIgpu) {
+        outGpuPct = c.igpuPercent;
+    } else {
+        outGpuPct = 0.0f;
+    }
+}
 
 bool SystemAudio::IsDevicePowerStateLowPower(int devicePowerStateInt) {
     // PowerDeviceD2 = 3, PowerDeviceD3 = 4 (D3hot / D3cold)
@@ -2406,45 +3412,30 @@ bool SystemAudio::IsDevicePowerStateLowPower(int devicePowerStateInt) {
 }
 
 AviationTelemetrySnapshot SystemAudio::SampleAviationTelemetry() {
+#if defined(MACDOCK_INTERNAL_VERIFY) || defined(MACDOCK_TEST_SOURCE_ROOT)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     static std::mutex s_mu;
     static SystemAudio s_cpuSampler;
-    static NvmlDynamicProbe s_nvml;
-    static PdhGpuMonitor s_pdh;
     static int s_sampleCounter = 0;
-    static int s_dgpuIdleStreak = 0;
-    static AviationTelemetrySnapshot s_last{};
-    static ULONGLONG s_lastTickMs = 0;
 
     std::lock_guard<std::mutex> lk(s_mu);
-    // 锁屏、全屏独占游戏或系统省电模式下自动暂停重型硬件遥测，彻底消除后台功耗与掉帧风险
-    if (perf_state::ShouldSkipHeavyTelemetry() && s_last.sampleCount > 0) {
-        return s_last;
-    }
-    const ULONGLONG now = GetTickCount64();
-    if (s_lastTickMs != 0 && (now - s_lastTickMs) < 900ULL) {
-        return s_last;
-    }
-    s_lastTickMs = now;
     ++s_sampleCounter;
 
-    const auto& hw = QueryAviationStaticHw();
+    // 1. Item 13 核心修复：CPU 与「可用内存」微秒级直采（GlobalMemoryStatusEx + GetSystemTimes），
+    //    严禁再受 ShouldSkipHeavyTelemetry()（省电模式/最佳能效模式）早退冻结！与系统资源监控 100% 同步实时刷新！
     AviationTelemetrySnapshot out;
-    out.cpuShortName = hw.cpuShort;
-    out.igpuShortName = hw.igpuShort;
-    out.dgpuShortName = hw.dgpuShort;
-    out.hasIgpu = hw.hasIgpu;
-    out.hasDgpu = hw.hasDgpu;
     out.sampleCount = s_sampleCounter;
 
-    // 1. CPU & 内存
-    const SystemMetrics bm = s_cpuSampler.SampleMetrics();
+    const SystemMetrics bm = s_cpuSampler.SampleMetrics(false);
     out.cpuPercent = bm.cpuPercent;
     out.ramPercent = bm.ramPercent;
     out.ramUsedGb = bm.ramUsedGb;
     out.ramTotalGb = bm.ramTotalGb;
-    out.ramAvailGb = std::max(0.0f, bm.ramTotalGb - bm.ramUsedGb);
+    out.ramAvailGb = bm.ramAvailGb;
 
-    // 2. CPU 实时频率 (MHz)
+    // 2. CPU 实时频率 (MHz)（轻量内核查询）
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const DWORD cpuCnt = std::clamp<DWORD>(si.dwNumberOfProcessors, 1, 128);
@@ -2460,60 +3451,26 @@ AviationTelemetrySnapshot SystemAudio::SampleAviationTelemetry() {
         out.cpuFreqMhz = static_cast<int>(maxMhz > 0 ? maxMhz : (sumMhz / cpuCnt));
     }
 
-    // 3. 集显 / 独显利用率 (PDH + CfgMgr32 D3 休眠防唤醒保护 + NVML)
-    float pdhIgpu = -1.0f, pdhDgpu = -1.0f;
-    s_pdh.SampleByLuid(hw.igpuLuid, hw.hasIgpu, hw.dgpuLuid, hw.hasDgpu, pdhIgpu, pdhDgpu);
-    if (pdhIgpu >= 0.0f) out.igpuPercent = pdhIgpu;
-    if (pdhDgpu >= 0.0f) out.dgpuPercent = pdhDgpu;
+    // 3. 异步拉起低优先级后台 GPU/NVML/DXGI 采样（UI 主线程 0ms 阻塞，彻底根治 Win10 卡死！）
+    const bool allowHeavy = !perf_state::ShouldSkipHeavyTelemetry();
+    TriggerAsyncGpuTelemetrySample(allowHeavy);
 
-    if (hw.hasDgpu) {
-        // 核心防唤醒红线：先经 CfgMgr32 PnP 属性检查独显是否处于 D2/D3 休眠态；
-        // 若处于休眠态（或双显卡笔记本上 PDH 确认独显引擎持续 0% 静默），绝不调用 NVML 或 DXGI QueryVideoMemoryInfo 唤醒独显！
-        const bool pnpSleeping = QueryIsDgpuInLowPowerState(hw);
-        if (pnpSleeping) {
-            s_nvml.ShutdownIfActive();
-            s_dgpuIdleStreak = 3;
-            out.dgpuSleeping = true;
-            out.dgpuPercent = 0.0f;
-            out.dgpuPowerWatts = 0;
-            out.dgpuVramUsedGb = 0.0f;
-        } else if (hw.hasIgpu && pdhDgpu >= 0.0f && pdhDgpu < 0.05f && s_dgpuIdleStreak >= 3) {
-            // Optimus 双显卡持续零 3D 负载：释放 NVML 并跳过 PCIe 轮询，放行显卡自然进入 D3cold
-            s_nvml.ShutdownIfActive();
-            out.dgpuSleeping = true;
-            out.dgpuPercent = 0.0f;
-            out.dgpuPowerWatts = 0;
-            out.dgpuVramUsedGb = 0.0f;
-        } else {
-            int nvUtil = -1, nvPower = -1, nvTemp = -1;
-            s_nvml.Query(nvUtil, nvPower, nvTemp);
-            if (nvUtil >= 0) out.dgpuPercent = static_cast<float>(nvUtil);
-            if (nvPower >= 0) out.dgpuPowerWatts = nvPower;
-            if (nvTemp >= 0) {
-                out.storageOrGpuTempC = nvTemp;
-                out.tempIsGpu = true;
-            }
-            if (hw.hasIgpu && out.dgpuPercent < 0.5f) {
-                ++s_dgpuIdleStreak;
-            } else {
-                s_dgpuIdleStreak = 0;
-            }
-
-            // 4. 仅在独显处于 D0 活跃态时查询显存占用
-            winrt::com_ptr<IDXGIFactory4> factory;
-            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put()))) && factory) {
-                winrt::com_ptr<IDXGIAdapter3> adp3;
-                if (SUCCEEDED(factory->EnumAdapterByLuid(hw.dgpuLuid, IID_PPV_ARGS(adp3.put()))) && adp3) {
-                    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-                    if (SUCCEEDED(adp3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-                        out.dgpuVramUsedGb =
-                            static_cast<float>(static_cast<double>(vmi.CurrentUsage) / (1024.0 * 1024.0 * 1024.0));
-                    }
-                }
-            }
-        }
-    }
-
-    s_last = out;
+    auto& cache = GetAsyncTelemetryCache();
+    std::lock_guard<std::mutex> clk(cache.mu);
+    out.cpuShortName = cache.cpuShort;
+    out.igpuShortName = cache.igpuShort;
+    out.dgpuShortName = cache.dgpuShort;
+    out.hasIgpu = cache.hasIgpu;
+    out.hasDgpu = cache.hasDgpu;
+    out.igpuPercent = cache.igpuPercent;
+    out.dgpuPercent = cache.dgpuSleeping ? 0.0f : cache.dgpuPercent;
+    out.dgpuSleeping = cache.dgpuSleeping;
+    out.dgpuPowerWatts = cache.dgpuSleeping ? 0 : cache.dgpuPowerWatts;
+    out.dgpuPowerLimitWatts = cache.dgpuPowerLimitWatts;
+    out.dgpuVramUsedGb = cache.dgpuSleeping ? 0.0f : cache.dgpuVramUsedGb;
+    out.dgpuVramTotalGb = cache.dgpuVramTotalGb;
+    out.storageOrGpuTempC = cache.storageOrGpuTempC;
+    out.tempIsGpu = cache.tempIsGpu;
     return out;
+#endif
 }

@@ -16,6 +16,7 @@
 #include "shell/IconExtractor.h"
 #include "shell/NotificationFeed.h"
 #include "shell/SystemAudio.h"
+#include "ui/NotificationPress.h"
 #include "ui/TextEditLogic.h"
 
 class CompositionHost;
@@ -59,6 +60,7 @@ public:
     void ShowBanner(const SystemNotificationItem& item, HMONITOR monitor, float dpiScale, const Theme& theme);
     void HideBanner(bool animate = true);
     void HideBannerImmediate();
+    void ClearPendingBanners();
 
 private:
     enum class BannerAnimPhase { None, Entering, Idle, ExitingLeft };
@@ -131,6 +133,8 @@ private:
     void ShowBannerInternal(const SystemNotificationItem& item, HMONITOR monitor, float dpiScale, const Theme& theme);
     void Redraw();
     void RedrawBanner();
+    void LayoutPanel(HMONITOR monitor, float dpiScale, bool opening);
+    void LayoutBanner(HMONITOR monitor, float dpiScale, bool opening);
 
     HWND m_hwnd = nullptr;
     HWND m_bannerHwnd = nullptr;
@@ -169,6 +173,10 @@ private:
 
     Theme m_theme{};
     float m_dpiScale = 1.0f;
+    float m_bannerScale = 1.0f;
+    Theme m_bannerTheme{};
+    bool m_layoutPanelBusy = false;
+    bool m_layoutBannerBusy = false;
     float m_panelHDip = 640.0f;
     bool m_panelConfigured = false;
     bool m_bannerConfigured = false;
@@ -187,7 +195,9 @@ private:
     int m_calMonth = 1;
     std::wstring m_note;
     text_edit::TextEditState m_noteEdit{};
-    std::wstring m_noteImeComp;
+    text_edit::DrawEditResult m_noteCaret{};
+    bool m_followNoteCaret = true;
+    float m_widgetScrollDip = 0.0f;
 
     std::vector<SystemNotificationItem> m_items;
     std::vector<CardVisualSlot> m_cardSlots;
@@ -196,7 +206,10 @@ private:
     bool m_scrollingAnim = false;
     bool m_hasDetail = false;
     SystemNotificationItem m_detailItem{};
+    float m_detailScrollDip = 0.0f;
+    float m_detailMaxScrollDip = 0.0f;
 
+    notification_click::Press m_panelPress, m_bannerPress;
     SystemNotificationItem m_bannerItem{};
     std::deque<PendingBanner> m_bannerQueue;
     bool m_bannerHoverClose = false;

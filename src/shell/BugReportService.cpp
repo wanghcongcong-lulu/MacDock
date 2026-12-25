@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "core/FixtureBoundary.h"
 
 #include <bcrypt.h>
 #include <wincrypt.h>
@@ -26,7 +27,7 @@ constexpr wchar_t kLastSeenSeqFileName[] = L"admin_bug_seq.txt";
 constexpr wchar_t kReporterIdFileName[] = L"reporter_id.txt";
 constexpr wchar_t kMyBugsLedgerFileName[] = L"my_bugs_seen.json";
 
-std::wstring AdminTokenPath() {
+[[maybe_unused]] std::wstring AdminTokenPath() {
     return Str::RoamingDataDir() + L"\\" + kAdminKeyFileName;
 }
 
@@ -296,6 +297,13 @@ bool HttpRequestJsonWithFallback(const wchar_t* method, const std::wstring& path
                                  const std::string& reqBodyUtf8, const std::wstring& adminKey,
                                  DWORD& outStatus, std::string& outRespUtf8,
                                  const std::wstring& reporterId = L"") {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     outStatus = 0;
     outRespUtf8.clear();
 
@@ -409,6 +417,7 @@ bool HttpRequestJsonWithFallback(const wchar_t* method, const std::wstring& path
     if (ieCfg.lpszProxy) GlobalFree(ieCfg.lpszProxy);
     if (ieCfg.lpszProxyBypass) GlobalFree(ieCfg.lpszProxyBypass);
     return outStatus > 0;
+#endif
 }
 
 bool ReadJsonBool(const JsonObject& obj, const wchar_t* k, bool def = false) {
@@ -662,6 +671,11 @@ std::shared_ptr<BugReportService::SharedState> BugReportService::GetState() cons
 }
 
 bool BugReportService::SaveAdminKeyDpapi(const std::wstring& secretKey) {
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    (void)secretKey;
+    return false;
+#else
     const std::string utf8 = Str::ToUtf8(secretKey);
     if (utf8.empty()) return false;
 
@@ -682,9 +696,14 @@ bool BugReportService::SaveAdminKeyDpapi(const std::wstring& secretKey) {
                     ofs.write(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData).good();
     LocalFree(outBlob.pbData);
     return ok;
+#endif
 }
 
 std::wstring BugReportService::LoadAdminKeyDpapi() {
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     const std::wstring path = AdminTokenPath();
     std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
     if (!ifs.is_open()) return {};
@@ -702,10 +721,16 @@ std::wstring BugReportService::LoadAdminKeyDpapi() {
     std::string utf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
     LocalFree(outBlob.pbData);
     return Str::Trim(Str::FromUtf8(utf8));
+#endif
 }
 
 void BugReportService::ClearAdminKeyDpapi() {
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return;
+#else
     DeleteFileW(AdminTokenPath().c_str());
+#endif
 }
 
 void BugReportService::Start(NotifyCallback onStateChanged, NewBugPushCallback onNewBugPush,

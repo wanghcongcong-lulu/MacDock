@@ -1,4 +1,7 @@
 #include "pch.h"
+#include "ui/PanelFit.h"
+#include "app/DesignTokens.h"
+#include "shell/ClipboardIO.h"
 
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
@@ -7,6 +10,7 @@
 #include "render/LiquidGlass.h"
 #include "shell/AppResolver.h"
 #include "shell/IconExtractor.h"
+#include "shell/Launcher.h"
 #include "ui/MacAppIcons.h"
 #include "ui/NotificationCenterWindow.h"
 #include "ui/NotificationLayout.h"
@@ -213,7 +217,7 @@ IconBitmap ExtractIconOffThread(const SystemNotificationItem& item) {
     }
     if (item.targetHwnd != 0) {
         HWND th = reinterpret_cast<HWND>(item.targetHwnd);
-        if (IsWindow(th)) {
+        if (activation_policy::Same(item.targetProof, Launcher::CurrentWindowKey(th))) {
             // 仅读取类图标（零跨进程 SendMessage，杜绝微信/CEF 阻塞）
             HICON hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(th, GCLP_HICON));
             if (!hIcon) hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(th, GCLP_HICONSM));
@@ -252,9 +256,17 @@ void NotificationCenterWindow::SetSilenceState(bool dndEnabled, bool quietHoursA
     const bool changed = (m_dndEnabled != dndEnabled || m_quietHoursActive != quietHoursActive);
     m_dndEnabled = dndEnabled;
     m_quietHoursActive = quietHoursActive;
+    if (m_dndEnabled || m_quietHoursActive) {
+        ClearPendingBanners();
+    }
     if (changed && m_visible && !m_panelClosing) {
         Redraw();
     }
+}
+
+void NotificationCenterWindow::ClearPendingBanners() {
+    m_bannerQueue.clear();
+    HideBannerImmediate();
 }
 
 void NotificationCenterWindow::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx,
@@ -331,11 +343,15 @@ bool NotificationCenterWindow::IsAnimating() const {
     if (m_bannerVisible && (m_bannerPhase == BannerAnimPhase::Entering || m_bannerPhase == BannerAnimPhase::ExitingLeft)) {
         return true;
     }
-    if (m_panelAnimating || m_panelClosing || m_scrollingAnim) return true;
-    for (const auto& sl : m_cardSlots) {
-        if (sl.dismissing) return true;
-        if (std::fabs(sl.yDip.value - sl.yDip.target) > 0.25f || std::fabs(sl.yDip.velocity) > 0.5f) {
-            return true;
+    if (!m_visible) return false;
+    if (m_panelAnimating || m_panelClosing) return true;
+    if (m_activeTab == 0 && !m_hasDetail) {
+        if (m_scrollingAnim && !m_cardSlots.empty()) return true;
+        for (const auto& sl : m_cardSlots) {
+            if (sl.dismissing) return true;
+            if (std::fabs(sl.yDip.value - sl.yDip.target) > 0.25f || std::fabs(sl.yDip.velocity) > 0.5f) {
+                return true;
+            }
         }
     }
     return false;
@@ -361,7 +377,7 @@ void NotificationCenterWindow::EnsurePanelFormats() {
 }
 
 void NotificationCenterWindow::EnsureBannerFormats() {
-    if (m_bannerTitleFmt && std::fabs(m_bannerFormatsDpi - m_dpiScale) < 0.01f) return;
+    if (m_bannerTitleFmt && std::fabs(m_bannerFormatsDpi - m_bannerScale) < 0.01f) return;
     m_bannerTitleFmt =
         m_bannerGlass.CreateTextFormat(12.6f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_bannerBodyFmt =
@@ -369,7 +385,7 @@ void NotificationCenterWindow::EnsureBannerFormats() {
     m_bannerBadgeFmt =
         m_bannerGlass.CreateTextFormat(16.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     if (m_bannerBadgeFmt) m_bannerBadgeFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    m_bannerFormatsDpi = m_dpiScale;
+    m_bannerFormatsDpi = m_bannerScale;
 }
 
 std::wstring NotificationCenterWindow::BuildIconCacheKey(const SystemNotificationItem& item) const {
@@ -462,10 +478,11 @@ void NotificationCenterWindow::RefreshNotifications(bool triggerAsyncFetch) {
     for (const auto& h : hist) {
         bool exists = false;
         for (auto& cur : fresh) {
-            if ((h.id != 0 && cur.id == h.id) ||
-                (cur.title == h.title && cur.body == h.body && cur.appName == h.appName &&
+            if (!SameNotificationOrigin(h, cur)) continue;
+            if (SameNotificationRecord(h, cur) ||
+                (!IsConfigSaveReceipt(h) && !IsConfigSaveReceipt(cur) &&
+                 cur.title == h.title && cur.body == h.body && cur.appName == h.appName &&
                  cur.timeText == h.timeText)) {
-                if (cur.targetHwnd == 0 && h.targetHwnd != 0) cur.targetHwnd = h.targetHwnd;
                 if (cur.exePath.empty() && !h.exePath.empty()) cur.exePath = h.exePath;
                 if (cur.iconPath.empty() && !h.iconPath.empty()) cur.iconPath = h.iconPath;
                 if (h.arrivalFileTime > cur.arrivalFileTime) cur.arrivalFileTime = h.arrivalFileTime;
@@ -484,6 +501,19 @@ void NotificationCenterWindow::RefreshNotifications(bool triggerAsyncFetch) {
     }
     m_items = std::move(fresh);
 }
+
+namespace {
+template <class Slots>
+bool ConfigReceiptCardsChanged(const Slots& slots, const std::vector<SystemNotificationItem>& rows) {
+    for (const auto& slot : slots) {
+        if (slot.dismissing || !IsConfigSaveReceipt(slot.item)) continue;
+        const auto row=std::find_if(rows.begin(),rows.end(),
+            [&slot](const auto& item) { return SameNotificationRecord(item, slot.item) && IsConfigSaveReceipt(item); });
+        if (row!=rows.end() && row->title!=slot.item.title) return true;
+    }
+    return false;
+}
+} // namespace
 
 float NotificationCenterWindow::MeasureBodyHeightDip(const std::wstring& body, float maxWidthDip) const {
     if (body.empty()) return 0.0f;
@@ -526,7 +556,7 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
         if (sl.dismissing) {
             dismissingKeep.push_back(std::move(sl));
         } else {
-            prevAlive.emplace(sl.id, std::move(sl));
+            prevAlive.emplace(NotificationCardId(sl.item), std::move(sl));
         }
     }
     m_cardSlots.clear();
@@ -539,9 +569,11 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
     for (size_t i = 0; i < m_items.size(); ++i) {
         const auto& it = m_items[i];
         CardVisualSlot slot;
-        auto found = prevAlive.find(it.id);
-        if (found != prevAlive.end()) {
+        const auto cardKey = NotificationCardId(it);
+        auto found = prevAlive.find(cardKey);
+        if (found != prevAlive.end() && SameNotificationRecord(found->second.item, it)) {
             slot = std::move(found->second);
+            prevAlive.erase(found);
             const bool contentChanged = (slot.item.title != it.title || slot.item.body != it.body ||
                                          slot.item.timeText != it.timeText || slot.item.appName != it.appName ||
                                          (!slot.item.preloadedIcon && it.preloadedIcon));
@@ -553,14 +585,14 @@ void NotificationCenterWindow::SyncCardSlots(bool snapPositions) {
                 slot.surfaceDirty = true;
             }
         } else {
-            slot.id = it.id;
+            slot.id = cardKey;
             slot.item = it;
             slot.cleanBody = notif_layout::NormalizePreviewBody(it.body, false);
             slot.rawMeasuredBodyHeightDip =
                 slot.cleanBody.empty() ? 0.0f : MeasureBodyHeightDip(slot.cleanBody, bodyMaxWDip);
             slot.surfaceDirty = true;
         }
-        inputs.push_back({it.id, i, !slot.cleanBody.empty(), slot.rawMeasuredBodyHeightDip});
+        inputs.push_back({cardKey, i, !slot.cleanBody.empty(), slot.rawMeasuredBodyHeightDip});
         nextAlive.push_back(std::move(slot));
     }
 
@@ -646,7 +678,7 @@ void NotificationCenterWindow::RedrawSingleCardSlot(CardVisualSlot& slot) {
         winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, redB, whiteB;
         ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
         D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
-        sc.a *= 0.64f;
+        sc.a *= 0.76f;
         ctx->CreateSolidColorBrush(sc, subB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.95f), redB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), whiteB.put());
@@ -720,7 +752,6 @@ void NotificationCenterWindow::ApplyCardSlotTransforms() {
         if (!sl.visual) continue;
         float shiftXDip = 0.0f;
         float alpha = 1.0f;
-        float sc = 1.0f;
         if (sl.dismissing) {
             const float activeSec = std::max(0.0f, sl.dismissElapsedSec - sl.dismissDelaySec);
             const float t = mathx::Clamp(activeSec / 0.21f, 0.0f, 1.0f);
@@ -728,7 +759,6 @@ void NotificationCenterWindow::ApplyCardSlotTransforms() {
             const float easeOutCubic = 1.0f - inv * inv * inv;
             shiftXDip = -360.0f * easeOutCubic;
             alpha = 1.0f - easeOutCubic;
-            sc = 1.0f - 0.04f * easeOutCubic;
         }
         const float yDip = sl.yDip.value - scrollDip;
         const bool inView = (yDip + sl.cardHeightDip >= 116.0f && yDip <= m_panelHDip + 20.0f);
@@ -736,8 +766,8 @@ void NotificationCenterWindow::ApplyCardSlotTransforms() {
         if (inView || sl.dismissing) {
             sl.visual.CenterPoint({static_cast<float>(sl.surfWPx) * 0.5f,
                                    static_cast<float>(sl.surfHPx) * 0.5f, 0.0f});
-            sl.visual.Scale({sc, sc, 1.0f});
-            sl.visual.Offset({padPx + (14.0f + shiftXDip) * s, padPx + yDip * s, 0.0f});
+            sl.visual.Scale({1.0f, 1.0f, 1.0f});
+            sl.visual.Offset({std::round(padPx + (14.0f + shiftXDip) * s), std::round(padPx + yDip * s), 0.0f});
             sl.visual.Opacity(mathx::Clamp(alpha, 0.0f, 1.0f));
         }
     }
@@ -756,11 +786,14 @@ void NotificationCenterWindow::Show(const std::wstring& quickNote, HMONITOR moni
                                     const Theme& theme) {
     if (!m_hwnd) return;
     KillTimer(m_hwnd, kTimerIdleGpuTrim);
-    HideBannerImmediate();
+    ClearPendingBanners();
 
     m_note = quickNote;
+    m_noteEdit.ResetToEnd(m_note.size());
+    m_noteEdit.scrollY = 0.0f;
+    m_followNoteCaret = false;
+    m_widgetScrollDip = 0.0f;
     m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
     m_editingNote = false;
     m_hasDetail = false;
     m_panelClosing = false;
@@ -771,22 +804,26 @@ void NotificationCenterWindow::Show(const std::wstring& quickNote, HMONITOR moni
     GetLocalTime(&st);
     m_calYear = st.wYear;
     m_calMonth = st.wMonth;
-    m_metrics = m_metricsSampler.SampleMetrics();
+    m_metrics = m_metricsSampler.SampleMetrics(true);
     RefreshNotifications(true);
 
-    HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) {
-        mi.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-        mi.rcWork = mi.rcMonitor;
-    }
+    LayoutPanel(monitor,dpiScale,true);
+    SetForegroundWindow(m_hwnd);
+    SetTimer(m_hwnd,kTimerTick,1500,nullptr);
+    WakeAnimLoop();
+}
 
-    const float monHDip = static_cast<float>(mi.rcMonitor.bottom - mi.rcMonitor.top) / m_dpiScale;
-    m_panelHDip = std::clamp(monHDip - 64.0f, 320.0f, kPanelH);
-
-    m_glass.ConfigureCard(kPanelW, m_panelHDip, kShadowPad, 22.0f, m_dpiScale, m_theme, 30.0f,
-                          m_theme.dark ? 0.36f : 0.48f);
+void NotificationCenterWindow::LayoutPanel(HMONITOR monitor,float dpiScale,bool opening) {
+    if (m_layoutPanelBusy) return;
+    m_layoutPanelBusy=true;
+    m_panelPress.Cancel();
+    const auto mon=monitor ? monitor : MonitorFromWindow(m_hwnd,MONITOR_DEFAULTTONEAREST);
+    const auto area=panel_fit::Monitor(mon).rcWork;
+    // Prefer a shorter scrollable list to shrinking text and the note editor.
+    m_dpiScale=panel_fit::Scale(area,panel_fit::Dpi(mon,dpiScale),{kPanelW,380,kShadowPad});
+    m_panelHDip=std::clamp((area.bottom-area.top-2)/m_dpiScale-2*kShadowPad,380.f,kPanelH);
+    m_glass.ConfigureCard(kPanelW,m_panelHDip,kShadowPad,17,m_dpiScale,m_theme,30,
+                          LiquidGlass::ContentTint(m_theme.dark));
     m_panelConfigured = true;
     EnsurePanelFormats();
 
@@ -798,36 +835,22 @@ void NotificationCenterWindow::Show(const std::wstring& quickNote, HMONITOR moni
         m_cardsClip.BottomInset(padPx + 14.0f * m_dpiScale);
     }
 
-    // 严密夹紧在显示器边界以内（VIS-09）：安全保证 hi >= lo，防止超低分辨率下 std::clamp 断言/溢画
-    const int minLeft = static_cast<int>(mi.rcMonitor.left);
-    const int maxLeft = std::max(minLeft, static_cast<int>(mi.rcMonitor.right) - m_glass.WindowWidthPx());
-    int left = static_cast<int>(mi.rcMonitor.right) - m_glass.WindowWidthPx() + static_cast<int>(padPx) -
-               static_cast<int>(12.0f * m_dpiScale);
-    left = std::clamp(left, minLeft, maxLeft);
-
-    const int minTop = static_cast<int>(mi.rcMonitor.top);
-    const int maxTop = std::max(minTop, static_cast<int>(mi.rcMonitor.bottom) - m_glass.WindowHeightPx());
-    int top = static_cast<int>(mi.rcMonitor.top) + static_cast<int>(34.0f * m_dpiScale) - static_cast<int>(padPx);
-    top = std::clamp(top, minTop, maxTop);
-
+    const int width=m_glass.WindowWidthPx(),height=m_glass.WindowHeightPx();
+    const auto pos=panel_fit::Place(area,width,height,area.right-width,area.top);
     SyncCardSlots(true);
+    if (m_editingNote) m_followNoteCaret=true;
     Redraw();
-
-    // 240Hz 纯 GPU 硬件弹性弹入（0 次 SetWindowPos 移动）
-    m_panelSlide.Snap(0.0f);
-    m_panelSlide.target = 1.0f;
-    m_panelAnimating = true;
-    m_glass.SetCardTransform(kPanelSlideDip * m_dpiScale, 0.0f, 0.97f, 0.0f);
-
-    m_visible = true;
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, m_glass.WindowWidthPx(), m_glass.WindowHeightPx(),
-                 SWP_SHOWWINDOW);
-    SetForegroundWindow(m_hwnd);
-    SetTimer(m_hwnd, kTimerTick, 1500, nullptr);
-    WakeAnimLoop();
+    m_panelAnimating=opening && !mac_hig::a11y::ReducedMotion();
+    m_panelSlide.Snap(m_panelAnimating ? 0.f : 1.f);
+    m_panelSlide.target=1.f;
+    m_glass.SetCardTransform(m_panelAnimating ? kPanelSlideDip*m_dpiScale : 0.f,0,1,m_panelAnimating ? 0.f : 1.f);
+    m_visible=true;
+    SetWindowPos(m_hwnd,HWND_TOPMOST,pos.x,pos.y,width,height,opening ? SWP_SHOWWINDOW : SWP_NOACTIVATE);
+    m_layoutPanelBusy=false;
 }
 
 void NotificationCenterWindow::FinishHideImmediate() {
+    m_panelPress.Cancel();
     m_visible = false;
     m_panelClosing = false;
     m_panelAnimating = false;
@@ -848,8 +871,9 @@ void NotificationCenterWindow::FinishHideImmediate() {
 }
 
 void NotificationCenterWindow::Hide(bool animate) {
+    m_panelPress.Cancel();
     if (!m_visible) return;
-    if (!animate || !m_hwnd) {
+    if (!animate || !m_hwnd || mac_hig::a11y::ReducedMotion()) {
         FinishHideImmediate();
         return;
     }
@@ -865,20 +889,46 @@ void NotificationCenterWindow::Hide(bool animate) {
 void NotificationCenterWindow::SyncQuickNote(const std::wstring& quickNote) {
     m_note = quickNote;
     m_noteEdit.ResetToEnd(m_note.size());
-    m_noteImeComp.clear();
+    m_noteEdit.imeComp.clear();
     if (m_visible && m_activeTab == 1) Redraw();
 }
 
 void NotificationCenterWindow::ShowBanner(const SystemNotificationItem& item, HMONITOR monitor, float dpiScale,
                                           const Theme& theme) {
-    if (!m_bannerHwnd || (m_visible && !m_panelClosing)) return;
+    if (!m_bannerHwnd || (m_visible && !m_panelClosing) || m_dndEnabled || m_quietHoursActive) return;
     // UX-20：连续弹出多条实时横幅时自动排队（上限 4 条），避免后一条瞬间冲掉用户正在看的前一条通知
     if (m_bannerVisible) {
-        if (m_bannerItem.id == item.id && m_bannerItem.title == item.title && m_bannerItem.body == item.body) {
+        if (item.id && IsConfigSaveReceipt(item)) {
+            if (m_bannerItem.id==item.id && IsConfigSaveReceipt(m_bannerItem)) {
+                if (m_bannerItem.title!=item.title) ShowBannerInternal(item,monitor,dpiScale,theme);
+                return;
+            }
+            for (auto& pending : m_bannerQueue) {
+                if (pending.item.id==item.id && IsConfigSaveReceipt(pending.item)) {
+                    pending={item,monitor,dpiScale,theme};
+                    return;
+                }
+            }
+        }
+        const bool wx = item.appId == L"wechat" || item.appName == L"微信";
+        const auto upgrades = [&](const SystemNotificationItem& old) {
+            if (item.previewUnavailable || item.body.empty() || !SameNotificationOrigin(item, old)) return false;
+            return (item.id && old.id == item.id && old.body.empty()) ||
+                   (wx && old.previewUnavailable && old.appId == L"wechat");
+        };
+        m_bannerQueue.erase(std::remove_if(m_bannerQueue.begin(), m_bannerQueue.end(),
+            [&](const PendingBanner& pending) { return upgrades(pending.item); }), m_bannerQueue.end());
+        if (upgrades(m_bannerItem)) {
+            ShowBannerInternal(item, monitor, dpiScale, theme);
+            return;
+        }
+        if (SameNotificationOrigin(m_bannerItem, item) && m_bannerItem.id == item.id &&
+            m_bannerItem.title == item.title && m_bannerItem.body == item.body) {
             return;
         }
         for (const auto& q : m_bannerQueue) {
-            if (q.item.id == item.id && q.item.title == item.title && q.item.body == item.body) return;
+            if (SameNotificationOrigin(q.item, item) && q.item.id == item.id &&
+                q.item.title == item.title && q.item.body == item.body) return;
         }
         if (m_bannerQueue.size() >= 4) m_bannerQueue.pop_front();
         m_bannerQueue.push_back({item, monitor, dpiScale, theme});
@@ -898,49 +948,48 @@ void NotificationCenterWindow::ShowBannerInternal(const SystemNotificationItem& 
         m_bannerExitExpanded = false;
     }
 
+    m_bannerPress.Cancel();
     m_bannerItem = item;
-    m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
+    m_bannerTheme = theme;
     m_bannerHoverClose = false;
     m_bannerPointerOver = false;
 
-    m_bannerGlass.ConfigureCard(kBannerW, kBannerH, kBannerPad, 20.0f, m_dpiScale, m_theme, 30.0f,
-                                m_theme.dark ? 0.40f : 0.54f);
-    m_bannerConfigured = true;
-    EnsureBannerFormats();
-
-    HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) {
-        mi.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
-
-    const int padPx = static_cast<int>(m_bannerGlass.ShadowPadPx());
-    m_bannerTargetLeftPx =
-        mi.rcMonitor.right - m_bannerGlass.WindowWidthPx() + padPx - static_cast<int>(12.0f * m_dpiScale);
-    m_bannerTargetTopPx = mi.rcMonitor.top + static_cast<int>(34.0f * m_dpiScale) - padPx;
-
-    m_bannerPhase = BannerAnimPhase::Entering;
-    m_bannerExitSec = 0.0f;
-    m_bannerSlide.Snap(0.0f);
-    m_bannerSlide.target = 1.0f;
-
-    RedrawBanner();
-
-    // 窗口一次性定位到目标位置（向右扩到屏幕最右缘），后续 240Hz 弹出全程 0 次 SetWindowPos、0 次重绘！
-    const int winW = std::max(m_bannerGlass.WindowWidthPx(), static_cast<int>(mi.rcMonitor.right - m_bannerTargetLeftPx));
-    m_bannerGlass.SetCardTransform(210.0f * m_dpiScale, 0.0f, 0.94f, 0.0f);
-    SetWindowPos(m_bannerHwnd, HWND_TOPMOST, m_bannerTargetLeftPx, m_bannerTargetTopPx,
-                 winW, m_bannerGlass.WindowHeightPx(),
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-    SetTimer(m_bannerHwnd, kTimerBannerAutoHide, 5200, nullptr);
-    if (m_hwnd) KillTimer(m_hwnd, kTimerIdleGpuTrim);
-    m_bannerVisible = true;
+    LayoutBanner(monitor,dpiScale,true);
+    SetTimer(m_bannerHwnd,kTimerBannerAutoHide,5200,nullptr);
+    if (m_hwnd) KillTimer(m_hwnd,kTimerIdleGpuTrim);
+    m_bannerVisible=true;
     WakeAnimLoop();
 }
 
+void NotificationCenterWindow::LayoutBanner(HMONITOR monitor,float dpiScale,bool opening) {
+    if (m_layoutBannerBusy) return;
+    m_layoutBannerBusy=true;
+    m_bannerPress.Cancel();
+    const auto mon=monitor ? monitor : MonitorFromWindow(m_bannerHwnd,MONITOR_DEFAULTTONEAREST);
+    const auto area=panel_fit::Monitor(mon).rcWork;
+    m_bannerScale=panel_fit::Scale(area,panel_fit::Dpi(mon,dpiScale),{kBannerW,kBannerH,kBannerPad});
+    m_bannerGlass.ConfigureCard(kBannerW,kBannerH,kBannerPad,17,m_bannerScale,m_bannerTheme,30,
+                                LiquidGlass::ContentTint(m_bannerTheme.dark));
+    m_bannerConfigured=true;
+    EnsureBannerFormats();
+    const int width=m_bannerGlass.WindowWidthPx(),height=m_bannerGlass.WindowHeightPx();
+    const auto pos=panel_fit::Place(area,width,height,area.right-width,area.top);
+    m_bannerTargetLeftPx=pos.x;
+    m_bannerTargetTopPx=pos.y;
+    const bool animate=opening && !mac_hig::a11y::ReducedMotion();
+    m_bannerPhase=animate ? BannerAnimPhase::Entering : BannerAnimPhase::Idle;
+    m_bannerExitSec=0;
+    m_bannerSlide.Snap(animate ? 0.f : 1.f);
+    m_bannerSlide.target=1.f;
+    RedrawBanner();
+    m_bannerGlass.SetCardTransform(animate ? 210.f*m_bannerScale : 0.f,0,1,animate ? 0.f : 1.f);
+    SetWindowPos(m_bannerHwnd,HWND_TOPMOST,pos.x,pos.y,width,height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    m_layoutBannerBusy=false;
+}
+
 void NotificationCenterWindow::HideBannerImmediate() {
+    m_bannerPress.Cancel();
     if (!m_bannerVisible && m_bannerPhase == BannerAnimPhase::None) return;
     m_bannerVisible = false;
     m_bannerPointerOver = false;
@@ -962,6 +1011,7 @@ void NotificationCenterWindow::HideBannerImmediate() {
 }
 
 void NotificationCenterWindow::HideBanner(bool animate) {
+    m_bannerPress.Cancel();
     if (!m_bannerVisible) return;
     if (!animate || !m_bannerHwnd) {
         HideBannerImmediate();
@@ -970,11 +1020,11 @@ void NotificationCenterWindow::HideBanner(bool animate) {
     if (m_bannerPhase == BannerAnimPhase::ExitingLeft) return;
     m_bannerPointerOver = false;
     m_bannerPhase = BannerAnimPhase::ExitingLeft;
-    m_bannerExitSec = 0.0f;
+    m_bannerExitSec = mac_hig::a11y::ReducedMotion() ? 0.22f : 0.0f;
     KillTimer(m_bannerHwnd, kTimerBannerAutoHide);
 
     // 一次性左扩滑出轨道 + 加 WS_EX_TRANSPARENT 穿透点击，随后整个 240Hz 左滑清除 0 次 SetWindowPos！
-    const int trackPx = static_cast<int>(std::lround(kBannerExitTrackDip * m_dpiScale));
+    const int trackPx = static_cast<int>(std::lround(kBannerExitTrackDip * m_bannerScale));
     LONG_PTR ex = GetWindowLongPtrW(m_bannerHwnd, GWL_EXSTYLE);
     if ((ex & WS_EX_TRANSPARENT) == 0) {
         SetWindowLongPtrW(m_bannerHwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
@@ -997,8 +1047,8 @@ bool NotificationCenterWindow::Step(float dt) {
             const SpringParams sp = SpringParams::FromResponse(0.22f, 0.86f);
             const bool moving = m_bannerSlide.Step(clampedDt, sp, 0.0008f);
             const float v = mathx::Clamp(m_bannerSlide.value, 0.0f, 1.0f);
-            const float dxPx = 210.0f * (1.0f - m_bannerSlide.value) * m_dpiScale;
-            m_bannerGlass.SetCardTransform(dxPx, 0.0f, 0.94f + 0.06f * v, v);
+            const float dxPx = 210.0f * (1.0f - m_bannerSlide.value) * m_bannerScale;
+            m_bannerGlass.SetCardTransform(dxPx, 0.0f, 1.0f, v);
             if (!moving) {
                 m_bannerPhase = BannerAnimPhase::Idle;
                 m_bannerGlass.SetCardTransform(0.0f, 0.0f, 1.0f, 1.0f);
@@ -1019,15 +1069,15 @@ bool NotificationCenterWindow::Step(float dt) {
             } else {
                 const float inv = 1.0f - t;
                 const float ease = 1.0f - inv * inv * inv;
-                const float trackPx = std::round(kBannerExitTrackDip * m_dpiScale);
+                const float trackPx = std::round(kBannerExitTrackDip * m_bannerScale);
                 const float curX = trackPx * (1.0f - ease);
-                m_bannerGlass.SetCardTransform(curX, 0.0f, 1.0f - 0.045f * ease, 1.0f - ease);
+                m_bannerGlass.SetCardTransform(curX, 0.0f, 1.0f, 1.0f - ease);
                 active = true;
             }
         }
     }
 
-    // 2. 通知中心面板弹出/收起 240Hz 零重绘动画
+    // 2. 通知中心面板弹出/收起 240Hz 零重绘动画（1:1 原生缩放保持字体全程锐利）
     if (m_visible && m_hwnd) {
         if (m_panelClosing) {
             m_panelCloseSec += clampedDt;
@@ -1037,14 +1087,14 @@ bool NotificationCenterWindow::Step(float dt) {
                 return active;
             }
             const float ease = t * t * (3.0f - 2.0f * t);
-            m_glass.SetCardTransform(kPanelSlideDip * ease * m_dpiScale, 0.0f, 1.0f - 0.03f * ease, 1.0f - ease);
+            m_glass.SetCardTransform(kPanelSlideDip * ease * m_dpiScale, 0.0f, 1.0f, 1.0f - ease);
             active = true;
         } else if (m_panelAnimating) {
             const SpringParams sp = SpringParams::FromResponse(0.20f, 0.88f);
             const bool moving = m_panelSlide.Step(clampedDt, sp, 0.0008f);
             const float v = mathx::Clamp(m_panelSlide.value, 0.0f, 1.0f);
             m_glass.SetCardTransform(kPanelSlideDip * (1.0f - m_panelSlide.value) * m_dpiScale, 0.0f,
-                                     0.97f + 0.03f * v, v);
+                                     1.0f, v);
             if (!moving) {
                 m_panelAnimating = false;
                 m_glass.SetCardTransform(0.0f, 0.0f, 1.0f, 1.0f);
@@ -1104,29 +1154,29 @@ bool NotificationCenterWindow::Step(float dt) {
 }
 
 void NotificationCenterWindow::RedrawBanner() {
-    const float s = m_dpiScale;
+    const float s = m_bannerScale;
     const float wPx = m_bannerGlass.CardWidthPx();
     const float hPx = m_bannerGlass.CardHeightPx();
-    const float rPx = std::round(20.0f * s);
+    const float rPx = std::round(17.f * s);
 
     IconBitmap appIcon;
     ResolveNotificationIcon(m_bannerItem, appIcon);
 
     m_bannerGlass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s);
+        LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_bannerTheme.dark, s);
 
         winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, closeBg;
-        ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
-        D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
+        ctx->CreateSolidColorBrush(m_bannerTheme.tooltipText.ToD2D(), textB.put());
+        D2D1_COLOR_F sc = m_bannerTheme.tooltipText.ToD2D();
         sc.a *= 0.68f;
         ctx->CreateSolidColorBrush(sc, subB.put());
         ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.14f), closeBg.put());
+            m_bannerTheme.dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.14f), closeBg.put());
 
         // 左侧 40×40 DIP 真实圆角应用图标（0 阻塞两级提取，替代旧版硬编码蓝色铃铛）
         const D2D1_RECT_F iconRc = D2D1::RectF(14.0f * s, 21.0f * s, 54.0f * s, 61.0f * s);
-        DrawNotificationAppIcon(ctx, appIcon, m_bannerItem.appName, iconRc, 10.5f * s, m_theme.dark, s,
+        DrawNotificationAppIcon(ctx, appIcon, m_bannerItem.appName, iconRc, 10.5f * s, m_bannerTheme.dark, s,
                                 m_bannerBadgeFmt.get());
 
         // 应用名 + 标题 + 正文（单行清洗并强制裁剪，杜绝长邮件换行越界）
@@ -1168,7 +1218,7 @@ void NotificationCenterWindow::Redraw() {
     const float s = m_dpiScale;
     const float wPx = m_glass.CardWidthPx();
     const float hPx = m_glass.CardHeightPx();
-    const float rPx = std::round(22.0f * s);
+    const float rPx = std::round(17.0f * s);
 
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -1187,17 +1237,11 @@ void NotificationCenterWindow::Redraw() {
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        winrt::com_ptr<ID2D1SolidColorBrush> outerB, innerB, cardBg, cardHover, textB, subB, accentB, redB,
+        winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, accentB, redB,
             greenB, whiteB, trackB;
-        ctx->CreateSolidColorBrush(m_theme.outerBorder.ToD2D(), outerB.put());
-        ctx->CreateSolidColorBrush(m_theme.innerTop.ToD2D(), innerB.put());
-        ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.055f), cardBg.put());
-        ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.095f), cardHover.put());
         ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
         D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
-        sc.a *= 0.64f;
+        sc.a *= 0.76f;
         ctx->CreateSolidColorBrush(sc, subB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), accentB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.95f), redB.put());
@@ -1208,11 +1252,9 @@ void NotificationCenterWindow::Redraw() {
 
         LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s);
 
-        // 1. 顶部实时时间与日期头卡
-        const D2D1_RECT_F hdrCard = D2D1::RectF(14.0f * s, 14.0f * s, (kPanelW - 14.0f) * s, 82.0f * s);
-        LiquidGlass::DrawGlassCard(ctx, hdrCard, 13.0f * s, false, m_theme.dark, s);
+        // 1. 顶部实时时间与日期
         wchar_t timeBuf[32]{};
-        swprintf_s(timeBuf, L"%02u:%02u:%02u", now.wHour, now.wMinute, now.wSecond);
+        swprintf_s(timeBuf, L"%02u:%02u", now.wHour, now.wMinute);
         if (m_bigClockFmt) {
             ctx->DrawTextW(timeBuf, static_cast<UINT32>(wcslen(timeBuf)), m_bigClockFmt.get(),
                            D2D1::RectF(24.0f * s, 18.0f * s, 190.0f * s, 54.0f * s), textB.get());
@@ -1227,23 +1269,21 @@ void NotificationCenterWindow::Redraw() {
 
         // 右上角第一行：「刷新」与「全部清除」液态玻璃胶囊按钮
         const D2D1_RECT_F btnClear = D2D1::RectF(252.0f * s, 20.0f * s, (kPanelW - 22.0f) * s, 44.0f * s);
-        LiquidGlass::DrawGlassPill(ctx, btnClear, 8.0f * s, false, !m_items.empty(),
-                                   D2D1::ColorF(1.0f, 69 / 255.0f, 58 / 255.0f, 0.95f), m_theme.dark, s);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(btnClear,12*s,12*s),trackB.get());
         if (m_centerFmt) {
             const wchar_t* clrTxt = L"全部清除";
             ctx->DrawTextW(clrTxt, static_cast<UINT32>(wcslen(clrTxt)), m_centerFmt.get(), btnClear,
-                           m_items.empty() ? subB.get() : whiteB.get());
+                           m_items.empty() ? subB.get() : textB.get());
         }
         const D2D1_RECT_F btnRef = D2D1::RectF(202.0f * s, 20.0f * s, 246.0f * s, 44.0f * s);
-        LiquidGlass::DrawGlassPill(ctx, btnRef, 8.0f * s, false, false,
-                                   D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), m_theme.dark, s);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(btnRef,12*s,12*s),trackB.get());
         if (m_centerFmt) {
             ctx->DrawTextW(L"刷新", 2, m_centerFmt.get(), btnRef, textB.get());
         }
         // 右上角第二行：「免打扰模式 / 静默时段中」一键开关胶囊（macOS 专注模式靛紫色）
         const bool silenceActive = m_dndEnabled || m_quietHoursActive;
         const D2D1_RECT_F btnDnd = D2D1::RectF(202.0f * s, 50.0f * s, (kPanelW - 22.0f) * s, 74.0f * s);
-        LiquidGlass::DrawGlassPill(ctx, btnDnd, 8.0f * s, false, silenceActive,
+        LiquidGlass::DrawGlassPill(ctx, btnDnd, 12.0f * s, false, silenceActive,
                                    D2D1::ColorF(94 / 255.0f, 92 / 255.0f, 230 / 255.0f, 0.95f), m_theme.dark, s);
         if (m_centerFmt) {
             const wchar_t* dndTxt = m_dndEnabled ? L"免打扰已开" : (m_quietHoursActive ? L"静默时段中" : L"免打扰模式");
@@ -1252,49 +1292,47 @@ void NotificationCenterWindow::Redraw() {
         }
 
         // 2. 分段切换栏：「通知中心 (N)」 | 「小组件与便签」
-        const D2D1_RECT_F segBar = D2D1::RectF(14.0f * s, 92.0f * s, (kPanelW - 14.0f) * s, 124.0f * s);
-        LiquidGlass::DrawSegmentedTrack(ctx, segBar, 10.0f * s, m_theme.dark, s);
         const float halfW = (kPanelW - 34.0f) * 0.5f;
         const D2D1_RECT_F seg0 = D2D1::RectF(17.0f * s, 95.0f * s, (17.0f + halfW) * s, 121.0f * s);
         const D2D1_RECT_F seg1 =
             D2D1::RectF((17.0f + halfW) * s, 95.0f * s, (kPanelW - 17.0f) * s, 121.0f * s);
-        LiquidGlass::DrawGlassPill(ctx, m_activeTab == 0 ? seg0 : seg1, 8.0f * s, false, true,
-                                   D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.94f), m_theme.dark, s);
+        const auto switchTrack=D2D1::RoundedRect({15*s,93*s,(kPanelW-15)*s,123*s},15*s,15*s);
+        ctx->FillRoundedRectangle(switchTrack,trackB.get());
+        const auto selected=D2D1::RoundedRect(m_activeTab==0 ? seg0 : seg1,13*s,13*s);
+        ctx->FillRoundedRectangle(selected,m_theme.dark ? trackB.get() : whiteB.get());
+        ctx->DrawRoundedRectangle(selected,trackB.get(),std::max(1.f,s));
         if (m_centerFmt) {
             const std::wstring tab0 = L"通知中心 (" + std::to_wstring(m_items.size()) + L")";
             const wchar_t* tab1 = L"小组件与便签";
             ctx->DrawTextW(tab0.c_str(), static_cast<UINT32>(tab0.size()), m_centerFmt.get(), seg0,
-                           m_activeTab == 0 ? whiteB.get() : textB.get());
+                           m_activeTab == 0 ? textB.get() : subB.get());
             ctx->DrawTextW(tab1, static_cast<UINT32>(wcslen(tab1)), m_centerFmt.get(), seg1,
-                           m_activeTab == 1 ? whiteB.get() : textB.get());
+                           m_activeTab == 1 ? textB.get() : subB.get());
         }
 
         if (m_activeTab == 0) {
             if (m_hasDetail) {
                 const D2D1_RECT_F backBtn = D2D1::RectF(14.0f * s, 134.0f * s, 108.0f * s, 162.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(backBtn, 8.0f * s, 8.0f * s), cardHover.get());
+                LiquidGlass::DrawGlassPill(ctx, backBtn, 14 * s, false, false, {}, m_theme.dark, s);
                 if (m_centerFmt) {
                     const wchar_t* bk = L"← 返回列表";
                     ctx->DrawTextW(bk, static_cast<UINT32>(wcslen(bk)), m_centerFmt.get(), backBtn, textB.get());
                 }
                 const D2D1_RECT_F jumpBtn =
                     D2D1::RectF(114.0f * s, 134.0f * s, (kPanelW - 116.0f) * s, 162.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(jumpBtn, 8.0f * s, 8.0f * s), accentB.get());
+                LiquidGlass::DrawGlassPill(ctx, jumpBtn, 14 * s, false, true, accentB->GetColor(), m_theme.dark, s);
                 if (m_centerFmt) {
                     const wchar_t* jp = L"定位对应窗口 ↗";
                     ctx->DrawTextW(jp, static_cast<UINT32>(wcslen(jp)), m_centerFmt.get(), jumpBtn, whiteB.get());
                 }
                 const D2D1_RECT_F delBtn =
                     D2D1::RectF((kPanelW - 110.0f) * s, 134.0f * s, (kPanelW - 14.0f) * s, 162.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(delBtn, 8.0f * s, 8.0f * s), redB.get());
+                LiquidGlass::DrawGlassPill(ctx, delBtn, 14 * s, false, true, redB->GetColor(), m_theme.dark, s);
                 if (m_centerFmt) {
                     const wchar_t* dl = L"清除此通知";
                     ctx->DrawTextW(dl, static_cast<UINT32>(wcslen(dl)), m_centerFmt.get(), delBtn, whiteB.get());
                 }
 
-                const D2D1_RECT_F detailCard =
-                    D2D1::RectF(14.0f * s, 172.0f * s, (kPanelW - 14.0f) * s, (m_panelHDip - 16.0f) * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(detailCard, 12.0f * s, 12.0f * s), cardBg.get());
 
                 // 详情页顶部真实圆角应用图标 (28×28 DIP)
                 const D2D1_RECT_F detIcoRc = D2D1::RectF(26.0f * s, 182.0f * s, 54.0f * s, 210.0f * s);
@@ -1330,17 +1368,54 @@ void NotificationCenterWindow::Redraw() {
                 if (m_bodyFmt) {
                     const std::wstring body =
                         m_detailItem.body.empty() ? L"（该通知无附加正文）" : m_detailItem.body;
-                    ctx->DrawTextW(body.c_str(), static_cast<UINT32>(body.size()), m_bodyFmt.get(),
-                                   D2D1::RectF(26.0f * s, 250.0f * s, (kPanelW - 26.0f) * s,
-                                               (m_panelHDip - 28.0f) * s),
-                                   textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    const float bodyTopDip = 250.0f;
+                    const float bodyBotDip = m_panelHDip - 24.0f;
+                    const float viewHDip = std::max(40.0f, bodyBotDip - bodyTopDip);
+                    const float bodyWDip = kPanelW - 56.0f;
+                    float totalBodyDip = viewHDip;
+                    winrt::com_ptr<IDWriteTextLayout> detLayout;
+                    if (m_gfx && m_gfx->DWriteFactory() &&
+                        SUCCEEDED(m_gfx->DWriteFactory()->CreateTextLayout(
+                            body.c_str(), static_cast<UINT32>(body.size()), m_bodyFmt.get(),
+                            bodyWDip * s, 16000.0f * s, detLayout.put())) &&
+                        detLayout) {
+                        detLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        detLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(detLayout->GetMetrics(&tm))) {
+                            totalBodyDip = tm.height / s + 6.0f;
+                        }
+                    }
+                    m_detailMaxScrollDip = std::max(0.0f, totalBodyDip - viewHDip);
+                    m_detailScrollDip = mathx::Clamp(m_detailScrollDip, 0.0f, m_detailMaxScrollDip);
+
+                    const D2D1_RECT_F clipRc =
+                        D2D1::RectF(24.0f * s, bodyTopDip * s, (kPanelW - 22.0f) * s, bodyBotDip * s);
+                    ctx->PushAxisAlignedClip(clipRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if (detLayout) {
+                        ctx->DrawTextLayout(D2D1::Point2F(26.0f * s, (bodyTopDip - m_detailScrollDip) * s),
+                                            detLayout.get(), textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    } else {
+                        ctx->DrawTextW(body.c_str(), static_cast<UINT32>(body.size()), m_bodyFmt.get(),
+                                       D2D1::RectF(26.0f * s, (bodyTopDip - m_detailScrollDip) * s,
+                                                   (kPanelW - 26.0f) * s,
+                                                   (bodyTopDip - m_detailScrollDip + totalBodyDip) * s),
+                                       textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    ctx->PopAxisAlignedClip();
+                    if (m_detailMaxScrollDip > 1.0f) {
+                        const float thumbH = std::max(24.0f, viewHDip * (viewHDip / std::max(viewHDip + 1.0f, totalBodyDip)));
+                        const float thumbY = bodyTopDip + (viewHDip - thumbH) * (m_detailScrollDip / m_detailMaxScrollDip);
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF((kPanelW - 22.0f) * s, thumbY * s,
+                                                          (kPanelW - 18.0f) * s, (thumbY + thumbH) * s),
+                                              2.0f * s, 2.0f * s),
+                            subB.get());
+                    }
                 }
             } else if (m_cardSlots.empty()) {
                 m_maxScrollDip = 0.0f;
                 m_scrollSpring.Snap(0.0f);
-                const D2D1_RECT_F emptyRc =
-                    D2D1::RectF(14.0f * s, 136.0f * s, (kPanelW - 14.0f) * s, 320.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(emptyRc, 14.0f * s, 14.0f * s), cardBg.get());
                 if (m_centerFmt) {
                     const wchar_t* e1 =
                         (m_dndEnabled || m_quietHoursActive) ? L"已开启通知免打扰 / 静默时段" : L"暂无未读系统通知";
@@ -1360,11 +1435,16 @@ void NotificationCenterWindow::Redraw() {
             }
             // 有通知卡片时全部交由独立 GPU 卡片层 m_cardsViewport 渲染，本外壳层 0 卡片重绘！
         } else {
-            // ---- 视图 1：月历 + CPU/内存仪表 + 可编辑快捷便签 ----
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(14.0f * s, 134.0f * s, (kPanelW - 14.0f) * s, 340.0f * s),
-                                  12.0f * s, 12.0f * s),
-                cardBg.get());
+            // 便签保持可见。小屏时只滚动上方的月历和仪表，绘制和命中共用同一偏移。
+            const float noteTop = notif_layout::NoteCardTop(m_panelHDip);
+            const float widgetBottom = noteTop - 5.0f;
+            D2D1_MATRIX_3X2_F savedTransform{};
+            ctx->GetTransform(&savedTransform);
+            ctx->PushAxisAlignedClip(D2D1::RectF(14.0f * s, 132.0f * s, (kPanelW - 14.0f) * s, widgetBottom * s),
+                                     D2D1_ANTIALIAS_MODE_ALIASED);
+            auto widgetTransform = savedTransform;
+            widgetTransform._32 -= m_widgetScrollDip * s;
+            ctx->SetTransform(widgetTransform);
             wchar_t ymBuf[32]{};
             swprintf_s(ymBuf, L"%d年 %d月", m_calYear, m_calMonth);
             if (m_titleFmt) {
@@ -1410,36 +1490,56 @@ void NotificationCenterWindow::Redraw() {
                 }
             }
 
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(14.0f * s, 350.0f * s, (kPanelW - 14.0f) * s, 462.0f * s),
-                                  12.0f * s, 12.0f * s),
-                cardBg.get());
-            DrawRingGauge(ctx, 96.0f * s, 402.0f * s, 30.0f * s, 5.5f * s, m_metrics.cpuPercent, trackB.get(),
+            auto divider = [&](float y) {
+                const float py = std::round(y * s) + 0.5f;
+                ctx->DrawLine({26 * s, py}, {(kPanelW - 26) * s, py}, trackB.get(), 1.0f);
+            };
+            divider(345);
+            winrt::com_ptr<ID2D1SolidColorBrush> gpuRingB;
+            ctx->CreateSolidColorBrush(D2D1::ColorF(0.69f, 0.36f, 0.98f, 0.96f), gpuRingB.put());
+            DrawRingGauge(ctx, 68.0f * s, 400.0f * s, 25.0f * s, 5.0f * s, m_metrics.cpuPercent, trackB.get(),
                           accentB.get());
-            DrawRingGauge(ctx, 256.0f * s, 402.0f * s, 30.0f * s, 5.5f * s, m_metrics.ramPercent, trackB.get(),
+            DrawRingGauge(ctx, 176.0f * s, 400.0f * s, 25.0f * s, 5.0f * s, m_metrics.ramPercent, trackB.get(),
                           greenB.get());
-            wchar_t cpuBuf[32]{}, ramBuf[32]{}, ramSub[48]{};
+            DrawRingGauge(ctx, 284.0f * s, 400.0f * s, 25.0f * s, 5.0f * s, m_metrics.gpuPercent, trackB.get(),
+                          gpuRingB ? gpuRingB.get() : accentB.get());
+            wchar_t cpuBuf[32]{}, ramBuf[32]{}, gpuBuf[32]{}, ramSub[48]{};
             swprintf_s(cpuBuf, L"%.0f%%", m_metrics.cpuPercent);
             swprintf_s(ramBuf, L"%.0f%%", m_metrics.ramPercent);
-            swprintf_s(ramSub, L"内存 %.1f/%.0fGB", m_metrics.ramUsedGb, m_metrics.ramTotalGb);
+            swprintf_s(gpuBuf, L"%.0f%%", m_metrics.gpuPercent);
+            swprintf_s(ramSub, L"内存 %.0f/%.0fG", m_metrics.ramUsedGb, m_metrics.ramTotalGb);
             if (m_centerFmt) {
                 ctx->DrawTextW(cpuBuf, static_cast<UINT32>(wcslen(cpuBuf)), m_centerFmt.get(),
-                               D2D1::RectF(60.0f * s, 390.0f * s, 132.0f * s, 414.0f * s), textB.get());
+                               D2D1::RectF(36.0f * s, 388.0f * s, 100.0f * s, 412.0f * s), textB.get());
                 ctx->DrawTextW(ramBuf, static_cast<UINT32>(wcslen(ramBuf)), m_centerFmt.get(),
-                               D2D1::RectF(220.0f * s, 390.0f * s, 292.0f * s, 414.0f * s), textB.get());
+                               D2D1::RectF(144.0f * s, 388.0f * s, 208.0f * s, 412.0f * s), textB.get());
+                ctx->DrawTextW(gpuBuf, static_cast<UINT32>(wcslen(gpuBuf)), m_centerFmt.get(),
+                               D2D1::RectF(252.0f * s, 388.0f * s, 316.0f * s, 412.0f * s), textB.get());
             }
             if (m_smallFmt) {
-                const wchar_t* cpuLbl = L"CPU 处理器";
+                const wchar_t* cpuLbl = L"CPU";
+                const wchar_t* gpuLbl = (m_metrics.hasDgpu && m_metrics.dgpuSleeping) ? L"GPU 省电" : L"GPU 显卡";
                 ctx->DrawTextW(cpuLbl, static_cast<UINT32>(wcslen(cpuLbl)), m_smallFmt.get(),
-                               D2D1::RectF(24.0f * s, 438.0f * s, 168.0f * s, 456.0f * s), subB.get());
+                               D2D1::RectF(20.0f * s, 436.0f * s, 116.0f * s, 454.0f * s), subB.get());
                 ctx->DrawTextW(ramSub, static_cast<UINT32>(wcslen(ramSub)), m_smallFmt.get(),
-                               D2D1::RectF(180.0f * s, 438.0f * s, 332.0f * s, 456.0f * s), subB.get());
+                               D2D1::RectF(120.0f * s, 436.0f * s, 232.0f * s, 454.0f * s), subB.get());
+                ctx->DrawTextW(gpuLbl, static_cast<UINT32>(wcslen(gpuLbl)), m_smallFmt.get(),
+                               D2D1::RectF(236.0f * s, 436.0f * s, 332.0f * s, 454.0f * s), subB.get());
             }
 
-            if (m_panelHDip > 504.0f) {
+            ctx->SetTransform(savedTransform);
+            ctx->PopAxisAlignedClip();
+            if (noteTop < 472.0f) {
+                const float view = widgetBottom - 132.0f;
+                const float thumb = view * view / 335.0f;
+                const float top = 132.0f + view * m_widgetScrollDip / 335.0f;
+                ctx->FillRectangle(D2D1::RectF((kPanelW - 17.0f) * s, top * s,
+                                                (kPanelW - 14.0f) * s, (top + thumb) * s), subB.get());
+            }
+            {
                 const D2D1_RECT_F noteCard =
-                    D2D1::RectF(14.0f * s, 472.0f * s, (kPanelW - 14.0f) * s, (m_panelHDip - 14.0f) * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(noteCard, 12.0f * s, 12.0f * s), cardBg.get());
+                    D2D1::RectF(14.0f * s, noteTop * s, (kPanelW - 14.0f) * s, (m_panelHDip - 14.0f) * s);
+                if (!m_editingNote) divider(widgetBottom);
                 if (m_editingNote) {
                     ctx->DrawRoundedRectangle(D2D1::RoundedRect(noteCard, 12.0f * s, 12.0f * s), accentB.get(),
                                               1.5f * s);
@@ -1448,25 +1548,17 @@ void NotificationCenterWindow::Redraw() {
                     const wchar_t* nt =
                         m_editingNote ? L"快捷便签（正在编辑，按 Esc 完成）" : L"快捷便签（点击编辑）";
                     ctx->DrawTextW(nt, static_cast<UINT32>(wcslen(nt)), m_titleFmt.get(),
-                                   D2D1::RectF(26.0f * s, 480.0f * s, (kPanelW - 26.0f) * s, 502.0f * s),
+                                   D2D1::RectF(26.0f * s, (noteTop + 8.0f) * s, (kPanelW - 26.0f) * s, (noteTop + 30.0f) * s),
                                    textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
-                if (m_bodyFmt) {
+                if (m_bodyFmt && m_gfx && m_gfx->DWriteFactory()) {
+                    const auto noteRc = D2D1::RectF(26.0f * s, (noteTop + 34.0f) * s,
+                                                     (kPanelW - 26.0f) * s, (m_panelHDip - 22.0f) * s);
                     m_noteEdit.Clamp(m_note.size());
-                    std::wstring textToDraw;
-                    if (m_editingNote) {
-                        textToDraw.reserve(m_note.size() + m_noteImeComp.size() + 2);
-                        textToDraw.append(m_note.substr(0, m_noteEdit.caret));
-                        if (!m_noteImeComp.empty()) textToDraw.append(m_noteImeComp);
-                        textToDraw.push_back(L'|');
-                        textToDraw.append(m_note.substr(m_noteEdit.caret));
-                    } else {
-                        textToDraw = m_note;
-                    }
-                    ctx->DrawTextW(textToDraw.c_str(), static_cast<UINT32>(textToDraw.size()), m_bodyFmt.get(),
-                                   D2D1::RectF(26.0f * s, 506.0f * s, (kPanelW - 26.0f) * s,
-                                               (m_panelHDip - 22.0f) * s),
-                                   textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    m_noteCaret = text_edit::DrawEditableText(
+                        ctx, m_gfx->DWriteFactory(), m_bodyFmt.get(), noteRc, m_note, L"点击输入便签",
+                        m_noteEdit, m_editingNote, true, true, m_theme.dark, s, textB.get(), subB.get(),
+                        nullptr, m_editingNote && m_followNoteCaret);
                 }
             }
         }
@@ -1507,6 +1599,19 @@ LRESULT NotificationCenterWindow::HandleBannerMessage(HWND hwnd, UINT msg, WPARA
     }
 
     switch (msg) {
+        case WM_SETTINGCHANGE:
+            if(wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            if (m_bannerVisible && m_bannerPhase!=BannerAnimPhase::ExitingLeft && IsWindowVisible(hwnd)) {
+                const auto mon=msg==WM_DPICHANGED && lParam ?
+                    MonitorFromRect(reinterpret_cast<const RECT*>(lParam),MONITOR_DEFAULTTONEAREST) :
+                    MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+                LayoutBanner(mon,m_bannerScale,false);
+            }
+            return 0;
+
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_IME_SETCONTEXT:
@@ -1524,9 +1629,9 @@ LRESULT NotificationCenterWindow::HandleBannerMessage(HWND hwnd, UINT msg, WPARA
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
             }
-            const float padDip = m_bannerGlass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float padDip = m_bannerGlass.ShadowPadPx() / m_bannerScale;
+            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_bannerScale - padDip;
+            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_bannerScale - padDip;
             const bool hc = (lx >= kBannerW - 30.0f && lx <= kBannerW - 6.0f && ly >= 6.0f && ly <= 30.0f);
             if (hc != m_bannerHoverClose) {
                 m_bannerHoverClose = hc;
@@ -1535,7 +1640,14 @@ LRESULT NotificationCenterWindow::HandleBannerMessage(HWND hwnd, UINT msg, WPARA
             return 0;
         }
 
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+        case WM_KILLFOCUS:
+            m_bannerPress.Cancel();
+            break;
+
         case WM_MOUSELEAVE:
+            m_bannerPress.Cancel();
             // 无论动画处于何阶段都必须无条件清零 m_bannerPointerOver，防止指针状态泄漏永久卡死后续横幅排队与自动隐藏！
             m_bannerPointerOver = false;
             if (m_bannerHoverClose) {
@@ -1547,18 +1659,28 @@ LRESULT NotificationCenterWindow::HandleBannerMessage(HWND hwnd, UINT msg, WPARA
             }
             return 0;
 
+        case WM_LBUTTONDOWN:
         case WM_LBUTTONUP: {
-            const float padDip = m_bannerGlass.ShadowPadPx() / m_dpiScale;
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            using notification_click::Part;
+            const notification_click::PointerEvent press(m_bannerPress, msg == WM_LBUTTONDOWN);
+            if (!m_bannerVisible || m_bannerPhase == BannerAnimPhase::ExitingLeft) return 0;
+            const float padDip = m_bannerGlass.ShadowPadPx() / m_bannerScale;
+            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_bannerScale - padDip;
+            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_bannerScale - padDip;
             const bool hc = (lx >= kBannerW - 30.0f && lx <= kBannerW - 6.0f && ly >= 6.0f && ly <= 30.0f);
+            if (lx < 0 || lx > kBannerW || ly < 0 || ly > kBannerH ||
+                !press.Click(hc ? Part::BannerClose : Part::Banner, m_bannerItem)) return 0;
             const SystemNotificationItem clicked = m_bannerItem;
             HideBanner(true);
             if (!hc && m_onActivateItem) m_onActivateItem(clicked);
             return 0;
         }
 
+        case WM_RBUTTONDOWN:
         case WM_RBUTTONUP: {
+            const notification_click::PointerEvent press(m_bannerPress, msg == WM_RBUTTONDOWN);
+            if (!m_bannerVisible || m_bannerPhase == BannerAnimPhase::ExitingLeft ||
+                !press.Click(notification_click::Part::BannerMenu, m_bannerItem)) return 0;
             KillTimer(hwnd, kTimerBannerAutoHide);
             const SystemNotificationItem target = m_bannerItem;
             HMENU menu = CreatePopupMenu();
@@ -1609,6 +1731,19 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
     }
 
     switch (msg) {
+        case WM_SETTINGCHANGE:
+            if(wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            if (m_visible && !m_panelClosing && IsWindowVisible(hwnd)) {
+                const auto mon=msg==WM_DPICHANGED && lParam ?
+                    MonitorFromRect(reinterpret_cast<const RECT*>(lParam),MONITOR_DEFAULTTONEAREST) :
+                    MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+                LayoutPanel(mon,m_dpiScale,false);
+            }
+            return 0;
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE && !m_contextMenuOpen) Hide(true);
             return 0;
@@ -1617,20 +1752,35 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (wParam == kTimerIdleGpuTrim) {
                 KillTimer(hwnd, kTimerIdleGpuTrim);
                 if (!m_visible && !m_bannerVisible && m_bannerPhase == BannerAnimPhase::None) {
-                    InvalidateGpuResources();
+                    // Item 19：Win10 跳过空闲态卸载 HostBackdrop Surface，避免反复触发 WCA 重建引发卡死
+                    static const bool isWin11 = []() {
+                        using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+                        RTL_OSVERSIONINFOW rovi{};
+                        rovi.dwOSVersionInfoSize = sizeof(rovi);
+                        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+                            if (auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"))) {
+                                if (fn(&rovi) == 0) return rovi.dwBuildNumber >= 22000;
+                            }
+                        }
+                        return true;
+                    }();
+                    if (isWin11) {
+                        InvalidateGpuResources();
+                    }
                 }
                 return 0;
             }
             if (wParam == kTimerTick && m_visible && !m_panelClosing) {
                 // 240Hz 卡片清除/补位动画进行中不打断帧率，等动画静止再刷新秒钟和列表
                 if (IsAnimating()) return 0;
-                m_metrics = m_metricsSampler.SampleMetrics();
+                m_metrics = m_metricsSampler.SampleMetrics(true);
                 if (m_activeTab == 0 && !m_hasDetail) {
                     const size_t prevCnt = m_items.size();
                     const uint64_t prevHeadId = m_items.empty() ? 0 : m_items.front().id;
                     RefreshNotifications(false);
                     const uint64_t nextHeadId = m_items.empty() ? 0 : m_items.front().id;
-                    if (m_items.size() != prevCnt || nextHeadId != prevHeadId) {
+                    if (m_items.size() != prevCnt || nextHeadId != prevHeadId ||
+                        ConfigReceiptCardsChanged(m_cardSlots,m_items)) {
                         SyncCardSlots(false);
                         WakeAnimLoop();
                     }
@@ -1640,6 +1790,30 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             return 0;
 
         case WM_MOUSEWHEEL:
+            m_panelPress.Cancel();
+            if (m_activeTab == 1) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &pt);
+                const float y = (static_cast<float>(pt.y) - m_glass.ShadowPadPx()) / m_dpiScale;
+                const float top = notif_layout::NoteCardTop(m_panelHDip);
+                const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) * 0.35f;
+                if (y >= top) {
+                    m_followNoteCaret = false;
+                    m_noteEdit.scrollY = std::clamp(m_noteEdit.scrollY - delta * m_dpiScale,
+                                                   0.0f, m_noteCaret.maxScrollY);
+                } else if (y >= 132.0f) {
+                    m_widgetScrollDip = std::clamp(m_widgetScrollDip - delta, 0.0f, 472.0f - top);
+                }
+                Redraw();
+                return 0;
+            }
+            if (m_activeTab == 0 && m_hasDetail && m_detailMaxScrollDip > 0.5f) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                m_detailScrollDip = mathx::Clamp(m_detailScrollDip - static_cast<float>(delta) * 0.42f, 0.0f,
+                                                 m_detailMaxScrollDip);
+                Redraw();
+                return 0;
+            }
             if (m_activeTab == 0 && !m_hasDetail && !m_cardSlots.empty()) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 m_scrollSpring.target = mathx::Clamp(m_scrollSpring.target - (delta > 0 ? 54.0f : -54.0f), 0.0f,
@@ -1684,7 +1858,14 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             return 0;
         }
 
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+        case WM_KILLFOCUS:
+            m_panelPress.Cancel();
+            break;
+
         case WM_MOUSELEAVE:
+            m_panelPress.Cancel();
             m_panelPointerOver = false;
             if (m_activeTab == 0 && !m_hasDetail) {
                 for (auto& sl : m_cardSlots) {
@@ -1698,8 +1879,10 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             }
             return 0;
 
+        case WM_RBUTTONDOWN:
         case WM_RBUTTONUP: {
-            if (m_activeTab == 0 && !m_hasDetail) {
+            const notification_click::PointerEvent press(m_panelPress, msg == WM_RBUTTONDOWN);
+            if (IsVisible() && m_activeTab == 0 && !m_hasDetail) {
                 const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
                 const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
                 const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
@@ -1710,6 +1893,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                         if (sl.dismissing) continue;
                         const float topY = sl.yDip.value - scrollDip;
                         if (lx < 14.0f || lx > 14.0f + cardW || ly < topY || ly > topY + sl.cardHeightDip) continue;
+                        if (!press.Click(notification_click::Part::CardMenu, sl.item)) return 0;
                         const SystemNotificationItem target = sl.item;
                         HMENU menu = CreatePopupMenu();
                         if (menu) {
@@ -1737,7 +1921,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                                 Redraw();
                                 WakeAnimLoop();
                             } else if (cmd == 203) {
-                                if (m_feed) m_feed->Dismiss(target.id);
+                                if (m_feed) m_feed->Dismiss(target);
                                 RefreshNotifications(false);
                                 SyncCardSlots(false);
                                 Redraw();
@@ -1751,13 +1935,18 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             return 0;
         }
 
+        case WM_LBUTTONDOWN:
         case WM_LBUTTONUP: {
+            using notification_click::Part;
+            const notification_click::PointerEvent press(m_panelPress, msg == WM_LBUTTONDOWN);
+            if (!IsVisible()) return 0;
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
 
             // 全部清除按钮（240Hz 纯 GPU 瀑布流交错左滑清除，0 次 D2D 重绘！）
             if (lx >= 252.0f && lx <= kPanelW - 22.0f && ly >= 20.0f && ly <= 44.0f) {
+                if (m_items.empty() || !press.Click(Part::ClearAll)) return 0;
                 if (m_feed) m_feed->ClearAll();
                 m_items.clear();
                 m_hasDetail = false;
@@ -1782,6 +1971,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             }
             // 刷新按钮
             if (lx >= 202.0f && lx <= 246.0f && ly >= 20.0f && ly <= 44.0f) {
+                if (!press.Click(Part::Refresh)) return 0;
                 RefreshNotifications(true);
                 SyncCardSlots(false);
                 Redraw();
@@ -1790,12 +1980,14 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             }
             // 一键免打扰开关
             if (lx >= 202.0f && lx <= kPanelW - 22.0f && ly >= 50.0f && ly <= 74.0f) {
+                if (!press.Click(Part::ToggleDnd)) return 0;
                 if (m_onToggleDnd) m_onToggleDnd();
                 Redraw();
                 return 0;
             }
             // 分段切换
             if (ly >= 92.0f && ly <= 124.0f && lx >= 14.0f && lx <= kPanelW - 14.0f) {
+                if (!press.Click(lx < kPanelW * 0.5f ? Part::NotificationsTab : Part::WidgetsTab)) return 0;
                 m_activeTab = (lx < kPanelW * 0.5f) ? 0 : 1;
                 m_editingNote = false;
                 m_hasDetail = false;
@@ -1807,19 +1999,22 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (m_activeTab == 0) {
                 if (m_hasDetail) {
                     if (lx >= 14.0f && lx <= 108.0f && ly >= 134.0f && ly <= 162.0f) {
+                        if (!press.Click(Part::DetailBack, m_detailItem)) return 0;
                         m_hasDetail = false;
                         SyncCardSlots(true);
                         Redraw();
                         return 0;
                     }
                     if (lx >= 114.0f && lx <= kPanelW - 116.0f && ly >= 134.0f && ly <= 162.0f) {
+                        if (!press.Click(Part::DetailOpen, m_detailItem)) return 0;
                         const SystemNotificationItem target = m_detailItem;
                         Hide(false);
                         if (m_onActivateItem) m_onActivateItem(target);
                         return 0;
                     }
                     if (lx >= kPanelW - 110.0f && lx <= kPanelW - 14.0f && ly >= 134.0f && ly <= 162.0f) {
-                        if (m_feed) m_feed->Dismiss(m_detailItem.id);
+                        if (!press.Click(Part::DetailClear, m_detailItem)) return 0;
+                        if (m_feed) m_feed->Dismiss(m_detailItem);
                         m_hasDetail = false;
                         RefreshNotifications(false);
                         SyncCardSlots(true);
@@ -1828,6 +2023,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                     }
                     if (!m_detailItem.appName.empty() && lx >= kPanelW - 106.0f && lx <= kPanelW - 24.0f &&
                         ly >= 182.0f && ly <= 206.0f) {
+                        if (!press.Click(Part::DetailMute, m_detailItem)) return 0;
                         const std::wstring appToMute = m_detailItem.appName;
                         m_hasDetail = false;
                         if (m_onMuteApp) m_onMuteApp(appToMute);
@@ -1844,10 +2040,11 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                         const float topY = sl.yDip.value - scrollDip;
                         if (lx < 14.0f || lx > 14.0f + cardW || ly < topY || ly > topY + sl.cardHeightDip) continue;
 
-                        const bool hitMute = !sl.item.appName.empty() &&
+                        const bool hitMute = sl.hovered && !sl.item.appName.empty() &&
                                              (lx >= 14.0f + cardW - 94.0f && lx <= 14.0f + cardW - 32.0f &&
                                               ly >= topY + 8.0f && ly <= topY + 26.0f);
                         if (hitMute) {
+                            if (!press.Click(Part::CardMute, sl.item)) return 0;
                             const std::wstring appToMute = sl.item.appName;
                             if (m_onMuteApp) m_onMuteApp(appToMute);
                             RefreshNotifications(false);
@@ -1861,26 +2058,32 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                                                ly >= topY + 8.0f && ly <= topY + 28.0f);
                         if (hitClose) {
                             // 单条 240Hz 纯 GPU 左滑清除 + 其余卡片丝滑弹簧上移补位（支持连续狂点并发清除！）
-                            const uint64_t dismissId = sl.id;
+                            if (!press.Click(Part::CardClose, sl.item)) return 0;
+                            const auto dismissed = sl.item;
                             sl.dismissing = true;
                             sl.dismissElapsedSec = 0.0f;
                             sl.dismissDelaySec = 0.0f;
                             m_items.erase(std::remove_if(m_items.begin(), m_items.end(),
-                                                         [dismissId](const SystemNotificationItem& it) {
-                                                             return it.id == dismissId;
+                                                         [&dismissed](const SystemNotificationItem& it) {
+                                                             return SameNotificationRecord(it, dismissed);
                                                          }),
                                           m_items.end());
-                            if (m_feed) m_feed->Dismiss(dismissId);
+                            if (m_feed) m_feed->Dismiss(dismissed);
                             SyncCardSlots(false);
                             Redraw();  // 仅更新顶部未读计数，卡片全部保留各自 GPU 表面平滑滑出与上移
                             WakeAnimLoop();
                             return 0;
                         }
+                        if (!press.Click(Part::Card, sl.item)) return 0;
                         const SystemNotificationItem chosen = sl.item;
-                        // UX-20：长正文或带截断通知点击直接进入详情页阅读全文（含「返回列表 / 定位对应窗口 / 清除此通知」），
-                        // 激活原本不可达的详情页视图；短通知仍一键直达原应用！
-                        if (chosen.body.size() > 54 || chosen.body.find(L'\n') != std::wstring::npos) {
+                        // UX-20：按 DirectWrite 实测正文高度是否超出 3 行裁剪高度精准判定长通知（不依赖易误判中英文的字符数 54）
+                        const bool bodyOverflow = (sl.rawMeasuredBodyHeightDip > sl.layoutBodyHeightDip + 2.0f) ||
+                                                  (chosen.body.find(L'\n') != std::wstring::npos &&
+                                                   sl.rawMeasuredBodyHeightDip > notif_layout::kSingleLineBodyDip * 2.2f);
+                        if (bodyOverflow) {
                             m_detailItem = chosen;
+                            m_detailScrollDip = 0.0f;
+                            m_detailMaxScrollDip = 0.0f;
                             m_hasDetail = true;
                             Redraw();
                             return 0;
@@ -1894,7 +2097,12 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             }
 
             // Tab 1：月历翻页 & 便签编辑（年份安全夹紧在 [1900, 2100]）
-            if (ly >= 138.0f && ly <= 170.0f && lx >= 270.0f && lx <= 300.0f) {
+            const float noteTop = notif_layout::NoteCardTop(m_panelHDip);
+            const float calendarY = ly + m_widgetScrollDip;
+            const bool headerHit = ly >= 132.0f && ly < noteTop - 5.0f &&
+                                   calendarY >= 138.0f && calendarY <= 170.0f;
+            if (headerHit && lx >= 270.0f && lx <= 300.0f) {
+                if (!press.Click(Part::PreviousMonth)) return 0;
                 if (m_calYear > 1900 || m_calMonth > 1) {
                     if (--m_calMonth < 1) {
                         m_calMonth = 12;
@@ -1908,7 +2116,8 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 }
                 return 0;
             }
-            if (ly >= 138.0f && ly <= 170.0f && lx >= 301.0f && lx <= 332.0f) {
+            if (headerHit && lx >= 301.0f && lx <= 332.0f) {
+                if (!press.Click(Part::NextMonth)) return 0;
                 if (m_calYear < 2100 || m_calMonth < 12) {
                     if (++m_calMonth > 12) {
                         m_calMonth = 1;
@@ -1922,11 +2131,21 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 }
                 return 0;
             }
-            m_editingNote = (m_panelHDip > 504.0f && lx >= 14.0f && lx <= kPanelW - 14.0f && ly >= 472.0f &&
+            if (!press.Click(Part::Widget)) return 0;
+            m_editingNote = (lx >= 14.0f && lx <= kPanelW - 14.0f && ly >= noteTop &&
                              ly <= m_panelHDip - 14.0f);
             if (m_editingNote) {
-                m_noteEdit.ResetToEnd(m_note.size());
-                m_noteImeComp.clear();
+                m_followNoteCaret = true;
+                const float bodyTop = noteTop + 34.0f;
+                if (m_gfx && m_gfx->DWriteFactory() && m_bodyFmt && ly >= bodyTop) {
+                    const size_t index = text_edit::HitTestCaretIndex(
+                        m_gfx->DWriteFactory(), m_bodyFmt.get(), m_note, (kPanelW - 52.0f) * m_dpiScale,
+                        (m_panelHDip - 22.0f - bodyTop) * m_dpiScale, (lx - 26.0f) * m_dpiScale,
+                        (ly - bodyTop) * m_dpiScale + m_noteEdit.scrollY, true);
+                    m_noteEdit.ResetToEnd(index);
+                } else {
+                    m_noteEdit.ResetToEnd(m_note.size());
+                }
             }
             Redraw();
             return 0;
@@ -1937,8 +2156,9 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
                 if (HIMC himc = ImmGetContext(hwnd)) {
                     COMPOSITIONFORM cf{};
                     cf.dwStyle = CFS_POINT;
-                    cf.ptCurrentPos = {static_cast<LONG>((kShadowPad + 28.0f) * m_dpiScale),
-                                       static_cast<LONG>((kShadowPad + 534.0f) * m_dpiScale)};
+                    const float top = notif_layout::NoteCardTop(m_panelHDip) + 34.0f;
+                    cf.ptCurrentPos = {static_cast<LONG>((kShadowPad + 26.0f) * m_dpiScale + m_noteCaret.caretRelX),
+                                       static_cast<LONG>((kShadowPad + top) * m_dpiScale + m_noteCaret.caretRelY)};
                     ImmSetCompositionWindow(himc, &cf);
                     ImmReleaseContext(hwnd, himc);
                 }
@@ -1947,21 +2167,22 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
 
         case WM_IME_COMPOSITION:
             if (m_activeTab == 1 && m_editingNote) {
+                m_followNoteCaret = true;
                 if (HIMC himc = ImmGetContext(hwnd)) {
                     if ((lParam & GCS_COMPSTR) != 0) {
                         const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
                         if (bytes > 0) {
                             std::wstring comp(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
                             ImmGetCompositionStringW(himc, GCS_COMPSTR, comp.data(), static_cast<DWORD>(bytes));
-                            m_noteImeComp = std::move(comp);
+                            m_noteEdit.imeComp = std::move(comp);
                         } else {
-                            m_noteImeComp.clear();
+                            m_noteEdit.imeComp.clear();
                         }
                         Redraw();
                     }
                     if ((lParam & GCS_RESULTSTR) != 0) {
                         const LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
-                        m_noteImeComp.clear();
+                        m_noteEdit.imeComp.clear();
                         if (bytes > 0) {
                             std::wstring res(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
                             ImmGetCompositionStringW(himc, GCS_RESULTSTR, res.data(), static_cast<DWORD>(bytes));
@@ -1979,25 +2200,26 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             break;
 
         case WM_IME_ENDCOMPOSITION:
-            if (!m_noteImeComp.empty()) {
-                m_noteImeComp.clear();
+            if (!m_noteEdit.imeComp.empty()) {
+                m_noteEdit.imeComp.clear();
                 Redraw();
             }
             break;
 
         case WM_CHAR:
             if (m_activeTab == 1 && m_editingNote) {
+                m_followNoteCaret = true;
                 const wchar_t ch = static_cast<wchar_t>(wParam);
                 bool changed = false;
                 if (ch == L'\r') {
-                    m_noteImeComp.clear();
+                    m_noteEdit.imeComp.clear();
                     changed = text_edit::InsertText(m_note, m_noteEdit, L"\n", 4096);
                 } else if (ch == L'\b') {
-                    m_noteImeComp.clear();
+                    m_noteEdit.imeComp.clear();
                     changed = text_edit::Backspace(m_note, m_noteEdit);
                 } else if (ch >= 0x20 && ch != 127) {
-                    m_noteImeComp.clear();
-                    changed = text_edit::InsertText(m_note, m_noteEdit, std::wstring(1, ch), 4096);
+                    m_noteEdit.imeComp.clear();
+                    changed = text_edit::InsertChar(m_note, m_noteEdit, ch, 4096);
                 }
                 if (changed) {
                     if (m_onNoteChanged) m_onNoteChanged(m_note);
@@ -2011,7 +2233,7 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (wParam == VK_ESCAPE) {
                 if (m_editingNote) {
                     m_editingNote = false;
-                    m_noteImeComp.clear();
+                    m_noteEdit.imeComp.clear();
                     Redraw();
                 } else if (m_hasDetail) {
                     m_hasDetail = false;
@@ -2025,29 +2247,36 @@ LRESULT NotificationCenterWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (m_activeTab == 1 && m_editingNote) {
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                m_followNoteCaret = true;
+                if (ctrl && (wParam == 'C' || wParam == 'X') && m_noteEdit.HasSelection()) {
+                    const auto selected = text_edit::GetSelectedText(m_note, m_noteEdit);
+                    if (selected.empty() || !clipboard_io::WriteText(hwnd, selected)) {
+                        MessageBeep(MB_ICONWARNING);
+                        return 0;
+                    }
+                    if (wParam == 'X' && text_edit::DeleteSelection(m_note, m_noteEdit)) {
+                        if (m_onNoteChanged) m_onNoteChanged(m_note);
+                        Redraw();
+                    }
+                    return 0;
+                }
                 if (ctrl && wParam == 'V') {
-                    if (OpenClipboard(hwnd)) {
-                        if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                            if (const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                                std::wstring clip;
-                                for (const wchar_t* p = ptr; *p; ++p) {
-                                    if (*p == L'\r') continue;
-                                    if (*p == L'\n' || *p == L'\t' || *p >= 0x20) clip.push_back(*p);
-                                }
-                                GlobalUnlock(hData);
-                                m_noteImeComp.clear();
-                                if (!clip.empty() && text_edit::InsertText(m_note, m_noteEdit, clip, 4096)) {
-                                    if (m_onNoteChanged) m_onNoteChanged(m_note);
-                                    Redraw();
-                                }
-                            }
-                        }
-                        CloseClipboard();
+                    const auto clip = clipboard_io::ReadText(hwnd, 4096, clipboard_io::TextMode::NoteWithTabs);
+                    if (text_edit::InsertText(m_note, m_noteEdit, clip, 4096)) {
+                        m_noteEdit.imeComp.clear();
+                        if (m_onNoteChanged) m_onNoteChanged(m_note);
+                        Redraw();
                     }
                     return 0;
                 }
                 if (ctrl && wParam == 'A') {
                     text_edit::SelectAll(m_note, m_noteEdit);
+                    Redraw();
+                    return 0;
+                }
+                if ((wParam == VK_UP || wParam == VK_DOWN) && m_bodyFmt && m_gfx) {
+                    text_edit::MoveVertical(m_gfx->DWriteFactory(), m_bodyFmt.get(), m_note, m_noteEdit,
+                                            (kPanelW - 52.0f) * m_dpiScale, wParam == VK_UP ? -1 : 1, shift);
                     Redraw();
                     return 0;
                 }

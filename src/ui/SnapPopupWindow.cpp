@@ -4,6 +4,7 @@
 #include "render/GraphicsDevice.h"
 #include "render/LiquidGlass.h"
 #include "shell/WorkAreaLogic.h"
+#include "shell/Launcher.h"
 #include "ui/SnapPopupWindow.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
@@ -17,51 +18,126 @@ constexpr float kPopupW = 248.0f;
 constexpr float kPopupH = 122.0f;
 constexpr float kShadowPad = 14.0f;
 
+float QueryWindowDpiScale(HWND hwnd, float fallbackScale) {
+    if (hwnd && IsWindow(hwnd)) {
+        const UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi >= 48 && dpi <= 480) {
+            return static_cast<float>(dpi) / 96.0f;
+        }
+        if (HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+            UINT dx = 96, dy = 96;
+            if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+                return static_cast<float>(dx) / 96.0f;
+            }
+        }
+    }
+    return std::max(1.0f, fallbackScale);
+}
+
+bool IsTargetWindowBlockedByUipi(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    static const bool kSelfElevated = []() -> bool {
+        HANDLE hTok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+        TOKEN_ELEVATION elev{};
+        DWORD cb = sizeof(elev);
+        const bool ok = GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb) != FALSE;
+        CloseHandle(hTok);
+        return ok && elev.TokenIsElevated != 0;
+    }();
+    if (kSelfElevated) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    HANDLE hTok = nullptr;
+    bool elevated = false;
+    if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
+        TOKEN_ELEVATION elev{};
+        DWORD cb = sizeof(elev);
+        if (GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb)) {
+            elevated = (elev.TokenIsElevated != 0);
+        }
+        CloseHandle(hTok);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        elevated = true;
+    }
+    CloseHandle(hProc);
+    return elevated;
+}
+
+bool HasVisiblePopupMenuWindow() {
+    HWND hMenu = FindWindowW(L"#32768", nullptr);
+    while (hMenu) {
+        if (IsWindowVisible(hMenu)) return true;
+        hMenu = FindWindowExW(nullptr, hMenu, L"#32768", nullptr);
+    }
+    return false;
+}
+
 bool EstimateWindowMaximizeButtonRect(HWND hwnd, float dpiScale, RECT& outBtnPx) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (IsTargetWindowBlockedByUipi(hwnd)) return false;
+    const float effDpi = QueryWindowDpiScale(hwnd, dpiScale);
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((style & WS_CHILD) != 0) return false;
-    if ((style & WS_THICKFRAME) == 0 && (style & WS_MAXIMIZEBOX) == 0) return false;
+    // Item 17 修复：必须同时具备 WS_MAXIMIZEBOX 与可调大小窗口特征，且严禁在无最大化按钮的可缩放弹窗（如 Navicat 日期选择器）、
+    // 对话框、Owned 附属子弹窗或无标题栏 WS_POPUP 拾取器上误判出最大化按钮！
+    if ((style & WS_MAXIMIZEBOX) == 0 || (style & WS_THICKFRAME) == 0) return false;
     if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return false;
+    if ((ex & WS_EX_DLGMODALFRAME) != 0 && (ex & WS_EX_APPWINDOW) == 0) return false;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex & WS_EX_APPWINDOW) == 0) return false;
+    if ((style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION) return false;
 
     wchar_t cls[96]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
     if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
-        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcsncmp(cls, L"MacDock", 7) == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"#32770") == 0 ||
+        wcscmp(cls, L"#32768") == 0 || wcscmp(cls, L"ComboLBox") == 0 ||
+        wcsncmp(cls, L"SysDateTimePick", 15) == 0 || wcsncmp(cls, L"SysMonthCal", 11) == 0 ||
+        wcsncmp(cls, L"bosa_sdm_", 9) == 0 || wcsncmp(cls, L"MacDock", 7) == 0 ||
         workarea_logic::IsScreenshotWindowClass(cls)) {
         return false;
     }
 
-    RECT wr{};
-    if (!SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
-        if (!GetWindowRect(hwnd, &wr)) return false;
-    }
-    if ((wr.right - wr.left) < 260 || (wr.bottom - wr.top) < 160) return false;
+    RECT winRc{};
+    if (!GetWindowRect(hwnd, &winRc)) return false;
+    RECT extRc = winRc;
+    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extRc, sizeof(extRc));
+    const int minW = static_cast<int>(std::lround(360.0f * effDpi));
+    const int minH = static_cast<int>(std::lround(240.0f * effDpi));
+    if ((extRc.right - extRc.left) < minW || (extRc.bottom - extRc.top) < minH) return false;
 
-    // 优先使用 DWM 原生标题栏三按钮精确矩形，自绘标题栏（Chrome/Edge/Electron/Qt）则按标准右上角三按钮布局推算
+    // 优先使用 DWM 原生标题栏三按钮精确矩形（DWMWA_CAPTION_BUTTON_BOUNDS 相对 GetWindowRect 窗口左上角坐标）
     RECT capBtns{};
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &capBtns, sizeof(capBtns))) &&
-        (capBtns.right - capBtns.left) >= 72 && (capBtns.bottom - capBtns.top) >= 16) {
+        (capBtns.right - capBtns.left) >= static_cast<int>(std::lround(72.0f * effDpi)) &&
+        (capBtns.bottom - capBtns.top) >= 16) {
         const int totalW = capBtns.right - capBtns.left;
         const int oneW = totalW / 3;
-        outBtnPx.left = wr.left + capBtns.left + oneW;
-        outBtnPx.right = wr.left + capBtns.left + oneW * 2;
-        outBtnPx.top = wr.top + capBtns.top;
-        outBtnPx.bottom = wr.top + capBtns.bottom;
-        // 兼容部分窗口 DWMWA_CAPTION_BUTTON_BOUNDS 返回为全屏/相对偏移异常值的情况
-        if (outBtnPx.left >= wr.left && outBtnPx.right <= wr.right + 16 &&
-            outBtnPx.top >= wr.top - 8 && outBtnPx.bottom <= wr.top + static_cast<int>(54 * dpiScale)) {
+        outBtnPx.left = winRc.left + capBtns.left + oneW;
+        outBtnPx.right = winRc.left + capBtns.left + oneW * 2;
+        outBtnPx.top = winRc.top + capBtns.top;
+        outBtnPx.bottom = winRc.top + capBtns.bottom;
+        if (outBtnPx.left >= winRc.left && outBtnPx.right <= winRc.right + 16 &&
+            outBtnPx.top >= winRc.top - 8 && outBtnPx.bottom <= winRc.top + static_cast<int>(54 * effDpi)) {
             return true;
         }
     }
 
-    const int btnW = static_cast<int>(std::lround(46.0f * dpiScale));
-    const int btnH = static_cast<int>(std::lround(34.0f * dpiScale));
-    outBtnPx.right = wr.right - btnW;
+    if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_SYSMENU) == 0) {
+        return false;
+    }
+    const int btnW = static_cast<int>(std::lround(46.0f * effDpi));
+    const int btnH = static_cast<int>(std::lround(32.0f * effDpi));
+    outBtnPx.right = extRc.right - btnW;
     outBtnPx.left = outBtnPx.right - btnW;
-    outBtnPx.top = wr.top;
-    outBtnPx.bottom = wr.top + btnH;
+    outBtnPx.top = extRc.top;
+    outBtnPx.bottom = extRc.top + btnH;
     return true;
 }
 
@@ -112,17 +188,38 @@ void SnapPopupWindow::ReleaseSurfaces() {
 }
 
 void SnapPopupWindow::Hide() {
-    if (!m_visible) return;
+    const bool visible = m_visible;
     m_visible = false;
+    m_pressedBtn = -1;
     m_targetHwnd = nullptr;
+    m_targetProof = {};
+    m_hoverCandidateHwnd = nullptr;
+    m_hoverProof = {};
+    m_hoverEnterMs = 0;
     m_hoverBtn = -1;
     m_leaveStartMs = 0;
-    if (m_hwnd) ShowWindow(m_hwnd, SW_HIDE);
+    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
+    if (visible && m_hwnd) ShowWindow(m_hwnd, SW_HIDE);
+}
+
+bool SnapPopupWindow::TargetCurrent(bool verifyAnchor) const {
+    const HWND target = m_targetHwnd;
+    if (!m_visible || !target || !IsWindowVisible(target) || !IsWindowEnabled(target) ||
+        IsIconic(target) || IsHungAppWindow(target) || GetForegroundWindow() != target ||
+        !activation_policy::Same(m_targetProof, Launcher::CurrentWindowKey(target))) return false;
+    if (!verifyAnchor) return true;
+    RECT btn{};
+    return !HasVisiblePopupMenuWindow() && EstimateWindowMaximizeButtonRect(target, m_dpiScale, btn) &&
+           EqualRect(&btn, &m_anchorBtnRectPx) && GetForegroundWindow() == target &&
+           activation_policy::Same(m_targetProof, Launcher::CurrentWindowKey(target));
 }
 
 void SnapPopupWindow::ShowForWindow(HWND targetHwnd, const RECT& maxBtnRectPx, float dpiScale, const Theme& theme) {
-    if (!m_hwnd || !targetHwnd || !IsWindow(targetHwnd)) return;
+    if (!m_hwnd || !targetHwnd || GetForegroundWindow() != targetHwnd ||
+        !activation_policy::Same(m_hoverProof, Launcher::CurrentWindowKey(targetHwnd))) return;
     m_targetHwnd = targetHwnd;
+    m_targetProof = m_hoverProof;
+    m_pressedBtn = -1;
     m_anchorBtnRectPx = maxBtnRectPx;
     m_dpiScale = std::max(1.0f, dpiScale);
     m_theme = theme;
@@ -136,24 +233,37 @@ void SnapPopupWindow::ShowForWindow(HWND targetHwnd, const RECT& maxBtnRectPx, f
 
     HMONITOR mon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        Hide();
+        return;
+    }
     const int winW = m_glass.WindowWidthPx();
     const int winH = m_glass.WindowHeightPx();
     const int padPx = static_cast<int>(std::lround(m_glass.ShadowPadPx()));
     const int btnCenterX = (maxBtnRectPx.left + maxBtnRectPx.right) / 2;
     int left = btnCenterX - winW / 2;
     int top = maxBtnRectPx.bottom + static_cast<int>(std::lround(4.0f * m_dpiScale)) - padPx;
-    left = std::clamp<int>(left, mi.rcMonitor.left - padPx + 8, mi.rcMonitor.right - winW + padPx - 8);
-    top = std::clamp<int>(top, mi.rcMonitor.top - padPx + 6, mi.rcMonitor.bottom - winH + padPx - 8);
-
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const int minX = mi.rcMonitor.left - padPx + 8, maxX = mi.rcMonitor.right - winW + padPx - 8;
+    const int minY = mi.rcMonitor.top - padPx + 6, maxY = mi.rcMonitor.bottom - winH + padPx - 8;
+    if (winW <= 0 || winH <= 0 || minX > maxX || minY > maxY ||
+        GetForegroundWindow() != targetHwnd ||
+        !activation_policy::Same(m_targetProof, Launcher::CurrentWindowKey(targetHwnd))) {
+        Hide();
+        return;
+    }
+    left = std::clamp(left, minX, maxX);
+    top = std::clamp(top, minY, maxY);
+    if (!SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        Hide();
+        return;
+    }
     m_visible = true;
 }
 
 void SnapPopupWindow::PollHover(bool enabled, bool suspended, float dpiScale, const Theme& theme) {
     if (!m_hwnd) return;
     if (!enabled || suspended || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 || FindWindowW(L"#32768", nullptr) != nullptr) {
+        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 || HasVisiblePopupMenuWindow()) {
         m_hoverCandidateHwnd = nullptr;
         m_hoverEnterMs = 0;
         if (m_visible && (!enabled || suspended)) Hide();
@@ -165,7 +275,7 @@ void SnapPopupWindow::PollHover(bool enabled, bool suspended, float dpiScale, co
     const uint64_t nowMs = GetTickCount64();
 
     if (m_visible) {
-        if (!m_targetHwnd || !IsWindow(m_targetHwnd) || !IsWindowVisible(m_targetHwnd) || IsIconic(m_targetHwnd)) {
+        if (!TargetCurrent(false)) {
             Hide();
             return;
         }
@@ -203,8 +313,9 @@ void SnapPopupWindow::PollHover(bool enabled, bool suspended, float dpiScale, co
         m_hoverEnterMs = 0;
         return;
     }
-    const int bandW = static_cast<int>(std::lround(220.0f * std::max(1.0f, dpiScale)));
-    const int bandH = static_cast<int>(std::lround(68.0f * std::max(1.0f, dpiScale)));
+    const float targetDpi = QueryWindowDpiScale(fg, dpiScale);
+    const int bandW = static_cast<int>(std::lround(220.0f * targetDpi));
+    const int bandH = static_cast<int>(std::lround(68.0f * targetDpi));
     if (pt.x < fgRc.right - bandW || pt.x > fgRc.right + 16 || pt.y < fgRc.top - 12 || pt.y > fgRc.top + bandH) {
         m_hoverCandidateHwnd = nullptr;
         m_hoverEnterMs = 0;
@@ -214,15 +325,21 @@ void SnapPopupWindow::PollHover(bool enabled, bool suspended, float dpiScale, co
     HWND under = WindowFromPoint(pt);
     HWND top = under ? GetAncestor(under, GA_ROOT) : nullptr;
     RECT btnRc{};
-    if (top && EstimateWindowMaximizeButtonRect(top, dpiScale, btnRc) && PtInRect(&btnRc, pt)) {
-        if (m_hoverCandidateHwnd != top) {
+    if (top && top == fg && EstimateWindowMaximizeButtonRect(top, targetDpi, btnRc) && PtInRect(&btnRc, pt)) {
+        const auto proof = Launcher::CurrentWindowKey(top);
+        if (m_hoverCandidateHwnd != top || !activation_policy::Same(proof, m_hoverProof)) {
             m_hoverCandidateHwnd = top;
+            m_hoverProof = proof;
             m_hoverCandidateBtnPx = btnRc;
             m_hoverEnterMs = nowMs;
-        } else if (nowMs - m_hoverEnterMs >= 380ULL) {
-            ShowForWindow(top, m_hoverCandidateBtnPx, dpiScale, theme);
-            m_hoverCandidateHwnd = nullptr;
-            m_hoverEnterMs = 0;
+        } else {
+            // 持续追踪最新窗口位置，380ms 满时以实时 btnRc 弹出（避免期间窗口移动错位）
+            m_hoverCandidateBtnPx = btnRc;
+            if (nowMs - m_hoverEnterMs >= 380ULL) {
+                ShowForWindow(top, btnRc, targetDpi, theme);
+                m_hoverCandidateHwnd = nullptr;
+                m_hoverEnterMs = 0;
+            }
         }
     } else {
         m_hoverCandidateHwnd = nullptr;
@@ -233,7 +350,7 @@ void SnapPopupWindow::PollHover(bool enabled, bool suspended, float dpiScale, co
 int SnapPopupWindow::HitTest(float lx, float ly) const {
     for (size_t i = 0; i < m_btns.size(); ++i) {
         const auto& b = m_btns[i];
-        if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) {
+        if (lx >= b.x && lx < b.x + b.w && ly >= b.y && ly < b.y + b.h) {
             return static_cast<int>(i);
         }
     }
@@ -244,30 +361,22 @@ void SnapPopupWindow::Redraw() {
     const float s = m_dpiScale;
     const bool dark = m_theme.dark;
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
-        winrt::com_ptr<ID2D1SolidColorBrush> textB, boxB, boxStrokeB, fillB, accentB;
+        winrt::com_ptr<ID2D1SolidColorBrush> textB, boxStrokeB, accentB;
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.94f) : D2D1::ColorF(0.10f, 0.13f, 0.20f, 0.92f),
             textB.put());
-        ctx->CreateSolidColorBrush(
-            dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f),
-            boxB.put());
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f),
             boxStrokeB.put());
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(0.28f, 0.64f, 1.0f, 0.85f) : D2D1::ColorF(0.05f, 0.48f, 0.98f, 0.82f),
             accentB.put());
-        ctx->CreateSolidColorBrush(
-            dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f) : D2D1::ColorF(0.05f, 0.48f, 0.98f, 0.16f),
-            fillB.put());
-
+        LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0, 0, kPopupW * s, kPopupH * s), 14.0f * s, dark, s);
         for (size_t i = 0; i < m_btns.size(); ++i) {
             const auto& b = m_btns[i];
             const bool hov = (static_cast<int>(i) == m_hoverBtn);
             const D2D1_RECT_F rc = D2D1::RectF(b.x * s, b.y * s, (b.x + b.w) * s, (b.y + b.h) * s);
-            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, 9.0f * s, 9.0f * s);
-            ctx->FillRoundedRectangle(rr, hov ? fillB.get() : boxB.get());
-            ctx->DrawRoundedRectangle(rr, hov ? accentB.get() : boxStrokeB.get(), hov ? (1.2f * s) : (0.8f * s));
+            if (hov) LiquidGlass::DrawGlassPill(ctx, rc, 10.0f * s, true, false, {}, dark, s);
 
             // 精致微型窗口示意图
             const float mx = (b.x + 14.0f) * s;
@@ -320,6 +429,8 @@ LRESULT SnapPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
@@ -330,15 +441,62 @@ LRESULT SnapPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (m_hoverBtn != -1) {
+                m_hoverBtn = -1;
+                Redraw();
+            }
+            return 0;
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+        case WM_RBUTTONDOWN:
+            m_pressedBtn = -1;
+            if (GetCapture() == hwnd && msg != WM_CAPTURECHANGED) ReleaseCapture();
+            break;
+        case WM_DPICHANGED:
+            if (m_visible) Hide();
+            break;
+        case WM_SHOWWINDOW:
+            if (!wParam) {
+                m_pressedBtn = -1;
+                m_visible = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            break;
+        case WM_NCDESTROY:
+            m_hwnd = nullptr;
+            m_pressedBtn = -1;
+            m_visible = false;
+            break;
+        case WM_LBUTTONDOWN:
         case WM_LBUTTONUP: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             const int hit = HitTest(lx, ly);
-            HWND target = m_targetHwnd;
+            if (msg == WM_LBUTTONDOWN) {
+                m_pressedBtn = -1;
+                if (hit >= 0 && TargetCurrent(true)) {
+                    m_pressedBtn = hit;
+                    SetCapture(hwnd);
+                    if (GetCapture() != hwnd) m_pressedBtn = -1;
+                }
+                return 0;
+            }
+            const int pressed = std::exchange(m_pressedBtn, -1);
+            if (pressed < 0) return 0;
+            const HWND target = m_targetHwnd;
+            const auto proof = m_targetProof;
+            const auto popup = Launcher::CurrentWindowKey(hwnd);
+            const bool commit = pressed == hit && static_cast<size_t>(hit) < m_btns.size() &&
+                                GetCapture() == hwnd && TargetCurrent(true);
+            const int mode = commit ? m_btns[static_cast<size_t>(hit)].mode : -1;
+            const auto onSnap = m_onSnap;
             Hide();
-            if (hit >= 0 && static_cast<size_t>(hit) < m_btns.size() && target && IsWindow(target) && m_onSnap) {
-                m_onSnap(target, m_btns[static_cast<size_t>(hit)].mode);
+            if (commit && onSnap && GetForegroundWindow() == target &&
+                activation_policy::Same(popup, Launcher::CurrentWindowKey(hwnd)) &&
+                activation_policy::Same(proof, Launcher::CurrentWindowKey(target))) {
+                onSnap(target, mode);
             }
             return 0;
         }

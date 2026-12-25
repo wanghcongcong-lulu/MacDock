@@ -1,7 +1,9 @@
 #include "pch.h"
+#include <filesystem>
 
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
+#include "shell/ActivationTray.h"
 #include "shell/GameWindowLogic.h"
 
 namespace {
@@ -114,6 +116,9 @@ std::wstring AppResolver::CanonicalAppKey(const std::wstring& raw) {
     if (stem == L"clash-verge" || ContainsToken(s, L"clash-verge") || s == L"clash verge") {
         return L"clash-verge";
     }
+    if (stem == L"flclash" || ContainsToken(s, L"flclash")) {
+        return L"flclash";
+    }
     if (stem == L"gameviewer" || s == L"uu远程" || ContainsToken(s, L"netease\\gameviewer")) {
         return L"gameviewer";
     }
@@ -150,6 +155,16 @@ std::wstring AppResolver::CanonicalAppKey(const std::wstring& raw) {
         s == L"英雄联盟 (主页)" || s == L"leagueoflegends_client") {
         return L"leagueoflegends_client";
     }
+    if (stem == L"wegame" || s == L"wegame") {
+        return L"wegame";
+    }
+    if (stem == L"todesk" || s == L"todesk") {
+        return L"todesk";
+    }
+    if (stem == L"mumumultiplayer" || stem == L"mumunxmain" || stem == L"nemumultiplayer" ||
+        s == L"mumu模拟器多开器" || s == L"mumu多开器") {
+        return L"mumu_multiplayer";
+    }
     if (stem == L"codex" || ContainsToken(s, L"openai.codex")) {
         return L"codex";
     }
@@ -170,6 +185,14 @@ std::wstring AppResolver::CanonicalAppKey(const std::wstring& raw) {
     }
     if (stem == L"feishu" || stem == L"lark" || s == L"飞书") {
         return L"feishu";
+    }
+    if (stem == L"doubaowork" || s == L"豆包工作" || ContainsToken(s, L"\\doubaowork\\")) {
+        return L"doubaowork";
+    }
+    if (stem == L"doubao" || stem == L"doubaolauncher" || s == L"豆包" ||
+        (ContainsToken(s, L"\\doubao\\") && !ContainsToken(s, L"doubaolinkrouter") &&
+         !ContainsToken(s, L"doubaowork") && !ContainsToken(s, L"update"))) {
+        return L"doubao";
     }
     if (stem == L"dingtalk" || s == L"钉钉") {
         return L"dingtalk";
@@ -218,6 +241,8 @@ std::wstring AppResolver::CanonicalAppKey(const std::wstring& raw) {
     if (stem == L"mail" || s == L"邮箱" || s == L"新邮件" || ContainsToken(s, L"microsoft.windowscommunicationsapps")) {
         return L"mail";
     }
+    // AutoPlay is its own notification source, not the Settings app.
+    if (s == L"windows.systemtoast.autoplay") return L"windows_autoplay";
     if (stem == L"systemsettings" || s == L"系统设置" || s == L"设置" ||
         ContainsToken(s, L"immersivecontrolpanel") || ContainsToken(s, L"windows.systemtoast")) {
         return L"windows_settings";
@@ -355,6 +380,7 @@ bool AppResolver::ResolveDroppedItemForPin(const std::wstring& droppedPath, Dock
                     }
                 }
 
+#ifndef MACDOCK_TEST_SOURCE_ROOT
                 const std::wstring realLow = NormalizeLower(realTarget);
                 const bool preferAppsFolder =
                     !aumid.empty() &&
@@ -369,6 +395,7 @@ bool AppResolver::ResolveDroppedItemForPin(const std::wstring& droppedPath, Dock
                         outItem.target = L"shell:AppsFolder\\" + aumid;
                     }
                 }
+#endif
 
                 if (outItem.target.empty()) {
                     if (!realTarget.empty() &&
@@ -418,6 +445,12 @@ bool AppResolver::ResolveDroppedItemForPin(const std::wstring& droppedPath, Dock
 }
 
 std::wstring AppResolver::ResolveAppsFolderExePath(const std::wstring& aumid) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // This is a lexical identity fixture, not an installation check.
+    if (aumid.size() > 3 && aumid[1] == L':' && (aumid[2] == L'\\' || aumid[2] == L'/'))
+        return aumid;
+    return {};
+#else
     if (aumid.empty()) return {};
 
     // 情况 0：AUMID 本身就是带盘符的完整文件系统路径（如 shell:AppsFolder\C:\...\BaiduNetdisk.exe）
@@ -475,6 +508,7 @@ std::wstring AppResolver::ResolveAppsFolderExePath(const std::wstring& aumid) {
         }
     }
     return {};
+#endif
 }
 
 bool AppResolver::IsBrowserProxyExe(const std::wstring& pathOrName) {
@@ -556,6 +590,12 @@ std::wstring AppResolver::ExtractBrowserPwaAppId(const std::wstring& cmdLineOrAr
 
 bool AppResolver::ResolveAppsFolderLaunchInfo(const std::wstring& aumid, std::wstring& outExePath,
                                               std::wstring& outArgs, std::wstring* outIconSpec) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    outExePath.clear();
+    outArgs.clear();
+    if (outIconSpec) outIconSpec->clear();
+    return false;
+#else
     outExePath.clear();
     outArgs.clear();
     if (outIconSpec) outIconSpec->clear();
@@ -635,10 +675,16 @@ bool AppResolver::ResolveAppsFolderLaunchInfo(const std::wstring& aumid, std::ws
         outExePath = ResolveAppsFolderExePath(aumid);
     }
     return !outExePath.empty() || !outArgs.empty() || (outIconSpec && !outIconSpec->empty());
+#endif
 }
 
 bool AppResolver::ResolveAppExecAlias(const std::wstring& path, std::wstring& outAumid,
                                       std::wstring& outRealExe) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    outAumid.clear();
+    outRealExe.clear();
+    return false;
+#else
     const DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return false;
 
@@ -669,9 +715,13 @@ bool AppResolver::ResolveAppExecAlias(const std::wstring& path, std::wstring& ou
     if (parts.size() >= 2) outAumid = parts[1];
     if (parts.size() >= 3) outRealExe = parts[2];
     return !outAumid.empty() || !outRealExe.empty();
+#endif
 }
 
 std::wstring AppResolver::FriendlyNameForPath(const std::wstring& path) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return std::filesystem::path(path).stem().wstring();
+#else
     const std::wstring expanded = Str::ExpandEnv(path);
     if (expanded.empty()) return {};
 
@@ -703,6 +753,7 @@ std::wstring AppResolver::FriendlyNameForPath(const std::wstring& path) {
         g_friendlyNameCache[key] = result;
     }
     return result;
+#endif
 }
 
 ResolvedAppIdentity AppResolver::ResolveConfigTarget(const std::wstring& target,
@@ -724,6 +775,7 @@ ResolvedAppIdentity AppResolver::ResolveConfigTarget(const std::wstring& target,
         std::wstring resolvedExe;
         std::wstring resolvedArgs;
         ResolveAppsFolderLaunchInfo(rawAumid, resolvedExe, resolvedArgs);
+        id.hasEntryArguments = !resolvedArgs.empty();
         if (!resolvedExe.empty()) {
             id.exePathLower = NormalizeLower(resolvedExe);
             id.exeNameLower = FileNameLower(id.exePathLower);
@@ -755,6 +807,10 @@ ResolvedAppIdentity AppResolver::ResolveConfigTarget(const std::wstring& target,
             link) {
             auto persist = link.try_as<IPersistFile>();
             if (persist && SUCCEEDED(persist->Load(expanded.c_str(), STGM_READ))) {
+                wchar_t args[256]{};
+                // An unreadable arguments field is not proof of a generic shortcut. Preserve
+                // the original entry rather than stealing a different profile of the same executable.
+                id.hasEntryArguments = FAILED(link->GetArguments(args, ARRAYSIZE(args))) || args[0];
                 wchar_t resolved[MAX_PATH * 2]{};
                 if (SUCCEEDED(link->GetPath(resolved, ARRAYSIZE(resolved), nullptr, SLGP_RAWPATH)) &&
                     resolved[0] != L'\0') {
@@ -882,6 +938,51 @@ bool AppResolver::IsBrowserPwaAumid(const std::wstring& aumidRaw, const std::wst
     return false;
 }
 
+// These desktop programs sometimes have a generic filename. Only an exact
+// absolute image can identify them, never just the leaf name or the pin's label.
+static bool IsPathBoundProgram(const std::wstring& name) {
+    return name == L"app.exe" || name == L"client.exe" || name == L"launcher.exe" || name == L"main.exe";
+}
+
+bool AppResolver::UseDesktopPath(const std::wstring& exeLower, const std::wstring& aumidLower) {
+    const auto name = FileNameLower(exeLower);
+    return exeLower.size() > 4 && exeLower.compare(exeLower.size() - 4, 4, L".exe") == 0 &&
+           aumidLower.find(L'!') == std::wstring::npos &&
+           exeLower.find(L"\\windowsapps\\") == std::wstring::npos &&
+           (!IsGenericHostExeName(name) || (aumidLower.empty() && IsPathBoundProgram(name))) &&
+           name != L"applicationframehost.exe" &&
+           std::filesystem::path(exeLower).is_absolute();
+}
+
+bool AppResolver::DifferentInstallations(const std::wstring& left, const std::wstring& right) {
+    if (left.empty() || right.empty() || left == right) return false;
+    const auto a = FileNameLower(left);
+    if (a.empty() || a != FileNameLower(right)) return false;
+    auto normalize = [](const std::wstring& path) {
+        auto s = NormalizeLower(path);
+        std::replace(s.begin(), s.end(), L'/', L'\\');
+        if (s.rfind(L"\\\\?\\unc\\", 0) == 0) s = L"\\\\" + s.substr(8);
+        else if (s.rfind(L"\\\\?\\", 0) == 0) s.erase(0, 4);
+        return std::filesystem::path(s).lexically_normal();
+    };
+    const auto l = normalize(left), r = normalize(right);
+    if (l == r || !l.is_absolute() || !r.is_absolute() || l.extension() != L".exe") return false;
+    if (l.native().find(L"\\windowsapps\\") != std::wstring::npos &&
+        r.native().find(L"\\windowsapps\\") != std::wstring::npos) return false;
+    // 已知外层启动器与内层客户程序，仅在同一安装根目录内放行。
+    const auto child = (a == L"doubao.exe" || a == L"doubaowork.exe") ? L"app" :
+                       (a == L"windhawk.exe" ? L"ui" : L"");
+    if (*child && (l.parent_path() / child == r.parent_path() ||
+                   r.parent_path() / child == l.parent_path())) return false;
+    return true;
+}
+
+static bool ConflictsWithPin(const ResolvedAppIdentity& pinned, const std::wstring& candidate) {
+    // AppsFolder 的 exe 是查询得到的提示值，可能随客户端升级变化。
+    return _wcsnicmp(pinned.targetPath.c_str(), L"shell:AppsFolder\\", 17) != 0 &&
+           AppResolver::DifferentInstallations(pinned.exePathLower, candidate);
+}
+
 bool AppResolver::Matches(const ResolvedAppIdentity& pinned, const std::wstring& winExeRaw,
                           const std::wstring& winAumidRaw, const std::wstring& winDisplayName) {
     const std::wstring winExeLower = NormalizeLower(winExeRaw);
@@ -908,6 +1009,15 @@ bool AppResolver::Matches(const ResolvedAppIdentity& pinned, const std::wstring&
             return pinned.aumidLower == winAumidLower;
         }
         return false;
+    }
+
+    if (ConflictsWithPin(pinned, winExeLower)) return false;
+
+    // Package!Entry is stronger than a family alias or shared executable. A
+    // single package can publish multiple launch targets (e.g. Mail/Calendar).
+    if (pinned.aumidLower.find(L'!') != std::wstring::npos &&
+        winAumidLower.find(L'!') != std::wstring::npos) {
+        return pinned.aumidLower == winAumidLower;
     }
 
     // 精确完整 AUMID 优先命中（例如用户手动改了固定图标名称，但底层 AUMID 100% 一致时绝不产生重复运行图标）
@@ -955,7 +1065,9 @@ bool AppResolver::Matches(const ResolvedAppIdentity& pinned, const std::wstring&
     if (!pinned.canonicalKey.empty()) {
         if (!winExeLower.empty() && CanonicalAppKey(winExeLower) == pinned.canonicalKey) return true;
         if (!winAumidLower.empty() && CanonicalAppKey(winAumidLower) == pinned.canonicalKey) return true;
-        if (!winDisplayName.empty() && CanonicalAppKey(winDisplayName) == pinned.canonicalKey) return true;
+        // A document title must not override an unrelated executable.
+        if (winExeLower.empty() && winAumidLower.empty() && !winDisplayName.empty() &&
+            CanonicalAppKey(winDisplayName) == pinned.canonicalKey) return true;
     }
     if (pinned.exePathLower.empty() && pinned.aumidLower.empty() &&
         !pinned.displayName.empty() && !winDisplayName.empty() &&
@@ -965,13 +1077,60 @@ bool AppResolver::Matches(const ResolvedAppIdentity& pinned, const std::wstring&
     return false;
 }
 
+bool AppResolver::MatchesActivationTarget(const ResolvedAppIdentity& pinned, const std::wstring& winExe,
+                                          const std::wstring& winAumid) {
+    if (winExe.empty() && winAumid.empty()) return false;
+    if (IsPathBoundProgram(pinned.exeNameLower) && pinned.aumidLower.empty()) {
+        // Do not recognize a script, package or profile by its host process.
+        return !pinned.hasEntryArguments && winAumid.find(L'!') == std::wstring::npos &&
+               !IsBrowserPwaAumid(winAumid, winExe) &&
+               activation_tray::CompatibleImage(pinned.exePathLower, winExe);
+    }
+    if (!Matches(pinned, winExe, winAumid)) return false;
+    // Keep the broader grouping rules (including legacy Weixin / WeChat
+    // names) for display. An explicit desktop executable has stronger
+    // evidence than an alias, even when a custom label is e.g. "QQ".
+    // If an original shortcut could not be resolved, its label must not
+    // authorize an unrelated window. An exact registered entry still can.
+    if (!pinned.targetPath.empty() && pinned.exePathLower.empty())
+        return !pinned.aumidLower.empty() && pinned.aumidLower == NormalizeLower(winAumid);
+    if (!UseDesktopPath(pinned.exePathLower, pinned.aumidLower)) {
+        // Grouping by label is still useful for display, but not proof of a
+        // package, interpreter, relative-path target or registered entry.
+        if (!pinned.aumidLower.empty() && pinned.aumidLower == NormalizeLower(winAumid)) return true;
+        return !IsGenericHostExeName(pinned.exeNameLower) &&
+               pinned.aumidLower.find(L'!') == std::wstring::npos &&
+               activation_tray::CompatibleImage(pinned.exePathLower, winExe);
+    }
+    if (activation_tray::CompatibleImage(pinned.exePathLower, winExe)) return true;
+    const auto image = NormalizeLower(winExe);
+    const auto name = FileNameLower(image);
+    if (activation_tray::IsChatImage(pinned.exeNameLower) || activation_tray::IsChatImage(name))
+        return false;
+    // Permit the actual registered target (including a PWA's host) when
+    // the desktop exe supplied by AppsFolder has changed after an update.
+    if (!pinned.aumidLower.empty() && pinned.aumidLower == NormalizeLower(winAumid) &&
+        (IsBrowserProxyExe(pinned.exeNameLower) ||
+         IsBrowserPwaAumid(pinned.aumidLower, pinned.exeNameLower) ||
+         _wcsnicmp(pinned.targetPath.c_str(), L"shell:AppsFolder\\", 17) == 0)) return true;
+    if (!std::filesystem::path(image).is_absolute() || pinned.exeNameLower == name ||
+        activation_tray::ImageFamily(pinned.exeNameLower) || activation_tray::ImageFamily(name)) return false;
+    // Legacy desktop aliases only when both executables, not a label or
+    // arbitrary shortcut name, belong to that known family.
+    const auto family = CanonicalAppKey(pinned.exePathLower);
+    return !family.empty() && family == CanonicalAppKey(image);
+}
+
 bool AppResolver::MatchesTrayApp(const ResolvedAppIdentity& pinned, const std::wstring& trayExePath,
                                  const std::wstring& trayAppName, const std::wstring& trayPinKey) {
     if (IsBrowserProxyExe(pinned.exeNameLower) || IsBrowserPwaAumid(pinned.aumidLower, pinned.exeNameLower)) {
         return false;
     }
     const std::wstring trayExeLower = NormalizeLower(trayExePath);
+    if (ConflictsWithPin(pinned, trayExeLower)) return false;
     const std::wstring trayKeyLower = NormalizeLower(trayPinKey);
+    if (!pinned.targetPath.empty() && pinned.exePathLower.empty())
+        return !pinned.aumidLower.empty() && pinned.aumidLower == trayKeyLower;
     const std::wstring trayCanon =
         !trayExeLower.empty() ? CanonicalAppKey(trayExeLower)
                               : (!trayKeyLower.empty() ? CanonicalAppKey(trayKeyLower)
@@ -979,9 +1138,12 @@ bool AppResolver::MatchesTrayApp(const ResolvedAppIdentity& pinned, const std::w
     if (!pinned.canonicalKey.empty() && !trayCanon.empty() && pinned.canonicalKey != trayCanon) {
         return false;
     }
-    if (!trayExeLower.empty() && Matches(pinned, trayExeLower, L"", trayAppName)) {
+    if (!trayExeLower.empty() && MatchesActivationTarget(pinned, trayExeLower, L"")) {
         return true;
     }
+    // Matching families already matched above. A stale tray name or pin key
+    // cannot substitute a different program when both paths are available.
+    if (!trayExeLower.empty() && !pinned.exePathLower.empty()) return false;
     if (!trayKeyLower.empty()) {
         // 仅允许精确键相等或带多开实例后缀 (#hwnd) 前缀相等，严禁任意子串 find（根治 "qq" 误命中 "qqmusic"！）
         std::wstring basePinKey = trayKeyLower;
@@ -1006,6 +1168,7 @@ bool AppResolver::MatchesNotificationApp(const ResolvedAppIdentity& pinned,
                                          const std::wstring& notifAppName,
                                          const std::wstring& notifAppId) {
     const std::wstring idLower = NormalizeLower(notifAppId);
+    if (ConflictsWithPin(pinned, idLower)) return false;
     const std::wstring notifCanon =
         !idLower.empty() ? CanonicalAppKey(idLower) : CanonicalAppKey(notifAppName);
     if (!pinned.canonicalKey.empty() && !notifCanon.empty() && pinned.canonicalKey != notifCanon) {

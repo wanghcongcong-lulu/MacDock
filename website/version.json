@@ -1,23 +1,28 @@
 {
-    "version":  "4.0.2",
-    "tag_name":  "v4.0.2",
-    "published_at":  "2026-12-05T20:12:40+08:00",
+    "version":  "4.3.1",
+    "tag_name":  "v4.3.1",
+    "published_at":  "2026-12-24T14:08:58+08:00",
     "html_url":  "https://macdock-win.pages.dev/#download",
-    "quark_url":  "https://pan.quark.cn/s/5cda6f6ae11d",
+    "quark_url":  "https://pan.quark.cn/s/0ad379d5001c",
     "quark_code":  "",
     "quark_token":  "",
-    "baidu_url":  "https://pan.baidu.com/s/17rabgHIWMRt87PayMdm5WA?pwd=985q",
-    "baidu_code":  "985q",
+    "baidu_url":  "https://pan.baidu.com/s/1L8-0u0ly9YJyd0B-lbi1iA?pwd=6yhe",
+    "baidu_code":  "6yhe",
+    "linux_version":  "4.1.0",
+    "linux_quark_url":  "https://pan.quark.cn/s/3a7f7feee5af",
+    "linux_baidu_url":  "https://pan.baidu.com/s/1mpPsZjQTjxiyIziqaCB8iQ?pwd=sh4q",
+    "linux_baidu_code":  "sh4q",
     "compat_rules_url":  "https://macdock-win.pages.dev/compat_rules.json",
-    "download_url":  "https://macdock-win.pages.dev/downloads/MacDock-Setup-4.0.2-x64.exe",
-    "setupSizeBytes":  21136384,
-    "sha256_setup":  "3450DD1418D519EAB4556F941557381731E2C4E8BAD44DEDB5251D3703365760",
-    "notes":  "MacDock v4.0.2 正式更新：1) 原生拖拽直固与快捷方式自动脱敏；2) 自宿主防砖守护机制 (`--watchdog`) 与崩溃现场收集；3) 外置热更新兼容规则引擎 (`compat_rules.json`)；4) 笔记本独显 `D3` 休眠保护、三级节流与大面板显存用完即焚；5) 全系 `/guard:cf` 安全加固、免 UAC 极简 Apple 安装向导与包内精简。",
+    "releases_url":  "https://macdock-win.pages.dev/releases.json",
+    "download_url":  "https://macdock-win.pages.dev/downloads/MacDock-Setup-4.3.1-x64.exe",
+    "setupSizeBytes":  23157760,
+    "sha256_setup":  "A2E9F495F7517371A8CCBD2A3B89CEDA46321E3EA0A6D3370BC5B7AF9940A2FF",
+    "notes":  "MacDock v4.3.1 正式更新：1) 设置搜索可直达任务栏、邮件、镜像和更新日志等选项。修正恢复默认设置的跳转位置；2) 设置页集中显示方案预览、搜索和前进后退按钮。可用 Ctrl+F、方向键、回车、Alt+方向键和 Ctrl+Tab 操作；3) 修复从“仅副屏幕”切回“所有屏幕”时偶发的重复预留问题。混合缩放跨屏时先释放旧位置，再申请新的工作区；4) 低分辨率、负坐标屏幕和工作区变化时重新安排面板。通知中心与横幅独立缩放，减少对程序坞的遮挡。",
     "assets":  [
                    {
-                       "name":  "MacDock-Setup-4.0.2-x64.exe",
-                       "size":  21136384,
-                       "browser_download_url":  "https://macdock-win.pages.dev/downloads/MacDock-Setup-4.0.2-x64.exe"
+                       "name":  "MacDock-Setup-4.3.1-x64.exe",
+                       "size":  23157760,
+                       "browser_download_url":  "https://macdock-win.pages.dev/downloads/MacDock-Setup-4.3.1-x64.exe"
                    }
                ]
 }

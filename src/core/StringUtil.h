@@ -136,10 +136,15 @@ inline std::wstring InstalledAppDir() {
 
 // 统一查找随安装包/便携包分发的相对资源路径（如 L"wallpapers"、L"tools\\MirrorDock\\mirror_dock.exe"）
 inline std::wstring ResolveBundledPath(std::wstring_view relSubPath) {
+    const std::filesystem::path rel(relSubPath);
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // 临时目录中的测试只能使用本次源码的资源，不能命中本机其他版本的安装目录。
+    const std::filesystem::path source(MACDOCK_TEST_SOURCE_ROOT);
+    const std::filesystem::path roots[] = {source / L"res", source};
+#else
     wchar_t exeBuf[MAX_PATH * 2]{};
     GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
     const std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
-    const std::filesystem::path rel(relSubPath);
 
     std::vector<std::filesystem::path> roots = {
         exeDir,
@@ -164,6 +169,7 @@ inline std::wstring ResolveBundledPath(std::wstring_view relSubPath) {
     roots.emplace_back(L"D:\\MacDock");
     roots.emplace_back(L"C:\\MacDock");
 
+#endif
     for (const auto& r : roots) {
         if (r.empty()) continue;
         std::error_code ec;

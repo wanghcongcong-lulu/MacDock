@@ -90,8 +90,7 @@ UserAccountProfile UserProfile::LoadCurrentUser() {
     profile.avatarPath = FindUserAvatarPath(sid);
     if (!profile.avatarPath.empty()) {
         profile.avatarBitmap = IconExtractor::ExtractFileImage(profile.avatarPath, 192);
-        LOG(L"UserProfile: loaded avatar %s (%dx%d)", profile.avatarPath.c_str(),
-            profile.avatarBitmap.width, profile.avatarBitmap.height);
+        LOG(L"UserProfile: loaded avatar (%dx%d)", profile.avatarBitmap.width, profile.avatarBitmap.height);
     }
     return profile;
 }

@@ -7,20 +7,55 @@
 #include <unordered_set>
 #include <vector>
 
+struct StageStripCluster {
+    std::wstring primaryKey;
+    std::vector<std::wstring> memberKeys;
+};
+
 // 纯逻辑状态机（无 UI/WinRT 依赖，便于单元测试）：
-// 管理台前调度当前舞台应用集合、分组切换、新开窗口宽限防误收起与 Shift+点击多应用同屏合并（支持跨切换记忆多应用工作组）。
+// 管理台前调度当前舞台应用集合、分组切换、新开窗口宽限防误收起、伴生进程（如 MathType）同台免收起、
+// 点击桌面空白处多窗口自动编组收纳与 Shift+点击多应用同屏合并（支持跨切换记忆多应用工作组）。
 struct StageSelectionLogic {
     std::vector<std::wstring> activeKeys;
     std::vector<std::wstring> recentOrder;
     std::vector<std::vector<std::wstring>> savedGroups;
+    std::vector<std::wstring> lastStashedGroup;
+    std::unordered_set<std::wstring> transientCompanions;
+    // P0-7：伴生窗绑定所属宿主键（companionKey -> hostKey），切向第 3 应用后自动解绑防止伴生窗隐身失踪
+    std::unordered_map<std::wstring, std::wstring> companionHostMap;
     std::unordered_map<std::wstring, uint64_t> firstSeenTickMs;
     bool hasInitializedBaseline = false;
+    bool desktopRevealed = false;
 
     static constexpr uint64_t kNewWindowGraceMs = 1200ULL;
 
     void ResetTracking() {
         firstSeenTickMs.clear();
+        transientCompanions.clear();
+        companionHostMap.clear();
+        lastStashedGroup.clear();
         hasInitializedBaseline = false;
+        desktopRevealed = false;
+    }
+
+    void ReconcileCompanions() {
+        for (auto it = companionHostMap.begin(); it != companionHostMap.end();) {
+            if (!IsActive(it->second)) {
+                transientCompanions.erase(it->first);
+                it = companionHostMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // 兜底：任何处于非活跃态的键绝不允许滞留在 transientCompanions 中（防止既不在活跃组也不在左栏）
+        for (auto it = transientCompanions.begin(); it != transientCompanions.end();) {
+            if (!IsActive(*it)) {
+                companionHostMap.erase(*it);
+                it = transientCompanions.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     // 判定新打开窗口是否仍处于激活宽限期（BUG 2 防线：刚打开的应用在获得前台焦点前绝不可被自动最小化收回！）
@@ -40,23 +75,40 @@ struct StageSelectionLogic {
         savedGroups.erase(std::remove_if(savedGroups.begin(), savedGroups.end(),
                                          [](const std::vector<std::wstring>& g) { return g.size() < 2; }),
                           savedGroups.end());
+        lastStashedGroup.erase(std::remove_if(lastStashedGroup.begin(), lastStashedGroup.end(),
+                                              [&](const std::wstring& k) { return alive.count(k) == 0; }),
+                               lastStashedGroup.end());
     }
 
-    void RememberCurrentActiveGroup() {
-        if (activeKeys.size() < 2) return;
+    void RememberGroupKeys(const std::vector<std::wstring>& groupKeys) {
+        std::vector<std::wstring> realKeys;
+        realKeys.reserve(groupKeys.size());
+        for (const auto& k : groupKeys) {
+            if (!k.empty() && transientCompanions.count(k) == 0 &&
+                std::find(realKeys.begin(), realKeys.end(), k) == realKeys.end()) {
+                realKeys.push_back(k);
+            }
+        }
+        if (realKeys.size() < 2) return;
         for (auto& g : savedGroups) {
             g.erase(std::remove_if(g.begin(), g.end(),
-                                   [&](const std::wstring& k) { return IsActive(k); }),
+                                   [&](const std::wstring& k) {
+                                       return std::find(realKeys.begin(), realKeys.end(), k) != realKeys.end();
+                                   }),
                     g.end());
         }
         savedGroups.erase(std::remove_if(savedGroups.begin(), savedGroups.end(),
                                          [](const std::vector<std::wstring>& g) { return g.size() < 2; }),
                           savedGroups.end());
-        savedGroups.push_back(activeKeys);
+        savedGroups.push_back(std::move(realKeys));
+    }
+
+    void RememberCurrentActiveGroup() {
+        RememberGroupKeys(activeKeys);
     }
 
     void SyncRunningKeys(const std::vector<std::wstring>& runningKeys, const std::wstring& foregroundKey,
-                         uint64_t nowMs = 0) {
+                         uint64_t nowMs = 0, bool foregroundIsCompanion = false) {
         std::unordered_set<std::wstring> alive(runningKeys.begin(), runningKeys.end());
 
         activeKeys.erase(std::remove_if(activeKeys.begin(), activeKeys.end(),
@@ -65,6 +117,22 @@ struct StageSelectionLogic {
         recentOrder.erase(std::remove_if(recentOrder.begin(), recentOrder.end(),
                                          [&](const std::wstring& k) { return alive.count(k) == 0; }),
                           recentOrder.end());
+        for (auto it = transientCompanions.begin(); it != transientCompanions.end();) {
+            if (alive.count(*it) == 0) {
+                companionHostMap.erase(*it);
+                it = transientCompanions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = companionHostMap.begin(); it != companionHostMap.end();) {
+            if (alive.count(it->first) == 0 || alive.count(it->second) == 0) {
+                transientCompanions.erase(it->first);
+                it = companionHostMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
         for (auto it = firstSeenTickMs.begin(); it != firstSeenTickMs.end();) {
             if (alive.count(it->first) == 0) it = firstSeenTickMs.erase(it);
             else ++it;
@@ -84,21 +152,76 @@ struct StageSelectionLogic {
 
         if (!foregroundKey.empty() && alive.count(foregroundKey) > 0) {
             firstSeenTickMs.erase(foregroundKey);
-            if (!IsActive(foregroundKey)) {
+            desktopRevealed = false;
+            // Item 1 & P0-7：OLE 嵌入编辑 / 关联伴生进程绑定当前活跃宿主键，切走宿主后自动解绑不隐身
+            if (foregroundIsCompanion && !activeKeys.empty()) {
+                std::wstring hostKey;
+                for (const auto& ak : activeKeys) {
+                    if (transientCompanions.count(ak) == 0) {
+                        hostKey = ak;
+                        break;
+                    }
+                }
+                if (hostKey.empty()) hostKey = activeKeys.front();
+                transientCompanions.insert(foregroundKey);
+                companionHostMap[foregroundKey] = hostKey;
+                if (!IsActive(foregroundKey)) {
+                    activeKeys.push_back(foregroundKey);
+                }
+            } else if (!IsActive(foregroundKey)) {
                 ActivateGroup(foregroundKey, false);
             }
-        } else if (activeKeys.empty() && !recentOrder.empty()) {
+        } else if (!desktopRevealed && activeKeys.empty() && !recentOrder.empty()) {
             ActivateGroup(recentOrder.front(), false);
         }
+        ReconcileCompanions();
+    }
+
+    // Item 13：点击桌面空白处时，将当前桌面上同时可见的应用窗口自动编组并整组收纳至左侧台前调度条
+    bool StashVisibleToDesktopGroup(const std::vector<std::wstring>& visibleOnDesktopKeys) {
+        std::vector<std::wstring> clean;
+        for (const auto& k : visibleOnDesktopKeys) {
+            if (!k.empty() && std::find(clean.begin(), clean.end(), k) == clean.end()) {
+                clean.push_back(k);
+            }
+        }
+        if (clean.empty()) return false;
+        if (clean.size() >= 2) {
+            RememberGroupKeys(clean);
+        }
+        lastStashedGroup = clean;
+        for (auto it = clean.rbegin(); it != clean.rend(); ++it) {
+            recentOrder.erase(std::remove(recentOrder.begin(), recentOrder.end(), *it), recentOrder.end());
+            recentOrder.insert(recentOrder.begin(), *it);
+        }
+        activeKeys.clear();
+        transientCompanions.clear();
+        companionHostMap.clear();
+        desktopRevealed = true;
+        return true;
+    }
+
+    bool RestoreLastStashedDesktopGroup() {
+        if (!desktopRevealed || lastStashedGroup.empty()) return false;
+        desktopRevealed = false;
+        activeKeys = lastStashedGroup;
+        for (auto it = lastStashedGroup.rbegin(); it != lastStashedGroup.rend(); ++it) {
+            recentOrder.erase(std::remove(recentOrder.begin(), recentOrder.end(), *it), recentOrder.end());
+            recentOrder.insert(recentOrder.begin(), *it);
+        }
+        return true;
     }
 
     void ActivateGroup(const std::wstring& targetKey, bool merge) {
         if (targetKey.empty()) return;
+        desktopRevealed = false;
+        transientCompanions.erase(targetKey);
+        companionHostMap.erase(targetKey);
         if (merge) {
             if (!IsActive(targetKey)) activeKeys.push_back(targetKey);
             RememberCurrentActiveGroup();
         } else {
-            // UX-08：若目标应用属于用户通过 Shift+点击创建的记忆工作组，切回时整组一起回到舞台而不打散！
+            // UX-08 & Item 13：若目标应用属于用户通过 Shift+点击或点击桌面空白处编组的记忆工作组，切回时整组一起恢复到舞台！
             activeKeys.clear();
             bool restoredGroup = false;
             for (const auto& g : savedGroups) {
@@ -111,6 +234,7 @@ struct StageSelectionLogic {
             if (!restoredGroup) {
                 activeKeys.push_back(targetKey);
             }
+            ReconcileCompanions();
         }
         recentOrder.erase(std::remove(recentOrder.begin(), recentOrder.end(), targetKey), recentOrder.end());
         recentOrder.insert(recentOrder.begin(), targetKey);
@@ -134,10 +258,59 @@ struct StageSelectionLogic {
         std::vector<std::wstring> out;
         const int limit = std::clamp(maxGroups, 1, 8);
         for (const auto& k : recentOrder) {
-            if (!IsActive(k)) {
+            if (!IsActive(k) && transientCompanions.count(k) == 0) {
                 out.push_back(k);
                 if (static_cast<int>(out.size()) >= limit) break;
             }
+        }
+        return out;
+    }
+
+    // Item 13：将同属一个 savedGroups 的非活跃应用聚合为单张分组缩略卡片
+    std::vector<StageStripCluster> InactiveGroupClusters(int maxGroups) const {
+        std::vector<StageStripCluster> out;
+        const int limit = std::clamp(maxGroups, 1, 8);
+        std::unordered_set<std::wstring> emitted;
+        for (const auto& k : recentOrder) {
+            if (IsActive(k) || transientCompanions.count(k) > 0 || emitted.count(k) > 0) continue;
+
+            StageStripCluster cluster;
+            cluster.primaryKey = k;
+            bool matchedSaved = false;
+            for (const auto& g : savedGroups) {
+                if (std::find(g.begin(), g.end(), k) == g.end()) continue;
+                bool allInactive = true;
+                for (const auto& mk : g) {
+                    if (IsActive(mk)) {
+                        allInactive = false;
+                        break;
+                    }
+                }
+                if (!allInactive) continue;
+                cluster.memberKeys.push_back(k);
+                emitted.insert(k);
+                for (const auto& rk : recentOrder) {
+                    if (rk != k && std::find(g.begin(), g.end(), rk) != g.end() && !IsActive(rk) &&
+                        emitted.count(rk) == 0) {
+                        cluster.memberKeys.push_back(rk);
+                        emitted.insert(rk);
+                    }
+                }
+                for (const auto& mk : g) {
+                    if (!IsActive(mk) && emitted.count(mk) == 0) {
+                        cluster.memberKeys.push_back(mk);
+                        emitted.insert(mk);
+                    }
+                }
+                matchedSaved = true;
+                break;
+            }
+            if (!matchedSaved) {
+                cluster.memberKeys.push_back(k);
+                emitted.insert(k);
+            }
+            out.push_back(std::move(cluster));
+            if (static_cast<int>(out.size()) >= limit) break;
         }
         return out;
     }

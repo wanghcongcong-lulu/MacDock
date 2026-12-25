@@ -28,13 +28,15 @@ public:
 
     void Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx, MediaSession& media,
                     Callbacks callbacks);
-    void Show(int anchorScreenX, int anchorScreenY, const Theme& theme, float dpiScale, int sideMode = 0);
+    void Show(int anchorScreenX, int anchorScreenY, const Theme& theme, float dpiScale, int sideMode = 0,
+              HMONITOR owner = nullptr);
     void Hide();
     void ApplyTheme(const Theme& theme);
 
     bool IsVisible() const { return m_visible; }
     bool IsPointerOver() const {
         if (!m_visible || !m_hwnd) return false;
+        if (m_draggingVol) return true;
         POINT pt{};
         RECT rc{};
         if (GetCursorPos(&pt) && GetWindowRect(m_hwnd, &rc)) {
@@ -58,8 +60,9 @@ private:
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     HitId HitTest(float lx, float ly) const;
-    void UpdateVolumeFromX(float lx);
+    void UpdateVolumeFromX(float lx, bool forceCommit = false);
     void CycleNextAudioOutputDevice();
+    void CancelPress();
     void Redraw();
 
     HWND m_hwnd = nullptr;
@@ -72,13 +75,19 @@ private:
     winrt::com_ptr<IDWriteTextFormat> m_lyricActiveFmt;
     winrt::com_ptr<IDWriteTextFormat> m_lyricNextFmt;
     winrt::com_ptr<IDWriteTextFormat> m_smallFmt;
+    winrt::com_ptr<ID2D1Bitmap1> m_cachedArtBmp;
+    uint64_t m_cachedArtHash = 0;
+    uint32_t m_cachedArtRevision = 0;
 
     Theme m_theme{};
     float m_dpiScale = 1.0f;
     bool m_visible = false;
     bool m_pointerOver = false;
     HitId m_hoverId = HitId::None;
+    HitId m_pressedId = HitId::None;
+    uint64_t m_placement = 0;
     bool m_draggingVol = false;
+    ULONGLONG m_lastVolWriteMs = 0;
 
     MediaSnapshot m_snap{};
     float m_volume = 0.6f;

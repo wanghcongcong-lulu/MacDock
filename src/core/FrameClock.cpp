@@ -41,6 +41,7 @@ int QueryMaxActiveDisplayRefreshHz() {
 FrameClock::~FrameClock() {
     SetHighRefreshBoost(false);
     SetLegacyTimerPeriod(false);
+    if (m_dcompMod) FreeLibrary(m_dcompMod);
     if (m_highResTimer) {
         CloseHandle(m_highResTimer);
         m_highResTimer = nullptr;
@@ -52,15 +53,27 @@ FrameClock::~FrameClock() {
 }
 
 void FrameClock::Initialize() {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // QPC only in LayoutTests. No monitor or global timer/boost changes.
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    m_invFrequency = 1.0 / static_cast<double>(frequency.QuadPart);
+    m_targetRefreshHz = 120;
+#else
+    if (m_invFrequency > 0.0) {
+        RefreshDisplayHzIfNeeded(Now(), true);
+        return;
+    }
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
     m_invFrequency = 1.0 / static_cast<double>(freq.QuadPart);
 
-    if (HMODULE dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    m_dcompMod = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (m_dcompMod) {
         m_waitForClock = reinterpret_cast<WaitForClockFn>(
-            reinterpret_cast<void*>(GetProcAddress(dcomp, "DCompositionWaitForCompositorClock")));
+            reinterpret_cast<void*>(GetProcAddress(m_dcompMod, "DCompositionWaitForCompositorClock")));
         m_boostClock = reinterpret_cast<BoostClockFn>(
-            reinterpret_cast<void*>(GetProcAddress(dcomp, "DCompositionBoostCompositorClock")));
+            reinterpret_cast<void*>(GetProcAddress(m_dcompMod, "DCompositionBoostCompositorClock")));
     }
 
     m_highResTimer =
@@ -83,6 +96,7 @@ void FrameClock::Initialize() {
     LOG(L"FrameClock: %s (highRefreshBoost=%d, targetHz=%d, highResTimer=%d)",
         m_waitForClock ? L"DCompositionWaitForCompositorClock" : L"DwmFlush", m_boostClock ? 1 : 0,
         m_targetRefreshHz, m_isHighResTimer ? 1 : 0);
+#endif
 }
 
 void FrameClock::SetLegacyTimerPeriod(bool active) {
@@ -172,8 +186,11 @@ FrameClock::WaitResult FrameClock::WaitForNextFrame() {
                 const DWORD probeRes = m_waitForClock(0, nullptr, 20);
                 const double probeEnd = Now();
                 const double probeMs = (probeEnd - startSec) * 1000.0;
-                if (probeRes == WAIT_OBJECT_0 && probeMs >= 0.4 && probeMs <= 20.0) {
+                const double expectedPeriodMs = 1000.0 / static_cast<double>(std::max(50, m_targetRefreshHz));
+                const double minValidProbeMs = std::max(1.5, expectedPeriodMs * 0.45);
+                if (probeRes == WAIT_OBJECT_0 && probeMs >= minValidProbeMs && probeMs <= 20.0) {
                     m_timerPacingActive = false;
+                    m_loggedTimerPacingOnce = false;
                     m_consecutiveClockTimeouts = 0;
                     m_fastSpinStreak = 0;
                     m_slowDwmFlushStreak = 0;
@@ -252,25 +269,50 @@ FrameClock::WaitResult FrameClock::WaitForNextFrame() {
         return out;
     }
 
-    // Windows 10 回退路径：先走 DwmFlush，若检测到虚拟屏 DwmFlush 异常阻塞 (>22ms)，同样无缝切换高精度锁频！
+    // Windows 10 回退路径：先走 DwmFlush，若检测到异常阻塞 (>22ms) 或 0ms 失控空转 (<0.35ms / 帧距 <1.5ms)，
+    // 立即无缝切换高精度内核定时器锁频（Item 19：根治 Win10 下 DwmFlush 空转锁死 UI 线程！）。
     out.usedFallback = true;
     const HRESULT hr = DwmFlush();
     const double endSec = Now();
     const double flushMs = (endSec - startSec) * 1000.0;
+    const double frameIntervalMs =
+        (m_lastClockReturnSec > 0.0) ? ((endSec - m_lastClockReturnSec) * 1000.0) : 100.0;
+    m_lastClockReturnSec = endSec;
+
     if (FAILED(hr) || flushMs > 22.0) {
         ++m_slowDwmFlushStreak;
+        m_fastSpinStreak = 0;
         if (FAILED(hr) || frame_clock_logic::ShouldSwitchToTimerPacingFromSlowDwmFlush(m_slowDwmFlushStreak)) {
             m_timerPacingActive = true;
             m_timerPacingSinceSec = endSec;
             RefreshDisplayHzIfNeeded(endSec, true);
             if (!m_loggedTimerPacingOnce) {
                 m_loggedTimerPacingOnce = true;
-                LOG(L"FrameClock: DwmFlush slow/failed (hr=0x%08X, %.1fms), switching to HighResTimer @ %d Hz",
+                LOG(L"FrameClock: Win10 DwmFlush slow/failed (hr=0x%08X, %.1fms), switching to HighResTimer @ %d Hz",
                     static_cast<unsigned>(hr), flushMs, m_targetRefreshHz);
             }
+            out.usedTimerPacing = true;
+            WaitHighResTimer(endSec);
+        }
+    } else if (frame_clock_logic::IsCompositorClockFastSpin(flushMs, frameIntervalMs)) {
+        m_slowDwmFlushStreak = 0;
+        ++m_fastSpinStreak;
+        if (m_fastSpinStreak >= frame_clock_logic::kClockFastSpinThreshold) {
+            m_timerPacingActive = true;
+            m_timerPacingSinceSec = endSec;
+            RefreshDisplayHzIfNeeded(endSec, true);
+            if (!m_loggedTimerPacingOnce) {
+                m_loggedTimerPacingOnce = true;
+                LOG(L"FrameClock: Win10 DwmFlush fast-spin (%.2fms, interval=%.2fms, streak=%d), "
+                    L"switching to HighResTimer @ %d Hz",
+                    flushMs, frameIntervalMs, m_fastSpinStreak, m_targetRefreshHz);
+            }
+            out.usedTimerPacing = true;
+            WaitHighResTimer(endSec);
         }
     } else {
         m_slowDwmFlushStreak = 0;
+        m_fastSpinStreak = 0;
     }
     return out;
 }

@@ -21,7 +21,10 @@ struct TextEditState {
     float scrollY = 0.0f;   // 多行垂直滚动像素偏移
     std::wstring imeComp;   // 中文 IME 预编辑拼音串
 
+    wchar_t pendingHigh = 0;
+
     void ResetToEnd(size_t textLen) {
+        pendingHigh = 0;
         caret = textLen;
         anchor = textLen;
         imeComp.clear();
@@ -59,6 +62,7 @@ inline size_t StepForwardIndex(const std::wstring& s, size_t idx) {
 }
 
 inline void MoveLeft(const std::wstring& s, TextEditState& st, bool extendSel) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     if (!extendSel && st.HasSelection()) {
         st.caret = st.SelStart();
@@ -70,6 +74,7 @@ inline void MoveLeft(const std::wstring& s, TextEditState& st, bool extendSel) {
 }
 
 inline void MoveRight(const std::wstring& s, TextEditState& st, bool extendSel) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     if (!extendSel && st.HasSelection()) {
         st.caret = st.SelEnd();
@@ -81,6 +86,7 @@ inline void MoveRight(const std::wstring& s, TextEditState& st, bool extendSel) 
 }
 
 inline void MoveHome(const std::wstring& s, TextEditState& st, bool extendSel, bool multiline = false) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     size_t pos = 0;
     if (multiline && st.caret > 0) {
@@ -92,6 +98,7 @@ inline void MoveHome(const std::wstring& s, TextEditState& st, bool extendSel, b
 }
 
 inline void MoveEnd(const std::wstring& s, TextEditState& st, bool extendSel, bool multiline = false) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     size_t pos = s.size();
     if (multiline) {
@@ -114,6 +121,7 @@ inline std::wstring GetSelectedText(const std::wstring& s, const TextEditState& 
 }
 
 inline bool DeleteSelection(std::wstring& s, TextEditState& st) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     if (!st.HasSelection()) return false;
     const size_t a = st.SelStart();
@@ -125,22 +133,33 @@ inline bool DeleteSelection(std::wstring& s, TextEditState& st) {
 }
 
 inline bool InsertText(std::wstring& s, TextEditState& st, const std::wstring& insert, size_t maxLen) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
-    const bool deleted = DeleteSelection(s, st);
-    if (insert.empty() || s.size() >= maxLen) return deleted;
-    const size_t avail = maxLen - s.size();
-    std::wstring piece = (insert.size() > avail) ? insert.substr(0, avail) : insert;
-    if (!piece.empty() && IsHighSurrogate(piece.back()) && piece.size() == avail) {
-        piece.pop_back();
-    }
-    if (piece.empty()) return deleted;
-    s.insert(st.caret, piece);
-    st.caret += piece.size();
+    const size_t start = st.SelStart();
+    const size_t selected = st.SelEnd() - start;
+    const size_t kept = s.size() - selected;
+    if (insert.empty() || kept >= maxLen) return false;
+    const size_t avail = maxLen - kept;
+    size_t count = std::min(insert.size(), avail);
+    if (IsHighSurrogate(insert[count - 1])) --count;
+    if (!count) return false;
+    s.replace(start, selected, insert, 0, count);
+    st.caret = start + count;
     st.anchor = st.caret;
     return true;
 }
 
+// 合并 WM_CHAR 的两个代理单元后再替换选区、更新索引或保存便签。
+inline bool InsertChar(std::wstring& text, TextEditState& st, wchar_t ch, size_t maxLen) {
+    const wchar_t high = st.pendingHigh;
+    st.pendingHigh = 0;
+    if (IsHighSurrogate(ch)) { st.pendingHigh = ch; return false; }
+    if (IsLowSurrogate(ch)) return high && InsertText(text, st, std::wstring{high, ch}, maxLen);
+    return InsertText(text, st, std::wstring(1, ch), maxLen);
+}
+
 inline bool Backspace(std::wstring& s, TextEditState& st) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     if (DeleteSelection(s, st)) return true;
     if (st.caret == 0) return false;
@@ -152,6 +171,7 @@ inline bool Backspace(std::wstring& s, TextEditState& st) {
 }
 
 inline bool DeleteForward(std::wstring& s, TextEditState& st) {
+    st.pendingHigh = 0;
     st.Clamp(s.size());
     if (DeleteSelection(s, st)) return true;
     if (st.caret >= s.size()) return false;
@@ -231,6 +251,7 @@ struct DrawEditResult {
     float caretRelX = 0.0f;
     float caretRelY = 0.0f;
     float caretH = 16.0f;
+    float maxScrollY = 0.0f;
 };
 
 inline DrawEditResult DrawEditableText(ID2D1DeviceContext* ctx, IDWriteFactory* dw, IDWriteTextFormat* fmt,
@@ -238,7 +259,7 @@ inline DrawEditResult DrawEditableText(ID2D1DeviceContext* ctx, IDWriteFactory* 
                                        const std::wstring& placeholder, TextEditState& st, bool focused,
                                        bool caretVisible, bool multiline, bool darkTheme, float dpiScale,
                                        ID2D1Brush* textBrush, ID2D1Brush* placeholderBrush,
-                                       ID2D1Brush* caretBrushOverride = nullptr) {
+                                       ID2D1Brush* caretBrushOverride = nullptr, bool followCaret = true) {
     DrawEditResult res{};
     if (!ctx || !dw || !fmt) return res;
     const float availW = std::max(8.0f, contentRc.right - contentRc.left);
@@ -324,13 +345,16 @@ inline DrawEditResult DrawEditableText(ID2D1DeviceContext* ctx, IDWriteFactory* 
             st.scrollY = 0.0f;
         } else {
             st.scrollX = 0.0f;
-            if (cy + chm.height - st.scrollY > availH - 2.0f * dpiScale) {
-                st.scrollY = cy + chm.height - (availH - 2.0f * dpiScale);
-            } else if (cy - st.scrollY < 0.0f) {
-                st.scrollY = cy;
+            if (followCaret) {
+                if (cy + chm.height - st.scrollY > availH - 2.0f * dpiScale) {
+                    st.scrollY = cy + chm.height - (availH - 2.0f * dpiScale);
+                } else if (cy - st.scrollY < 0.0f) {
+                    st.scrollY = cy;
+                }
             }
             const float maxSY = std::max(0.0f, tm.height - availH + 4.0f * dpiScale);
             st.scrollY = std::clamp(st.scrollY, 0.0f, maxSY);
+            res.maxScrollY = maxSY;
         }
 
         const float drawX = contentRc.left - st.scrollX;
@@ -383,7 +407,9 @@ inline DrawEditResult DrawEditableText(ID2D1DeviceContext* ctx, IDWriteFactory* 
         }
 
         // 矢量圆角竖条光标
-        res = {cx - st.scrollX, cy - st.scrollY, chm.height};
+        res.caretRelX = cx - st.scrollX;
+        res.caretRelY = cy - st.scrollY;
+        res.caretH = chm.height;
         if (focused && caretVisible && caretB) {
             const float px = std::round(drawX + cx);
             const float py0 = drawY + cy + 1.0f * dpiScale;

@@ -4,8 +4,8 @@
 
 namespace {
 
-bool ReadPersonalizeDword(const wchar_t* name, DWORD fallback) {
-    DWORD val = fallback;
+bool TryReadPersonalizeDword(const wchar_t* name, bool& outVal) {
+    DWORD val = 0;
     DWORD size = sizeof(val);
     const LSTATUS st = RegGetValueW(
         HKEY_CURRENT_USER,
@@ -15,8 +15,29 @@ bool ReadPersonalizeDword(const wchar_t* name, DWORD fallback) {
         nullptr,
         &val,
         &size);
-    if (st != ERROR_SUCCESS) return fallback != 0;
-    return val != 0;
+    if (st != ERROR_SUCCESS) return false;
+    outVal = (val != 0);
+    return true;
+}
+
+bool ReadPersonalizeDword(const wchar_t* name, DWORD fallback) {
+    bool v = (fallback != 0);
+    if (TryReadPersonalizeDword(name, v)) return v;
+    return fallback != 0;
+}
+
+// P3-17：注册表 AppsUseLightTheme 不可读时，基于 DWM 主题色感知亮度推断明暗兜底
+bool InferLightThemeFromDwmColor(bool fallback) {
+    DWORD argb = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
+        const float r = static_cast<float>((argb >> 16) & 0xFF);
+        const float g = static_cast<float>((argb >> 8) & 0xFF);
+        const float b = static_cast<float>(argb & 0xFF);
+        const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+        return luma >= 145.0f;
+    }
+    return fallback;
 }
 
 bool IsHighContrastActive() {
@@ -84,7 +105,10 @@ Theme Theme::Light(bool transparency) {
 }
 
 Theme Theme::Detect() {
-    const bool lightApps = ReadPersonalizeDword(L"AppsUseLightTheme", 1);
+    bool lightApps = true;
+    if (!TryReadPersonalizeDword(L"AppsUseLightTheme", lightApps)) {
+        lightApps = InferLightThemeFromDwmColor(true);
+    }
     bool transparency = ReadPersonalizeDword(L"EnableTransparency", 1);
     // 关键修复（Windows 11 节能模式防纯黑）：开启节能模式时 DWM 会直接切断 HostBackdropBrush 采样并输出纯黑 (0,0,0,255)，
     // 但不会修改注册表 EnableTransparency！必须主动检测 SystemStatusFlag 走优雅半透明玻璃降级。

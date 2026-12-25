@@ -1,8 +1,10 @@
 #include "pch.h"
 
 #include "shell/AppResolver.h"
+#include "shell/ProcessAppId.h"
 #include "shell/GameWindowLogic.h"
 #include "shell/WindowTracker.h"
+#include "shell/Launcher.h"
 #include "shell/WorkAreaLogic.h"
 
 WindowTracker* WindowTracker::s_instance = nullptr;
@@ -10,9 +12,11 @@ WindowTracker* WindowTracker::s_instance = nullptr;
 namespace {
 
 struct PidMeta {
+    activation_policy::WindowKey source{};
     std::wstring exePath;
     std::wstring exeLower;
     std::wstring aumid;
+    bool displayOnly = false;  // Best-effort PID/name fallback is not activation evidence.
 };
 
 std::wstring QueryProcessImagePathFallback(DWORD pid) {
@@ -27,22 +31,26 @@ struct WindowAppModelProps {
 };
 
 // 单次 SHGetPropertyStoreForWindow 读取窗口级 AppUserModel 属性（精准区分 Edge/Chrome PWA 并获取图标与重启命令）
-// 内置 (HWND, PID) 15s 缓存，彻底避免高频 Refresh 时对每个顶层窗口重复执行 Shell COM IPC！
-WindowAppModelProps QueryWindowAppModelProps(HWND hwnd) {
+// Match the host lifetime and, for UWP, its independently changing child.
+WindowAppModelProps QueryWindowAppModelProps(HWND hwnd, activation_policy::WindowKey content = {}) {
     WindowAppModelProps out;
     if (!hwnd) return out;
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
+    const auto host = Launcher::CurrentWindowKey(hwnd);
+    if (!host) return out;
     struct CachedProps {
-        DWORD pid = 0;
+        activation_policy::WindowKey host;
+        activation_policy::WindowKey content;
         ULONGLONG tickMs = 0;
         WindowAppModelProps props;
     };
     static std::unordered_map<HWND, CachedProps> s_cache;
     const ULONGLONG nowMs = GetTickCount64();
     if (auto it = s_cache.find(hwnd); it != s_cache.end()) {
-        if (it->second.pid == pid && nowMs >= it->second.tickMs && (nowMs - it->second.tickMs) < 15000ULL) {
+        if (activation_policy::Same(it->second.host, host) &&
+            ((!content && !it->second.content) || activation_policy::Same(content, it->second.content)) &&
+            nowMs >= it->second.tickMs &&
+            (nowMs - it->second.tickMs) < 15000ULL) {
             return it->second.props;
         }
     }
@@ -73,6 +81,7 @@ WindowAppModelProps QueryWindowAppModelProps(HWND hwnd) {
         out.relaunchDisplayName = readStr(kPkeyRelaunchName);
     }
 
+    if (!activation_policy::Same(host, Launcher::CurrentWindowKey(hwnd))) return {};
     if (s_cache.size() >= 256) {
         for (auto it = s_cache.begin(); it != s_cache.end();) {
             if (!IsWindow(it->first) || nowMs < it->second.tickMs || (nowMs - it->second.tickMs) >= 15000ULL) {
@@ -83,7 +92,7 @@ WindowAppModelProps QueryWindowAppModelProps(HWND hwnd) {
         }
         if (s_cache.size() >= 256) s_cache.clear();
     }
-    s_cache[hwnd] = CachedProps{pid, nowMs, out};
+    s_cache[hwnd] = CachedProps{host, content, nowMs, out};
     return out;
 }
 
@@ -92,23 +101,21 @@ std::wstring QueryWindowAumid(HWND hwnd) {
 }
 
 // 递归解包 ApplicationFrameWindow（兼容最小化/挂起的 UWP 及 WinUI 3 / XAML Island 非 CoreWindow 子窗）
-DWORD FindRealUwpChildPid(HWND frameHwnd, DWORD framePid, bool frameIconic) {
+activation_policy::WindowKey FindRealUwpChildWindow(HWND frameHwnd, DWORD framePid, bool frameIconic) {
     struct UwpChildCtx {
         DWORD framePid = 0;
-        bool frameIconic = false;
-        DWORD bestVisibleCorePid = 0;
-        DWORD bestVisibleAnyPid = 0;
-        DWORD bestAnyPid = 0;
-    } ctx{framePid, frameIconic, 0, 0, 0};
+        activation_policy::WindowKey visibleCore{};
+        activation_policy::WindowKey visibleAny{};
+        activation_policy::WindowKey any{};
+    } ctx{framePid};
 
     EnumChildWindows(
         frameHwnd,
         [](HWND child, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<UwpChildCtx*>(lp);
-            DWORD cpid = 0;
-            GetWindowThreadProcessId(child, &cpid);
-            if (cpid == 0 || cpid == c->framePid) return TRUE;
-            if (c->bestAnyPid == 0) c->bestAnyPid = cpid;
+            const auto key = Launcher::CurrentWindowKey(child);
+            if (!key || key.pid == c->framePid) return TRUE;
+            if (!c->any) c->any = key;
             DWORD cloaked = 0;
             const bool isCloaked =
                 SUCCEEDED(DwmGetWindowAttribute(child, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
@@ -117,27 +124,34 @@ DWORD FindRealUwpChildPid(HWND frameHwnd, DWORD framePid, bool frameIconic) {
                 wchar_t cls[64]{};
                 GetClassNameW(child, cls, ARRAYSIZE(cls));
                 if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
-                    c->bestVisibleCorePid = cpid;
+                    c->visibleCore = key;
                     return FALSE;
                 }
-                if (c->bestVisibleAnyPid == 0) c->bestVisibleAnyPid = cpid;
+                if (!c->visibleAny) c->visibleAny = key;
             }
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&ctx));
 
-    if (ctx.bestVisibleCorePid != 0) return ctx.bestVisibleCorePid;
-    if (ctx.bestVisibleAnyPid != 0) return ctx.bestVisibleAnyPid;
-    if (frameIconic) return ctx.bestAnyPid;
-    return 0;
+    if (ctx.visibleCore) return ctx.visibleCore;
+    if (ctx.visibleAny) return ctx.visibleAny;
+    return frameIconic ? ctx.any : activation_policy::WindowKey{};
 }
 
-void QueryPidMetaCached(DWORD pid, std::unordered_map<DWORD, PidMeta>& cache, PidMeta& out) {
-    if (pid == 0) return;
-    auto it = cache.find(pid);
-    if (it != cache.end()) {
+bool QueryPidMetaCached(activation_policy::WindowKey source,
+                        std::unordered_map<DWORD, PidMeta>& cache, PidMeta& out) {
+    if (!source) return false;
+    const DWORD pid = source.pid;
+    // A PID by itself can be recycled inside one scan or across scans.
+    // Other windows of the same live process can still share one query.
+    const auto alive = [pid](activation_policy::WindowKey key) {
+        return key.pid == pid && activation_policy::Same(
+            key, Launcher::CurrentWindowKey(reinterpret_cast<HWND>(key.hwnd)));
+    };
+    if (auto it = cache.find(pid); it != cache.end() && alive(it->second.source)) {
         out = it->second;
-        return;
+        out.source = source;
+        return true;
     }
 
     struct TimedPidMeta {
@@ -147,10 +161,12 @@ void QueryPidMetaCached(DWORD pid, std::unordered_map<DWORD, PidMeta>& cache, Pi
     static std::unordered_map<DWORD, TimedPidMeta> s_globalPidCache;
     const ULONGLONG nowMs = GetTickCount64();
     if (auto gIt = s_globalPidCache.find(pid); gIt != s_globalPidCache.end()) {
-        if (nowMs >= gIt->second.tickMs && (nowMs - gIt->second.tickMs) < 3000ULL) {
-            cache.emplace(pid, gIt->second.meta);
+        if (nowMs >= gIt->second.tickMs && (nowMs - gIt->second.tickMs) < 3000ULL &&
+            alive(gIt->second.meta.source)) {
+            cache.insert_or_assign(pid, gIt->second.meta);
             out = gIt->second.meta;
-            return;
+            out.source = source;
+            return true;
         }
     }
 
@@ -162,23 +178,18 @@ void QueryPidMetaCached(DWORD pid, std::unordered_map<DWORD, PidMeta>& cache, Pi
             m.exePath.assign(buf, len);
             m.exeLower = AppResolver::NormalizeLower(m.exePath);
         }
-        UINT32 aLen = 0;
-        if (GetApplicationUserModelId(h, &aLen, nullptr) == ERROR_INSUFFICIENT_BUFFER && aLen > 1) {
-            m.aumid.resize(aLen);
-            if (GetApplicationUserModelId(h, &aLen, m.aumid.data()) == ERROR_SUCCESS) {
-                if (!m.aumid.empty() && m.aumid.back() == L'\0') m.aumid.pop_back();
-            } else {
-                m.aumid.clear();
-            }
-        }
+        m.aumid = process_app_id::Read(h, m.exeLower);
         CloseHandle(h);
     }
     if (m.exePath.empty()) {
+        m.displayOnly = true;
         m.exePath = QueryProcessImagePathFallback(pid);
         if (!m.exePath.empty()) {
             m.exeLower = AppResolver::NormalizeLower(m.exePath);
         }
     }
+    if (!alive(source)) return false;
+    m.source = source;
     if (s_globalPidCache.size() >= 256) {
         for (auto gIt = s_globalPidCache.begin(); gIt != s_globalPidCache.end();) {
             if (nowMs < gIt->second.tickMs || (nowMs - gIt->second.tickMs) >= 3000ULL) {
@@ -190,8 +201,9 @@ void QueryPidMetaCached(DWORD pid, std::unordered_map<DWORD, PidMeta>& cache, Pi
         if (s_globalPidCache.size() >= 256) s_globalPidCache.clear();
     }
     s_globalPidCache[pid] = TimedPidMeta{nowMs, m};
-    cache.emplace(pid, m);
+    cache.insert_or_assign(pid, m);
     out = std::move(m);
+    return true;
 }
 
 bool IsIgnoredWindowClass(const wchar_t* cls) {
@@ -208,15 +220,6 @@ bool IsIgnoredWindowClass(const wchar_t* cls) {
            wcscmp(cls, L"DummyDWMListenerWindow") == 0 || wcscmp(cls, L"IME") == 0 ||
            wcscmp(cls, L"MSCTFIME UI") == 0 || wcscmp(cls, L"CiceroUIWndFrame") == 0 ||
            wcscmp(cls, L"CEF-OSC-WIDGET") == 0;
-}
-
-bool IsIgnoredHelperTitle(const std::wstring& title) {
-    if (title.empty()) return false;
-    return _wcsnicmp(title.c_str(), L"GDI+ Window", 11) == 0 ||
-           _wcsicmp(title.c_str(), L"ListaryPreviewPopup") == 0 ||
-           _wcsicmp(title.c_str(), L"Default IME") == 0 ||
-           _wcsicmp(title.c_str(), L"MSCTFIME UI") == 0 ||
-           _wcsicmp(title.c_str(), L"NvSvc") == 0;
 }
 
 std::wstring_view ExtractFileNameLower(const std::wstring& pathLower) {
@@ -236,6 +239,22 @@ bool IsIgnoredProcessExeLower(const std::wstring& exeLower) {
            name == L"widgets.exe" || name == L"widgetboard.exe" || name == L"widgetservice.exe" ||
            name == L"microsoftstartfeedprovider.exe" || name == L"crossdeviceresume.exe" ||
            name == L"mirror_dock.exe" || name == L"scrcpy.exe" || name == L"adb.exe";
+}
+
+// A caption alone is document content, not a window role. Keep a verified
+// Listary popup out of app tracking without hiding it or changing its state.
+bool IsVerifiedListaryPreviewPopup(HWND hwnd, const std::wstring& title, const PidMeta& meta,
+                                   activation_policy::WindowKey host) {
+    if (_wcsicmp(title.c_str(), L"ListaryPreviewPopup") != 0 || meta.displayOnly ||
+        !activation_policy::Same(meta.source, host)) return false;
+    const auto image = ExtractFileNameLower(meta.exeLower);
+    if (image != L"listary.exe" && image != L"listaryservice.exe") return false;
+
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    return (ex & WS_EX_APPWINDOW) == 0 && (style & WS_POPUP) != 0 &&
+           (style & (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)) == 0 &&
+           activation_policy::Same(host, Launcher::CurrentWindowKey(hwnd));
 }
 
 bool IsAppWindow(HWND hwnd, DWORD selfPid) {
@@ -281,14 +300,18 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
     // Windows 10/11 处于其他虚拟桌面的非最小化窗口必然带 DWM_CLOAKED_SHELL 标记，未 Cloaked 的正常可见窗 100% 位于当前桌面，
     // 省去每次 Refresh 对数十个可见窗同步发起 Explorer COM RPC（彻底消除 kTimerWindowSync 25ms 掉帧毛刺）！
     auto isOnCurrentVirtualDesktop = [](HWND h) -> bool {
+        const auto host = Launcher::CurrentWindowKey(h);
+        if (!host) return false;
         struct VdmCacheEntry {
             bool onCurrent = true;
             ULONGLONG tickMs = 0;
+            activation_policy::WindowKey host{};
         };
         static std::unordered_map<HWND, VdmCacheEntry> s_vdmCache;
         const ULONGLONG nowMs = GetTickCount64();
         if (auto it = s_vdmCache.find(h); it != s_vdmCache.end()) {
-            if (nowMs >= it->second.tickMs && (nowMs - it->second.tickMs) < 1200ULL) {
+            if (activation_policy::Same(host, it->second.host) &&
+                nowMs >= it->second.tickMs && (nowMs - it->second.tickMs) < 1200ULL) {
                 return it->second.onCurrent;
             }
         }
@@ -297,12 +320,22 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
                              IID_PPV_ARGS(g_tlsVdm.put()));
         }
         bool res = true;
-        if (g_tlsVdm) {
+        if (const auto vdm = g_tlsVdm) {
             BOOL onCurrent = TRUE;
-            if (SUCCEEDED(g_tlsVdm->IsWindowOnCurrentVirtualDesktop(h, &onCurrent)) && !onCurrent) {
-                res = false;
+            const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(h, &onCurrent);
+            if (hr == RPC_E_DISCONNECTED || hr == CO_E_OBJNOTCONNECTED || hr == RPC_E_SERVER_DIED ||
+                hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)) {
+                // A restarted Explorer may leave a disconnected COM proxy.
+                // Do not make an unverified desktop visible for the next TTL.
+                if (g_tlsVdm && g_tlsVdm.get() == vdm.get()) {
+                    g_tlsVdm = nullptr;
+                    s_vdmCache.clear();
+                }
+                return false;
             }
+            if (SUCCEEDED(hr) && !onCurrent) res = false;
         }
+        if (!activation_policy::Same(host, Launcher::CurrentWindowKey(h))) return false;
         if (s_vdmCache.size() >= 128) {
             for (auto it = s_vdmCache.begin(); it != s_vdmCache.end();) {
                 if (!IsWindow(it->first) || nowMs < it->second.tickMs || (nowMs - it->second.tickMs) >= 1200ULL) {
@@ -313,7 +346,7 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
             }
             if (s_vdmCache.size() >= 128) s_vdmCache.clear();
         }
-        s_vdmCache[h] = VdmCacheEntry{res, nowMs};
+        s_vdmCache[h] = VdmCacheEntry{res, nowMs, host};
         return res;
     };
 
@@ -351,6 +384,10 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
         RECT rc{};
         if (GetWindowRect(hwnd, &rc)) {
             if (rc.right - rc.left < 32 || rc.bottom - rc.top < 24) {
+                return false;
+            }
+            // BUG-8A：过滤 WeGame 关闭主窗口后残留的微型悬浮加速球/通知条等非主窗口，防止劫持 Dock 点击阻断托盘主界面唤醒
+            if (wcscmp(cls, L"CefTopWindow") == 0 && (rc.right - rc.left < 360 || rc.bottom - rc.top < 260)) {
                 return false;
             }
             // 过滤完全落在虚拟屏幕之外的离屏辅助宿窗（防止 WPS/个人程序离屏渲染窗污染窗口列表）
@@ -420,36 +457,42 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<EnumContext*>(lParam);
     if (!IsAppWindow(hwnd, ctx->selfPid)) return TRUE;
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
+    const auto host = Launcher::CurrentWindowKey(hwnd);
+    if (!host) return TRUE;
+    DWORD pid = host.pid;
 
     PidMeta meta;
-    QueryPidMetaCached(pid, ctx->pidCache, meta);
+    if (!QueryPidMetaCached(host, ctx->pidCache, meta)) return TRUE;
+    activation_policy::WindowKey contentWindow{};
+    bool liveChild = false;
 
     // 历史 UWP 窗口身份缓存：防止计算器等 UWP 最小化几秒进入 PLM 挂起后 CoreWindow detach 导致失去真实子进程信息
-    static std::unordered_map<HWND, PidMeta> s_uwpHwndMetaCache;
-    static std::unordered_map<HWND, DWORD> s_uwpHwndPidCache;
+    struct FrameSnapshot {
+        activation_policy::WindowKey host;
+        PidMeta content;
+        DWORD contentPid;
+    };
+    static std::unordered_map<HWND, FrameSnapshot> s_frames;
 
     if (ExtractFileNameLower(meta.exeLower) == L"applicationframehost.exe") {
         const bool iconic = (IsIconic(hwnd) != FALSE);
-        const DWORD childPid = FindRealUwpChildPid(hwnd, pid, iconic);
-        if (childPid != 0 && childPid != pid) {
-            pid = childPid;
-            QueryPidMetaCached(childPid, ctx->pidCache, meta);
-            if (s_uwpHwndMetaCache.size() > 128) {
-                s_uwpHwndMetaCache.clear();
-                s_uwpHwndPidCache.clear();
-            }
-            s_uwpHwndMetaCache[hwnd] = meta;
-            s_uwpHwndPidCache[hwnd] = childPid;
+        const auto child = FindRealUwpChildWindow(hwnd, pid, iconic);
+        if (child && child.pid != pid) {
+            if (!QueryPidMetaCached(child, ctx->pidCache, meta)) return TRUE;
+            pid = child.pid;
+            contentWindow = child;
+            liveChild = true;
         } else if (iconic) {
             // UWP 挂起态回退：先查窗口级 AUMID，再查历史缓存，确保存活于 Dock 列表支持一键恢复！
-            if (auto itM = s_uwpHwndMetaCache.find(hwnd); itM != s_uwpHwndMetaCache.end()) {
-                meta = itM->second;
-                if (auto itP = s_uwpHwndPidCache.find(hwnd); itP != s_uwpHwndPidCache.end()) pid = itP->second;
+            if (auto itM = s_frames.find(hwnd);
+                itM != s_frames.end() && activation_policy::Same(host, itM->second.host)) {
+                meta = itM->second.content;
+                pid = itM->second.contentPid;
+                contentWindow = meta.source;
             } else {
                 const std::wstring wAumid = QueryWindowAumid(hwnd);
                 if (wAumid.empty()) return TRUE;
+                contentWindow = host;
                 meta.aumid = wAumid;
                 meta.exePath.clear();
                 meta.exeLower.clear();
@@ -463,7 +506,16 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
 
     // 优先读取窗口级 AppUserModel 属性（让 Edge/Chrome 真 PWA 拥有独立稳定身份、真实名称、原生图标与准确启动指令，
     // 普通浏览器及多 Profile 仍归并回主图标）
-    WindowAppModelProps winProps = QueryWindowAppModelProps(hwnd);
+    WindowAppModelProps winProps = QueryWindowAppModelProps(
+        hwnd, pid == host.pid ? activation_policy::WindowKey{} : contentWindow);
+    if (!activation_policy::Same(host, Launcher::CurrentWindowKey(hwnd))) return TRUE;
+    if (liveChild) {
+        // Do not carry a half-read frame through a detach or a nested COM callback.
+        if (!activation_policy::Same(contentWindow, FindRealUwpChildWindow(hwnd, host.pid, IsIconic(hwnd) != FALSE)))
+            return TRUE;
+        if (s_frames.size() >= 128) s_frames.clear();
+        s_frames[hwnd] = FrameSnapshot{host, meta, pid};
+    }
     std::wstring effectiveAumid = !winProps.aumid.empty() ? winProps.aumid : meta.aumid;
 
     wchar_t winCls[64]{};
@@ -480,7 +532,7 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
     wchar_t titleBuf[256]{};
     InternalGetWindowText(hwnd, titleBuf, ARRAYSIZE(titleBuf));
     std::wstring title(titleBuf);
-    if (IsIgnoredHelperTitle(title)) return TRUE;
+    if (IsVerifiedListaryPreviewPopup(hwnd, title, meta, host)) return TRUE;
 
     // 彻底过滤 Chrome/Edge/Electron 后台驻留进程的无标题幽灵宿主窗（关闭浏览器后后台进程保留空标题 Chrome_WidgetWin_*），
     // 根治关闭 Chrome 后 Dock 仍残留最小化卡片及蓝色运行胶囊的缺陷！
@@ -533,9 +585,8 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
          exeNameLow == L"brave.exe" || exeNameLow == L"vivaldi.exe" ||
          AppResolver::IsBrowserProxyExe(exeNameLow));
     const bool cmdIsPwa = isBrowserExe && AppResolver::IsBrowserPwaCommandLine(winProps.relaunchCommand);
-    const bool isPwa = isBrowserExe
-                           ? (AppResolver::IsBrowserPwaAumid(effectiveAumid, exeNameLow) || cmdIsPwa)
-                           : (!effectiveAumid.empty() && effectiveAumid != meta.aumid);
+    // P0-11：非浏览器进程绝不误判为 PWA（防止 VS Code/飞书/Discord/Telegram 等带显式窗口 AUMID 的常规软件把首个窗口标题误当应用名）
+    const bool isPwa = isBrowserExe && (AppResolver::IsBrowserPwaAumid(effectiveAumid, exeNameLow) || cmdIsPwa);
     if (isPwa && effectiveAumid.empty()) {
         const std::wstring pwaId = AppResolver::ExtractBrowserPwaAppId(winProps.relaunchCommand);
         if (!pwaId.empty()) {
@@ -545,7 +596,8 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
     const std::wstring aumidLower = AppResolver::NormalizeLower(effectiveAumid);
 
     std::wstring key;
-    if (isBrowserExe && !isPwa && !meta.exeLower.empty()) {
+    if (!isPwa && !meta.exeLower.empty() &&
+        (isBrowserExe || AppResolver::UseDesktopPath(meta.exeLower, aumidLower))) {
         // 普通 Edge / Chrome（含多 Profile 窗口）统一归并到主浏览器 exe 键，彻底根治重复图标！
         key = L"exe:" + meta.exeLower;
     } else if (!aumidLower.empty()) {
@@ -594,9 +646,32 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
     TrackedWindow win;
     win.hwnd = hwnd;
     win.pid = pid;
+    win.host = host;
+    win.contentWindow = contentWindow;
+    if (!meta.displayOnly) win.exePathLower = meta.exeLower;
+    if (!isBrowserExe || isPwa) win.aumidLower = aumidLower;
     win.title = std::move(title);
     win.minimized = IsIconic(hwnd) != FALSE;
     win.foreground = (hwnd == ctx->foreground);
+    if (win.minimized) {
+        WINDOWPLACEMENT wpMon{sizeof(wpMon)};
+        if (GetWindowPlacement(hwnd, &wpMon) && (wpMon.rcNormalPosition.right > wpMon.rcNormalPosition.left)) {
+            RECT normalScreen = wpMon.rcNormalPosition;
+            if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
+                if (HMONITOR pm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+                    MONITORINFO pmi{sizeof(pmi)};
+                    if (GetMonitorInfoW(pm, &pmi)) {
+                        OffsetRect(&normalScreen, pmi.rcWork.left - pmi.rcMonitor.left,
+                                   pmi.rcWork.top - pmi.rcMonitor.top);
+                    }
+                }
+            }
+            win.monitor = MonitorFromRect(&normalScreen, MONITOR_DEFAULTTONEAREST);
+        }
+    }
+    if (!win.monitor) {
+        win.monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
     app.windows.push_back(std::move(win));
 
     if (std::find(app.pids.begin(), app.pids.end(), pid) == app.pids.end()) {
@@ -607,6 +682,23 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
 
 }  // namespace
 
+bool TrackedWindow::IsCurrent() const {
+    const auto expected = host;
+    const HWND window = hwnd;
+    const DWORD content = pid;
+    const auto expectedChild = contentWindow;
+    if (!activation_policy::Same(expected, Launcher::CurrentWindowKey(window))) return false;
+    if (content == expected.pid && !expectedChild) return true;
+    // An iconic UWP frame may temporarily lose its child. Recheck the host
+    // after enumeration as well; a replacement must not inherit the click.
+    const bool iconic = IsIconic(window) != FALSE;
+    const auto child = FindRealUwpChildWindow(window, expected.pid, iconic);
+    const bool live = child && child.pid == content &&
+                      (!expectedChild || activation_policy::Same(child, expectedChild));
+    return (live || (iconic && !child)) &&
+           activation_policy::Same(expected, Launcher::CurrentWindowKey(window));
+}
+
 WindowTracker::~WindowTracker() {
     Stop();
 }
@@ -614,7 +706,9 @@ WindowTracker::~WindowTracker() {
 void WindowTracker::Start(HWND notifyHwnd, UINT notifyMsg) {
     Stop();
     m_notifyHwnd = notifyHwnd;
+    Launcher::SetActivationOwner(notifyHwnd);
     m_notifyMsg = notifyMsg;
+    m_registeredMs = GetTickCount64();
     s_instance = this;
 
     constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -631,6 +725,21 @@ void WindowTracker::Start(HWND notifyHwnd, UINT notifyMsg) {
 }
 
 void WindowTracker::Stop() {
+    ++m_scanSerial;
+    if (s_instance == this) {
+        s_instance = nullptr;
+        Launcher::SetActivationOwner(nullptr);
+    }
+    m_notifyHwnd = nullptr;
+    m_notifyMsg = 0;
+    m_dirtyTicket = 0;
+    m_registeredMs = 0;
+    m_dirtyPosted.store(false);
+    m_lastMinimizeTicket = 0;
+    for (auto& entry : m_pending) entry = {};
+    m_foreground = {};
+    m_lastTrackedActive = {};
+    m_apps.clear();
     if (m_hookSystem) {
         UnhookWinEvent(m_hookSystem);
         m_hookSystem = nullptr;
@@ -647,12 +756,25 @@ void WindowTracker::Stop() {
         UnhookWinEvent(m_hookCloak);
         m_hookCloak = nullptr;
     }
-    if (s_instance == this) s_instance = nullptr;
 }
 
-void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
-                                          LONG idChild, DWORD, DWORD) {
-    if (!s_instance || !hwnd) return;
+void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
+                                          LONG idChild, DWORD, DWORD eventTime) {
+    if (!s_instance || !hwnd || !hook) return;
+    // Unhooking does not retract events that are already queued.
+    const auto expectedHook = event < EVENT_OBJECT_CREATE ? s_instance->m_hookSystem :
+                              event == EVENT_OBJECT_NAMECHANGE ? s_instance->m_hookName :
+                              event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED ?
+                                  s_instance->m_hookCloak : s_instance->m_hookObject;
+    if (hook != expectedHook) return;
+    // Hook handles can be reused. Reject a demonstrably pre-registration
+    // timestamp, including across a DWORD clock wrap. Never compare raw ticks.
+    if (eventTime) {
+        const auto now = GetTickCount64();
+        const DWORD age = static_cast<DWORD>(now) - eventTime;
+        if (age < 0x80000000u && now >= s_instance->m_registeredMs &&
+            age > now - s_instance->m_registeredMs) return;
+    }
 
     static const DWORD s_selfPid = GetCurrentProcessId();
     if (event == EVENT_SYSTEM_MINIMIZESTART) {
@@ -660,17 +782,14 @@ void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
             DWORD pid = 0;
             GetWindowThreadProcessId(hwnd, &pid);
             if (pid == s_selfPid) return;
-            s_instance->m_lastMinimizedHwnd.store(hwnd);
-            if (s_instance->m_notifyHwnd) {
-                PostMessageW(s_instance->m_notifyHwnd, s_instance->m_notifyMsg, 1,
-                             reinterpret_cast<LPARAM>(hwnd));
-            }
+            s_instance->QueueWindowEvent(1, hwnd);
             s_instance->SignalDirty();
         }
         return;
     }
 
     if (event == EVENT_SYSTEM_MINIMIZEEND) {
+        s_instance->CancelPendingMinimize(hwnd);
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == s_selfPid) return;
@@ -680,8 +799,7 @@ void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
         if (idObject == OBJID_WINDOW && idChild == CHILDID_SELF && s_instance->m_notifyHwnd) {
-            PostMessageW(s_instance->m_notifyHwnd, s_instance->m_notifyMsg, 3,
-                         reinterpret_cast<LPARAM>(hwnd));
+            s_instance->QueueWindowEvent(3, hwnd);
         }
         s_instance->SignalDirty();
         return;
@@ -699,6 +817,9 @@ void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
         // 以及不可见/工具窗的标题变动；对顶层应用标题变动 (NAMECHANGE) 做 350ms 节流，彻底根治空载高 CPU 与动画期重型刷新风暴！
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
+        // WINEVENT_SKIPOWNPROCESS already excludes events originating here.
+        // The handle may belong to a different PID by the time destroy arrives.
+        if (event == EVENT_OBJECT_DESTROY) Launcher::InvalidateWindow(hwnd);
         if (pid == s_selfPid) return;
         if (event != EVENT_OBJECT_DESTROY) {
             const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -723,30 +844,104 @@ void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     s_instance->SignalDirty();
 }
 
+bool WindowTracker::CanNotify() const {
+    DWORD owner = 0;
+    return m_notifyHwnd && m_notifyMsg &&
+           GetWindowThreadProcessId(m_notifyHwnd, &owner) && owner == GetCurrentProcessId();
+}
+
 void WindowTracker::SignalDirty() {
-    if (!m_notifyHwnd) return;
+    if (m_dirtyPosted.load() || !CanNotify()) return;
     bool expected = false;
-    if (m_dirtyPosted.compare_exchange_strong(expected, true)) {
-        PostMessageW(m_notifyHwnd, m_notifyMsg, 0, 0);
+    if (!m_dirtyPosted.compare_exchange_strong(expected, true)) return;
+    static std::atomic<UINT_PTR> serial{0};
+    m_dirtyTicket = ++serial;
+    if (!m_dirtyTicket) m_dirtyTicket = ++serial;
+    if (!PostMessageW(m_notifyHwnd, m_notifyMsg, 0, static_cast<LPARAM>(m_dirtyTicket))) {
+        // A full queue must not disable all further notifications.
+        m_dirtyTicket = 0;
+        m_dirtyPosted.store(false);
     }
 }
 
+void WindowTracker::ScheduleRefresh(LPARAM value, UINT_PTR timer, UINT delay) {
+    if (!value || static_cast<UINT_PTR>(value) != m_dirtyTicket) return;
+    m_dirtyTicket = 0;
+    if (!CanNotify() || !SetTimer(m_notifyHwnd, timer, delay, nullptr))
+        m_dirtyPosted.store(false);
+}
+
+void WindowTracker::CancelPendingMinimize(HWND hwnd) {
+    for (auto& e : m_pending) {
+        if (e.kind != 1 || e.target.hwnd != hwnd) continue;
+        if (e.ticket == m_lastMinimizeTicket) m_lastMinimizeTicket = 0;
+        e = {};
+    }
+}
+
+void WindowTracker::QueueWindowEvent(WPARAM kind, HWND hwnd) {
+    if (!CanNotify()) return;
+    const auto host = Launcher::CurrentWindowKey(hwnd);
+    if (!host || host.pid == GetCurrentProcessId()) return;
+    TrackedWindow target;
+    target.hwnd = hwnd;
+    target.host = host;
+    target.pid = host.pid;
+    // Keep the last known UWP content identity without enumerating children
+    // from the hook. No COM or cross-thread window messaging in this path.
+    for (const auto& app : m_apps) {
+        for (const auto& win : app.windows) {
+            if (win.hwnd != hwnd) continue;
+            if (!activation_policy::Same(win.host, host)) return;
+            target.pid = win.pid;
+            target.contentWindow = win.contentWindow;
+        }
+    }
+    if (kind == 1) {
+        CancelPendingMinimize(hwnd);
+    } else {
+        // Only the latest foreground transition can still be authoritative.
+        for (auto& e : m_pending) if (e.kind == 3) e = {};
+    }
+    static std::atomic<UINT_PTR> serial{0};
+    auto ticket = ++serial;
+    if (!ticket) ticket = ++serial;
+    auto& entry = m_pending[ticket % m_pending.size()];
+    if (entry.ticket == m_lastMinimizeTicket) m_lastMinimizeTicket = 0;
+    entry = {ticket, kind, std::move(target)};
+    if (kind == 1) m_lastMinimizeTicket = ticket;
+    // Minimize has a periodic synchronization fallback, even if posting fails.
+    if (!PostMessageW(m_notifyHwnd, m_notifyMsg, kind, static_cast<LPARAM>(ticket)) && kind != 1)
+        entry = {};
+}
+
+HWND WindowTracker::TakeWindowEvent(WPARAM kind, LPARAM value) {
+    const auto ticket = static_cast<UINT_PTR>(value);
+    if (!ticket) return nullptr;
+    auto& entry = m_pending[ticket % m_pending.size()];
+    if (entry.ticket != ticket || entry.kind != kind) return nullptr;
+    auto target = std::move(entry.target);
+    entry = {};
+    if (ticket == m_lastMinimizeTicket) m_lastMinimizeTicket = 0;
+    if (!target.IsCurrent() || (kind == 3 && GetForegroundWindow() != target.hwnd)) return nullptr;
+    return target.hwnd;
+}
+
 void WindowTracker::Refresh() {
+    const auto scan = ++m_scanSerial;
+    m_dirtyTicket = 0;
     m_dirtyPosted.store(false);
     const DWORD selfPid = GetCurrentProcessId();
-    HWND rawFg = GetForegroundWindow();
-
-    // 若当前前台窗口是 MacDock 自身的弹出菜单/顶栏/输入层（点击菜单栏时 ContextMenu 会短暂获取焦点），
-    // 保留点击前最后一个有效的外部前台应用窗口，彻底杜绝将 MacDock 菜单窗或桌面 Progman/WorkerW 误当作当前活动窗口最小化/关闭！
-    DWORD fgPid = 0;
-    if (rawFg) GetWindowThreadProcessId(rawFg, &fgPid);
-    if (fgPid == selfPid) {
-        if (m_lastTrackedActiveHwnd && IsWindow(m_lastTrackedActiveHwnd) &&
-            IsWindowVisible(m_lastTrackedActiveHwnd) && !IsIconic(m_lastTrackedActiveHwnd)) {
-            rawFg = m_lastTrackedActiveHwnd;
-        } else {
-            rawFg = nullptr;
-        }
+    const HWND observed = GetForegroundWindow();
+    const auto observedHost = Launcher::CurrentWindowKey(observed);
+    const bool menu = observedHost && observedHost.pid == selfPid;
+    const auto previous = m_lastTrackedActive;
+    HWND rawFg = observed;
+    if (menu) {
+        // A Dock menu may cover the real foreground. Do not transfer the old
+        // app's role to an unrelated window reusing that handle.
+        rawFg = previous.hwnd && IsWindowVisible(previous.hwnd) && !IsIconic(previous.hwnd) &&
+                previous.IsCurrent() ? previous.hwnd : nullptr;
     }
 
     EnumContext ctx;
@@ -777,55 +972,73 @@ void WindowTracker::Refresh() {
         }
     }
 
-    m_apps = std::move(ctx.apps);
-
-    HWND verifiedFg = nullptr;
-    for (const auto& app : m_apps) {
-        for (const auto& w : app.windows) {
-            if (w.foreground && !w.minimized && w.hwnd && IsWindow(w.hwnd)) {
-                verifiedFg = w.hwnd;
-                break;
+    // A shell query can pump messages, including a nested Refresh or Stop.
+    // Only the last scan may publish snapshots or authoritative foreground.
+    if (scan != m_scanSerial) return;
+    TrackedWindow verified;
+    const auto expected = menu ? previous.host : observedHost;
+    for (auto& app : ctx.apps) {
+        for (auto& win : app.windows) {
+            if (!win.foreground) continue;
+            const bool sameContent = (!previous.contentWindow && !win.contentWindow) ||
+                                     activation_policy::Same(previous.contentWindow, win.contentWindow);
+            win.foreground = !win.minimized && activation_policy::Same(expected, win.host) &&
+                             (!menu || (previous.pid == win.pid && sameContent)) && win.IsCurrent() &&
+                             GetForegroundWindow() == observed &&
+                             activation_policy::Same(observedHost, Launcher::CurrentWindowKey(observed));
+            if (win.foreground) {
+                verified.hwnd = win.hwnd;
+                verified.host = win.host;
+                verified.pid = win.pid;
+                verified.contentWindow = win.contentWindow;
             }
         }
-        if (verifiedFg) break;
     }
+    if (scan != m_scanSerial) return;
+    m_apps = std::move(ctx.apps);
+    m_foreground = verified;
+    if (verified.hwnd) m_lastTrackedActive = verified;
+}
 
-    m_foregroundHwnd = verifiedFg;
-    if (verifiedFg) {
-        m_lastTrackedActiveHwnd = verifiedFg;
-    }
+HWND WindowTracker::ForegroundWindow() const {
+    const auto target = m_foreground;
+    if (!target.hwnd || !IsWindowVisible(target.hwnd) ||
+        IsIconic(target.hwnd) || !target.IsCurrent()) return nullptr;
+    const HWND fg = GetForegroundWindow();
+    return fg == target.hwnd || Launcher::CurrentWindowKey(fg).pid == GetCurrentProcessId()
+               ? target.hwnd : nullptr;
 }
 
 HWND WindowTracker::LastMinimizedOrActiveWindow() const {
-    if (m_foregroundHwnd && IsWindow(m_foregroundHwnd) && !IsIconic(m_foregroundHwnd)) {
-        return m_foregroundHwnd;
+    if (HWND fg = ForegroundWindow()) return fg;
+    if (const auto ticket = m_lastMinimizeTicket) {
+        const auto& entry = m_pending[ticket % m_pending.size()];
+        if (entry.ticket == ticket && entry.kind == 1) {
+            const auto target = entry.target;
+            if (IsIconic(target.hwnd) && target.IsCurrent()) return target.hwnd;
+        }
     }
-    HWND lastMin = m_lastMinimizedHwnd.load();
-    if (lastMin && IsWindow(lastMin) && IsIconic(lastMin)) {
-        return lastMin;
-    }
-    if (m_lastTrackedActiveHwnd && IsWindow(m_lastTrackedActiveHwnd)) {
-        return m_lastTrackedActiveHwnd;
-    }
+    const auto previous = m_lastTrackedActive;
+    if (previous.hwnd && previous.IsCurrent()) return previous.hwnd;
     for (const auto& app : m_apps) {
         for (const auto& w : app.windows) {
-            if (w.minimized && w.hwnd && IsWindow(w.hwnd)) {
-                return w.hwnd;
-            }
+            if (w.minimized && w.hwnd && IsIconic(w.hwnd) && w.IsCurrent()) return w.hwnd;
         }
     }
     return nullptr;
 }
 
 std::wstring WindowTracker::ForegroundAppName() const {
-    for (const auto& app : m_apps) {
-        if (app.HasForeground()) return app.displayName;
+    if (ForegroundWindow()) {
+        for (const auto& app : m_apps) {
+            if (app.HasForeground()) return app.displayName;
+        }
     }
     return L"桌面";
 }
 
 HWND WindowTracker::TakeLastMinimizedHwnd() {
-    return m_lastMinimizedHwnd.exchange(nullptr);
+    return TakeWindowEvent(1, static_cast<LPARAM>(m_lastMinimizeTicket));
 }
 
 void WindowTracker::ReleaseThreadComCache() {

@@ -1,0 +1,34 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+101 ICON "..\\res\\MacDock.ico"
+202 RCDATA "..\\res\\MacDock_icon_512.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 4,3,1,0
+ PRODUCTVERSION 4,3,1,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "爱运动的Cc"
+            VALUE "FileDescription", "MacDock v4.3.1 内部测试候选 独立轻量卸载程序"
+            VALUE "FileVersion", "4.3.1.0"
+            VALUE "InternalName", "MacDock-Uninstall"
+            VALUE "LegalCopyright", "Copyright (C) 2026 爱运动的Cc"
+            VALUE "OriginalFilename", "MacDock-Uninstall.exe"
+            VALUE "ProductName", "MacDock"
+            VALUE "ProductVersion", "4.3.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

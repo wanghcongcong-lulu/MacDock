@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <queue>
+#include <thread>
 #include <unordered_map>
 
 #include "core/MathUtil.h"
@@ -24,12 +26,28 @@ constexpr float kGap = 8.0f;
 constexpr float kHeaderH = 30.0f;
 constexpr float kFooterH = 32.0f;
 constexpr UINT_PTR kTimerStackOutsideGuard = 621;
+constexpr UINT kMsgStackEntriesLoaded = WM_APP + 622;
+constexpr size_t kStackMaxItems = 16;
 
 std::unordered_map<HWND, bool> g_stackOutsideGuardPrevDown;
+
+struct HeapEntry {
+    uint64_t mtime = 0;
+    std::wstring name;
+    std::wstring fullPath;
+};
+
+struct HeapMinCompare {
+    bool operator()(const HeapEntry& a, const HeapEntry& b) const { return a.mtime > b.mtime; }
+};
 
 }  // namespace
 
 StackPopupWindow::~StackPopupWindow() {
+    if (m_asyncState) {
+        m_asyncState->destroyed.store(true, std::memory_order_release);
+        m_asyncState->activeGen.fetch_add(1, std::memory_order_acq_rel);
+    }
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerStackOutsideGuard);
         g_stackOutsideGuardPrevDown.erase(m_hwnd);
@@ -56,54 +74,92 @@ void StackPopupWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graphi
     m_glass.Attach(m_hwnd, host, gfx, true);
 }
 
-void StackPopupWindow::LoadFolderEntries(const std::wstring& folderPath) {
-    m_entries.clear();
-    std::error_code ec;
-    if (!std::filesystem::exists(folderPath, ec)) return;
+void StackPopupWindow::StartAsyncFolderLoad(const std::wstring& folderPath, int iconPx) {
+    if (!m_asyncState) m_asyncState = std::make_shared<AsyncState>();
+    const uint64_t gen = m_asyncState->activeGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_loading = true;
+    const HWND targetHwnd = m_hwnd;
+    auto state = m_asyncState;
 
-    struct RawEntry {
-        std::wstring name;
-        std::wstring path;
-        std::filesystem::file_time_type mtime;
-    };
-    std::vector<RawEntry> raw;
-    for (const auto& entry : std::filesystem::directory_iterator(folderPath, ec)) {
-        const auto name = entry.path().filename().wstring();
-        if (name.empty() || name[0] == L'.') continue;
-        if (_wcsicmp(name.c_str(), L"desktop.ini") == 0) continue;
-        std::error_code tec;
-        auto mt = entry.last_write_time(tec);
-        raw.push_back({name, entry.path().wstring(), mt});
-        if (raw.size() >= 64) break;
-    }
+    // P0-9：改用 FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH) 全目录小顶堆取最新 16 项，彻底消除 64 文件截断、
+    // directory_iterator 异常崩溃与 UI 线程同步提取 16 个 Shell 图标导致的 0.5-5s 卡死！
+    std::thread([state, targetHwnd, gen, folderPath, iconPx]() {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::vector<FileItem> loaded;
+        try {
+            if (!folderPath.empty()) {
+                std::wstring base = folderPath;
+                while (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) {
+                    base.pop_back();
+                }
+                const std::wstring pattern = (base.back() == L'\\') ? (base + L"*") : (base + L"\\*");
+                WIN32_FIND_DATAW fd{};
+                HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                                nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapMinCompare> topHeap;
+                    do {
+                        if (state->destroyed.load(std::memory_order_acquire) ||
+                            state->activeGen.load(std::memory_order_acquire) != gen) {
+                            break;
+                        }
+                        const wchar_t* name = fd.cFileName;
+                        if (!name || name[0] == L'\0' || name[0] == L'.') continue;
+                        if (_wcsicmp(name, L"desktop.ini") == 0) continue;
+                        const uint64_t mt =
+                            (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+                        if (topHeap.size() < kStackMaxItems || mt > topHeap.top().mtime) {
+                            std::wstring full = (base.back() == L'\\') ? (base + name) : (base + L"\\" + name);
+                            topHeap.push({mt, name, std::move(full)});
+                            if (topHeap.size() > kStackMaxItems) topHeap.pop();
+                        }
+                    } while (FindNextFileW(hFind, &fd));
+                    FindClose(hFind);
 
-    // 按修改时间倒序排列，最新文件排在最前（与 macOS「下载」堆栈一致）
-    std::sort(raw.begin(), raw.end(), [](const RawEntry& a, const RawEntry& b) { return a.mtime > b.mtime; });
-    if (raw.size() > 16) raw.resize(16);
+                    std::vector<HeapEntry> sorted;
+                    sorted.reserve(topHeap.size());
+                    while (!topHeap.empty()) {
+                        sorted.push_back(std::move(const_cast<HeapEntry&>(topHeap.top())));
+                        topHeap.pop();
+                    }
+                    std::reverse(sorted.begin(), sorted.end());
 
-    const int iconPx = static_cast<int>(std::ceil(44.0f * m_dpiScale));
-    m_entries.reserve(raw.size());
-    for (const auto& r : raw) {
-        FileItem item;
-        item.name = r.name;
-        item.fullPath = r.path;
-        item.icon = IconExtractor::Extract(r.path, std::clamp(iconPx, 64, 128));
-        m_entries.push_back(std::move(item));
-    }
+                    loaded.reserve(sorted.size());
+                    const int clampedPx = std::clamp(iconPx, 64, 128);
+                    for (auto& r : sorted) {
+                        if (state->destroyed.load(std::memory_order_acquire) ||
+                            state->activeGen.load(std::memory_order_acquire) != gen) {
+                            break;
+                        }
+                        FileItem item;
+                        item.name = std::move(r.name);
+                        item.fullPath = std::move(r.fullPath);
+                        item.icon = IconExtractor::Extract(item.fullPath, clampedPx);
+                        loaded.push_back(std::move(item));
+                    }
+                }
+            }
+        } catch (...) {
+        }
+        if (SUCCEEDED(coHr)) CoUninitialize();
+
+        if (!state->destroyed.load(std::memory_order_acquire) &&
+            state->activeGen.load(std::memory_order_acquire) == gen) {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->latest.gen = gen;
+                state->latest.items = std::move(loaded);
+                state->hasResult = true;
+            }
+            if (targetHwnd && IsWindow(targetHwnd)) {
+                PostMessageW(targetHwnd, kMsgStackEntriesLoaded, static_cast<WPARAM>(gen), 0);
+            }
+        }
+    }).detach();
 }
 
-void StackPopupWindow::Show(const std::wstring& folderPath, const std::wstring& title, int anchorScreenX,
-                            int anchorScreenY, const Theme& theme, float dpiScale, int sideMode) {
-    if (!m_hwnd) return;
-    m_folderPath = folderPath;
-    m_title = title;
-    m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
-    m_hoverIndex = -1;
-    m_hoverFooter = false;
-
-    LoadFolderEntries(folderPath);
-
+void StackPopupWindow::LayoutAndResizeForEntries(bool showAndActivate) {
     const size_t n = m_entries.size();
     const int cols = (n == 0) ? 3 : static_cast<int>(std::min<size_t>(4, std::max<size_t>(2, n)));
     const int rows = (n == 0) ? 1 : static_cast<int>((n + cols - 1) / cols);
@@ -132,7 +188,7 @@ void StackPopupWindow::Show(const std::wstring& folderPath, const std::wstring& 
     const int winH = m_glass.WindowHeightPx();
     const int padPx = static_cast<int>(m_glass.ShadowPadPx());
 
-    HMONITOR mon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST);
+    HMONITOR mon = MonitorFromPoint(POINT{m_anchorScreenX, m_anchorScreenY}, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) {
@@ -141,16 +197,16 @@ void StackPopupWindow::Show(const std::wstring& folderPath, const std::wstring& 
 
     const int margin = static_cast<int>(8.0f * m_dpiScale);
     const int gapPx = static_cast<int>(6.0f * m_dpiScale);
-    int left = anchorScreenX - winW / 2;
-    int top = anchorScreenY - static_cast<int>(m_glass.CardHeightPx() + padPx) - gapPx;
-    if (sideMode == 2) {  // Left dock -> pop to right
-        left = anchorScreenX + gapPx - padPx;
-        top = anchorScreenY - winH / 2;
-    } else if (sideMode == 3) {  // Right dock -> pop to left
-        left = anchorScreenX - static_cast<int>(m_glass.CardWidthPx()) - padPx - gapPx;
-        top = anchorScreenY - winH / 2;
-    } else if (sideMode == 1 || top + padPx < mi.rcMonitor.top + margin) {
-        top = anchorScreenY + gapPx - padPx;
+    int left = m_anchorScreenX - winW / 2;
+    int top = m_anchorScreenY - static_cast<int>(m_glass.CardHeightPx() + padPx) - gapPx;
+    if (m_sideMode == 2) {  // Left dock -> pop to right
+        left = m_anchorScreenX + gapPx - padPx;
+        top = m_anchorScreenY - winH / 2;
+    } else if (m_sideMode == 3) {  // Right dock -> pop to left
+        left = m_anchorScreenX - static_cast<int>(m_glass.CardWidthPx()) - padPx - gapPx;
+        top = m_anchorScreenY - winH / 2;
+    } else if (m_sideMode == 1 || top + padPx < mi.rcMonitor.top + margin) {
+        top = m_anchorScreenY + gapPx - padPx;
     }
     const int minLeft = static_cast<int>(mi.rcMonitor.left + margin - padPx);
     const int maxLeft = std::max(minLeft, static_cast<int>(mi.rcMonitor.right - margin - m_glass.CardWidthPx() - padPx));
@@ -160,25 +216,52 @@ void StackPopupWindow::Show(const std::wstring& folderPath, const std::wstring& 
     top = std::clamp(top, minTop, maxTop);
 
     Redraw();
-    m_visible = true;
-    g_stackOutsideGuardPrevDown[m_hwnd] = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                                          ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
-    if (m_glass.Root()) {
-        m_glass.Root().Opacity(0.0f);
-    }
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
-    SetForegroundWindow(m_hwnd);
-    if (m_visible) {
+    if (showAndActivate) {
+        m_visible = true;
+        g_stackOutsideGuardPrevDown[m_hwnd] = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                                              ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
         if (m_glass.Root()) {
-            m_glass.Root().Opacity(1.0f);
+            m_glass.Root().Opacity(0.0f);
         }
-        SetTimer(m_hwnd, kTimerStackOutsideGuard, 80, nullptr);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
+        SetForegroundWindow(m_hwnd);
+        if (m_visible) {
+            if (m_glass.Root()) {
+                m_glass.Root().Opacity(1.0f);
+            }
+            SetTimer(m_hwnd, kTimerStackOutsideGuard, 80, nullptr);
+        }
+    } else if (m_visible) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE);
     }
+}
+
+void StackPopupWindow::Show(const std::wstring& folderPath, const std::wstring& title, int anchorScreenX,
+                            int anchorScreenY, const Theme& theme, float dpiScale, int sideMode) {
+    if (!m_hwnd) return;
+    m_folderPath = folderPath;
+    m_title = title;
+    m_theme = theme;
+    m_dpiScale = std::max(1.0f, dpiScale);
+    m_anchorScreenX = anchorScreenX;
+    m_anchorScreenY = anchorScreenY;
+    m_sideMode = sideMode;
+    m_hoverIndex = -1;
+    m_hoverFooter = false;
+    m_entries.clear();
+
+    const int iconPx = static_cast<int>(std::ceil(44.0f * m_dpiScale));
+    StartAsyncFolderLoad(folderPath, iconPx);
+    LayoutAndResizeForEntries(true);
 }
 
 void StackPopupWindow::Hide() {
     if (!m_visible) return;
     m_visible = false;
+    m_loading = false;
+    if (m_asyncState) {
+        m_asyncState->activeGen.fetch_add(1, std::memory_order_acq_rel);
+    }
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerStackOutsideGuard);
         g_stackOutsideGuardPrevDown.erase(m_hwnd);
@@ -228,7 +311,8 @@ void StackPopupWindow::Redraw() {
         }
 
         if (m_entries.empty() && m_itemFmt) {
-            ctx->DrawTextW(L"文件夹为空", 5, m_itemFmt.get(),
+            const wchar_t* emptyLabel = m_loading ? L"正在加载最新文件..." : L"文件夹为空";
+            ctx->DrawTextW(emptyLabel, static_cast<UINT32>(wcslen(emptyLabel)), m_itemFmt.get(),
                            D2D1::RectF(kPad * s, (kPad + kHeaderH) * s, wPx - kPad * s, m_footerTopDip * s),
                            subBr.get());
         } else {
@@ -237,7 +321,7 @@ void StackPopupWindow::Redraw() {
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
 
             for (size_t i = 0; i < m_entries.size(); ++i) {
-                const auto& e = m_entries[i];
+                auto& e = m_entries[i];
                 const bool hovered = (static_cast<int>(i) == m_hoverIndex);
                 if (hovered) {
                     ctx->FillRoundedRectangle(
@@ -248,16 +332,17 @@ void StackPopupWindow::Redraw() {
                 }
 
                 if (!e.icon.Empty()) {
-                    winrt::com_ptr<ID2D1Bitmap1> bmp;
-                    if (SUCCEEDED(ctx->CreateBitmap(
+                    if (!e.gpuIcon) {
+                        ctx->CreateBitmap(
                             D2D1::SizeU(static_cast<UINT32>(e.icon.width), static_cast<UINT32>(e.icon.height)),
-                            e.icon.bgra.data(), static_cast<UINT32>(e.icon.width) * 4, bmpProps, bmp.put())) &&
-                        bmp) {
+                            e.icon.bgra.data(), static_cast<UINT32>(e.icon.width) * 4, bmpProps, e.gpuIcon.put());
+                    }
+                    if (e.gpuIcon) {
                         const float iconSz = 44.0f * s;
                         const float ix = (e.xDip + (e.wDip - 44.0f) * 0.5f) * s;
                         const float iy = (e.yDip + 8.0f) * s;
                         const D2D1_RECT_F dst{ix, iy, ix + iconSz, iy + iconSz};
-                        ctx->DrawBitmap(bmp.get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        ctx->DrawBitmap(e.gpuIcon.get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                     }
                 }
 
@@ -314,6 +399,28 @@ LRESULT CALLBACK StackPopupWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 
 LRESULT StackPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case kMsgStackEntriesLoaded: {
+            if (!m_visible || !m_asyncState) return 0;
+            const uint64_t expectedGen = m_asyncState->activeGen.load(std::memory_order_acquire);
+            std::vector<FileItem> fresh;
+            bool matched = false;
+            {
+                std::lock_guard<std::mutex> lk(m_asyncState->mu);
+                if (m_asyncState->hasResult && m_asyncState->latest.gen == expectedGen) {
+                    fresh = std::move(m_asyncState->latest.items);
+                    m_asyncState->hasResult = false;
+                    matched = true;
+                }
+            }
+            if (matched) {
+                m_loading = false;
+                m_entries = std::move(fresh);
+                m_hoverIndex = -1;
+                LayoutAndResizeForEntries(false);
+            }
+            return 0;
+        }
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) Hide();
             return 0;

@@ -1,4 +1,11 @@
 #include "pch.h"
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+#include "core/FixtureBoundary.h"
+#endif
+
+#include <exdisp.h>
+#include <servprov.h>
+#include <shldisp.h>
 
 #include "core/Log.h"
 #include "core/MathUtil.h"
@@ -9,6 +16,7 @@
 #include "shell/TaskbarController.h"
 #include "shell/TrayBridge.h"
 #include "shell/TrayWakeLogic.h"
+#include "shell/ActivationTray.h"
 #include "shell/WorkAreaLogic.h"
 
 extern "C" __declspec(dllimport) BOOL WINAPI InternetSetOptionW(LPVOID hInternet, DWORD dwOption, LPVOID lpBuffer,
@@ -41,7 +49,10 @@ std::unordered_map<std::wstring, CachedBgIcon> g_bgIconCache;
 std::mutex g_bgSnapshotMutex;
 std::vector<BackgroundTrayApp> g_lastBgSnapshot;
 std::mutex g_lastNativePopupPidsMutex;
-std::unordered_set<DWORD> g_lastNativeTrayPopupPids;
+activation_policy::WindowKey g_lastNativeTrayPopup;
+activation_policy::WindowKey g_menuCommandOwner;
+std::unordered_set<int> g_capturedMenuCommands;
+uint64_t g_menuCaptureGeneration = 0;
 
 uint64_t ComputeByteHash64(const void* data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -186,12 +197,13 @@ IconBitmap RecolorProxyTrayIcon(const IconBitmap& src, bool isOrange) {
     return out;
 }
 
-// 实时检测 Clash / v2rayN 当前是否已开启系统代理或 TUN 节点运行
+// 实时检测 Clash / v2rayN / Karing 当前是否已开启系统代理或 TUN 节点运行
 bool QueryLiveProxyActiveState(const std::wstring& pinKey, const std::wstring& exePath) {
     const bool isClash = (pinKey == L"clash-verge" || pinKey == L"clash" || pinKey == L"flclash" ||
                           pinKey == L"mihomo-party");
     const bool isV2ray = (pinKey == L"v2rayn");
-    if (!isClash && !isV2ray) return false;
+    const bool isKaring = (pinKey == L"karing");
+    if (!isClash && !isV2ray && !isKaring) return false;
 
     DWORD proxyEnable = 0;
     wchar_t proxyServer[256]{};
@@ -231,7 +243,8 @@ bool QueryLiveProxyActiveState(const std::wstring& pinKey, const std::wstring& e
     }
 
     if (isClash) {
-        if (proxyEnable != 0 && wcsstr(proxyServer, L"1080") == nullptr) return true;
+        if (proxyEnable != 0 && proxyServer[0] != L'\0') return true;
+        if (autoConfigUrl[0] != L'\0') return true;
         // 检查 Clash Verge 的 verge.yaml 中是否开启了 enable_tun_mode: true
         const std::wstring vergeYaml =
             Str::ExpandEnv(L"%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\verge.yaml");
@@ -250,8 +263,14 @@ bool QueryLiveProxyActiveState(const std::wstring& pinKey, const std::wstring& e
         return false;
     }
 
+    if (isKaring) {
+        if (proxyEnable != 0 && proxyServer[0] != L'\0') return true;
+        if (autoConfigUrl[0] != L'\0') return true;
+        return false;
+    }
+
     if (isV2ray) {
-        if (proxyEnable != 0 && (proxyServer[0] == L'\0' || wcsstr(proxyServer, L"1080") != nullptr)) {
+        if (proxyEnable != 0 && proxyServer[0] != L'\0') {
             return true;
         }
         if (autoConfigUrl[0] != L'\0') return true;
@@ -398,7 +417,8 @@ bool IsKnownBackgroundTrayExecutable(const std::wstring& exeNameLower) {
         L"foobar2000.exe",       L"musicbee.exe",        L"wallpaper32.exe",      L"wallpaper64.exe",
         L"lively.exe",           L"pddworkbench.exe",    L"pddim.exe",            L"pinduoduo.exe",
         L"pddmerchant.exe",      L"windhawk.exe",        L"360tray.exe",          L"360safe.exe",
-        L"360sdtray.exe",        L"360sd.exe",
+        L"360sdtray.exe",        L"360sd.exe",           L"wegame.exe",           L"mumumultiplayer.exe",
+        L"mumunxmain.exe",       L"nemumultiplayer.exe", L"mumuplayer.exe",
     };
     for (const wchar_t* k : kKnown) {
         if (exeNameLower == k) return true;
@@ -540,6 +560,27 @@ bool IsSystemNoiseProcess(const std::wstring& exeNameLower) {
         L"crashhandler.exe",
         L"googleupdate.exe",
         L"microsoftedgeupdate.exe",
+        L"doubaolinkrouter.exe",
+        L"doubao_update.exe",
+        L"doubaoupdater.exe",
+        L"doubaoservice.exe",
+        // BUG-6/7/8：过滤 MuMu 虚拟化后台服务、ToDesk 守护/会话子进程与 WeGame TGP 辅助守护进程，杜绝托盘污染与串窗误唤醒
+        L"mumumanager.exe",
+        L"mumuvmmsvc.exe",
+        L"mumuvmmheadless.exe",
+        L"mumuconsole.exe",
+        L"nemuheadless.exe",
+        L"nemusvc.exe",
+        L"todesk_service.exe",
+        L"todesk_session.exe",
+        L"todesk_lite.exe",
+        L"tgp_daemon.exe",
+        L"taslogin.exe",
+        L"crossproxy.exe",
+        L"wegame_helper.exe",
+        L"wegame.external.exe",
+        L"tensafe_1.exe",
+        L"tensafe_2.exe",
     };
     for (const wchar_t* s : kSkip) {
         if (exeNameLower == s) return true;
@@ -580,6 +621,7 @@ std::wstring ComputeTrayPinKey(const std::wstring& exePath) {
     }
     const std::wstring low = AppResolver::NormalizeLower(stem);
     if (low == L"douyin_tray") return L"douyin";
+    if (low == L"steamwebhelper") return L"steam";
     if (low == L"wechat") return L"weixin";
     if (low.find(L"gameviewer") == 0) return L"gameviewer";
     if (low == L"league of legends") return L"leagueoflegends_game";
@@ -605,6 +647,7 @@ std::wstring CleanTrayFriendlyName(const std::wstring& exePath, const std::wstri
     if (lower == L"clash-verge" || lower == L"clash") return L"Clash Verge";
     if (lower == L"gameviewer") return L"UU远程";
     if (lower == L"douyin_tray" || lower == L"douyin") return L"抖音";
+    if (lower == L"steam" || lower == L"steamwebhelper") return L"Steam";
     if (lower == L"chrome") return L"Chrome";
     if (lower == L"antigravity") return L"Antigravity";
     if (lower == L"workbuddy") return L"WorkBuddy";
@@ -709,9 +752,30 @@ void CollectFromHwnd(IUIAutomation* uia, HWND rootHwnd, bool fromOverflow,
     }
 }
 
-// 实时探测系统内拥有真实托盘回调窗口 (HWND_MESSAGE / 顶层隐藏托盘宿主窗) 的全部进程 PID 与回调句柄
-std::unordered_map<DWORD, HWND> CollectLiveTrayCallbackWindows() {
-    std::unordered_map<DWORD, HWND> pidToTrayHwnd;
+// 轻量查询进程镜像路径（仅在少数需要区分空壳托盘类名的分支调用，兼容单测 OpenProcess/QueryFullProcessImageNameW 宏桩）
+std::wstring QueryTrayProcessImageNameLower(DWORD pid) {
+    if (pid <= 4 || pid == GetCurrentProcessId()) return {};
+    winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    if (!process) return {};
+    wchar_t buffer[2048]{};
+    DWORD count = ARRAYSIZE(buffer);
+    if (!QueryFullProcessImageNameW(process.get(), 0, buffer, &count) || !count) return {};
+    return AppResolver::NormalizeLower(std::filesystem::path(std::wstring(buffer, count)).filename().wstring());
+}
+
+struct LiveTrayWindows {
+    std::unordered_set<DWORD> presencePids;
+    std::unordered_map<DWORD, HWND> protocolByPid;
+};
+
+// 实时探测系统内拥有真实托盘回调窗口 (HWND_MESSAGE / 顶层隐藏托盘宿主窗) 的全部进程 PID 与已认证协议回调句柄。
+// 关键防线：presencePids 仅用于确认进程存在活跃托盘（兼容未知协议软件不丢图标）；
+// protocolByPid 严格只收录 ClassifyTrayCallbackWindow 认证且非空壳的真实协议回调窗，
+// 防止 HWND_MESSAGE 中的辅助窗（如 DouyinTray_UAM_Window_Class / TrayClientTaskRunnerWindow）抢绑 callbackProof
+// 导致 UniqueTrayCallback 永久冲突（blocked=1 / dispatch=1）。
+LiveTrayWindows CollectLiveTrayCallbackWindows() {
+    LiveTrayWindows out;
+    std::unordered_set<DWORD> ambiguousProtocolPids;
     auto inspectHwnd = [&](HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
         DWORD pid = 0;
@@ -723,28 +787,39 @@ std::unordered_map<DWORD, HWND> CollectLiveTrayCallbackWindows() {
         wchar_t title[128]{};
         InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
 
+        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"TrayNotifyWnd") == 0) {
+            return;
+        }
+        if (wcscmp(cls, L"Chrome_StatusTrayWindow") == 0 &&
+            tray_wake::IsIgnoredDummyTrayWindow(QueryTrayProcessImageNameLower(pid), cls)) {
+            return;
+        }
+
+        const auto spec = tray_wake::ClassifyTrayCallbackWindow(cls, title, IsWindowVisible(hwnd) != FALSE);
+        if (spec.protocol != tray_wake::TrayWakeProtocol::None) {
+            out.presencePids.insert(pid);
+            if (!ambiguousProtocolPids.contains(pid)) {
+                auto [it, inserted] = out.protocolByPid.emplace(pid, hwnd);
+                if (!inserted && it->second != hwnd) {
+                    out.protocolByPid.erase(it);
+                    ambiguousProtocolPids.insert(pid);
+                }
+            }
+            return;
+        }
+
         // 需求 7 防线：不再将任意隐藏的 WindowsForms10.Window.* 一律视作活跃托盘图标，
         // 防止并无托盘图标或已 NIM_DELETE 的 .NET 后台工具/输入法辅助窗永久残留在菜单栏！
-        const bool isWpfTraySink =
-            (wcscmp(cls, L"WindowMessageSink") == 0 || wcsncmp(cls, L"WPFTaskbarIcon", 14) == 0 ||
-             wcsncmp(cls, L"H.NotifyIcon_", 13) == 0 ||
-             (wcsncmp(cls, L"HwndWrapper[Mochi.Desktop", 25) == 0 && GetWindow(hwnd, GW_OWNER) == nullptr));
-        const bool isTrayCallback =
-            isWpfTraySink ||
-            wcscmp(cls, L"Gemini.AppLauncher.MessageWindow") == 0 ||
-            wcscmp(cls, L"ListaryRustTrayHost") == 0 ||
+        const bool isTrayPresenceHint =
             (wcsstr(cls, L"Tray") != nullptr || wcsstr(cls, L"tray") != nullptr ||
              wcsstr(cls, L"NotifyIcon") != nullptr || wcsstr(cls, L"notifyicon") != nullptr ||
              wcsstr(cls, L"StatusIcon") != nullptr || wcsstr(cls, L"SysTray") != nullptr ||
              wcsstr(cls, L"TaskbarIcon") != nullptr || wcsstr(cls, L"TASKBAR") != nullptr ||
-             wcscmp(cls, L"QSystemTrayIconSys") == 0 ||
-             wcsstr(title, L"Tray") != nullptr || wcsstr(title, L"NotifyIcon") != nullptr ||
-             _wcsicmp(title, L"CA4BDE8A-7139-44FE-96B2-9CF79E381B20") == 0);
-        if (isTrayCallback && wcscmp(cls, L"Shell_TrayWnd") != 0 &&
-            wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0 && wcscmp(cls, L"TrayNotifyWnd") != 0) {
-            if (pidToTrayHwnd.find(pid) == pidToTrayHwnd.end()) {
-                pidToTrayHwnd[pid] = hwnd;
-            }
+             wcsstr(title, L"Tray") != nullptr || wcsstr(title, L"NotifyIcon") != nullptr);
+        if (isTrayPresenceHint) {
+            out.presencePids.insert(pid);
         }
     };
 
@@ -763,7 +838,7 @@ std::unordered_map<DWORD, HWND> CollectLiveTrayCallbackWindows() {
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&sctx));
-    return pidToTrayHwnd;
+    return out;
 }
 
 bool IsSolidWhitePlaceholderIcon(const IconBitmap& bmp) {
@@ -841,16 +916,39 @@ bool IsBogusHelperWindow(HWND hwnd, const std::wstring& exeNameLower, bool requi
 
     wchar_t title[160]{};
     InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
-    if (!title[0]) return true;
-    if (_wcsnicmp(title, L"GDI+ Window", 11) == 0 || wcsstr(title, L"PreviewPopup") != nullptr ||
+    const bool helperCaption = !title[0] || _wcsnicmp(title, L"GDI+ Window", 11) == 0 ||
+        wcsstr(title, L"PreviewPopup") != nullptr ||
         _wcsicmp(title, L"Default IME") == 0 || _wcsicmp(title, L"MSCTFIME UI") == 0 ||
         _wcsicmp(title, L"DesktopWindowXamlSource") == 0 || wcsstr(title, L"BroadcastEventWindow") != nullptr ||
         wcsstr(title, L"TrayIconMessageWindow") != nullptr || _wcsicmp(title, L"HiddenWindow") == 0 ||
         _wcsicmp(title, L"LauncherSearchWindow") == 0 || _wcsicmp(title, L"CrossDeviceResumeWindow") == 0 ||
         _wcsicmp(title, L"MS_WebcheckMonitor") == 0 ||
         wcsstr(title, L"tgp_cross_mgs_wnd") != nullptr || wcsstr(title, L"cross_mgs") != nullptr ||
-        _wcsicmp(title, L"CA4BDE8A-7139-44FE-96B2-9CF79E381B20") == 0) {
-        return true;
+        _wcsicmp(title, L"CA4BDE8A-7139-44FE-96B2-9CF79E381B20") == 0;
+    if (helperCaption) {
+        // A document may use one of these captions, or have no caption.
+        // Only a visible, usable main-window shape can outweigh weak text.
+        const bool hasMainStyle = (ex & WS_EX_APPWINDOW) != 0 ||
+            (style & (WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 ||
+            (style & WS_CAPTION) == WS_CAPTION;
+        if (!visible || !cls[0] || exeNameLower.empty() || hasOwner || !hasMainStyle ||
+            (ex & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) return true;
+        RECT rc{};
+        if (IsIconic(hwnd)) {
+            WINDOWPLACEMENT placement{sizeof(placement)};
+            if (!GetWindowPlacement(hwnd, &placement)) return true;
+            rc = placement.rcNormalPosition;
+        } else if (!GetWindowRect(hwnd, &rc)) {
+            return true;
+        }
+        if (static_cast<int64_t>(rc.right) - rc.left < 140 ||
+            static_cast<int64_t>(rc.bottom) - rc.top < 100) return true;
+        if ((ex & WS_EX_LAYERED) != 0) {
+            BYTE alpha = 0;
+            DWORD flags = 0;
+            if (!GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) ||
+                (flags & LWA_ALPHA) == 0 || alpha == 0) return true;
+        }
     }
 
     if (!visible && requireMainSizeWhenHidden) {
@@ -887,6 +985,198 @@ bool IsBogusHelperWindow(HWND hwnd, const std::wstring& exeNameLower, bool requi
 }
 
 // 实时跨多进程查找目标后台应用的最佳主窗口（strictPidOnly=true 时严格限定 hintPid，用于微信/千牛多开隔离）：
+enum class TrayProcess { Match, OtherOrGone, Unknown };
+
+TrayProcess VerifyTrayPid(DWORD pid, const std::wstring& expected) {
+    if (pid <= 4 || pid == GetCurrentProcessId()) return TrayProcess::OtherOrGone;
+    if (expected.empty()) return TrayProcess::Unknown;
+    winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER
+                           ? TrayProcess::OtherOrGone : TrayProcess::Unknown;
+    const DWORD state = WaitForSingleObject(process.get(), 0);
+    if (state == WAIT_OBJECT_0) return TrayProcess::OtherOrGone;
+    if (state != WAIT_TIMEOUT) return TrayProcess::Unknown;
+    wchar_t buffer[2048]{};
+    DWORD count = ARRAYSIZE(buffer);
+    if (!QueryFullProcessImageNameW(process.get(), 0, buffer, &count) || !count)
+        return TrayProcess::Unknown;
+    return activation_tray::CompatibleImage(expected, std::wstring(buffer, count))
+               ? TrayProcess::Match : TrayProcess::OtherOrGone;
+}
+
+// Selected rows carry the process lifetime as well as HWND/PID/TID epochs. A recycled
+// primary PID is never enough to authorize a newly created window or another account.
+uint64_t TrayBirth(DWORD pid) {
+    if (pid <= 4 || pid == GetCurrentProcessId()) return 0;
+    winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    FILETIME creation{}, exited{}, kernel{}, user{};
+    if (!process || !GetProcessTimes(process.get(), &creation, &exited, &kernel, &user)) return 0;
+    return (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+}
+
+bool SameTrayLifetime(const BackgroundTrayApp& app) {
+    return (!app.processBirth || app.processBirth == TrayBirth(app.pid)) &&
+           (!app.callbackBirth || app.callbackBirth == TrayBirth(app.callbackProof.pid));
+}
+
+bool TrayHasUid(const BackgroundTrayApp& app) {
+    return app.notifyUidKnown || app.notifyUid != 0;
+}
+
+DWORD TrayUid(const BackgroundTrayApp& app, DWORD missing) {
+    return TrayHasUid(app) ? app.notifyUid : missing;
+}
+
+uint64_t NextTrayEvent() {
+    static std::atomic<uint64_t> next{0};
+    return ++next;
+}
+
+// Log facts, not application names, user titles, labels, paths, raw process
+// IDs, window handles or icon IDs. The event counter is local to this process.
+void TraceTraySelection(uint64_t event, const BackgroundTrayApp& app, unsigned action) {
+    LOG(L"Tray event=%llu source=%u action=%u cache(pid=%d born=%d main=%d callback=%d uid=%d)",
+        event, static_cast<unsigned>(app.origin), action, app.pid != 0, app.processBirth != 0,
+        static_cast<bool>(app.mainProof), static_cast<bool>(app.callbackProof), TrayHasUid(app));
+}
+
+bool TrayAccountSlot(const BackgroundTrayApp& app) {
+    return app.isMultiInstanceAccount || app.pinKey.find(L'#') != std::wstring::npos;
+}
+
+// Last, memory-only comparison after any slow identity/provider checks.
+// Never keep the snapshot lock across an OS call, a provider or a dispatch.
+// A discovered callback can conflict with a new binding even when the
+// selected row itself originally had no callback.
+bool ScanTraySnapshot(const BackgroundTrayApp& app, bool byLabel, const activation_policy::WindowKey& actual,
+                      bool requirePanel, uint64_t& conflict) {
+    if (!app.pid || app.exePath.empty()) return false;
+    if (actual && app.callbackProof && !activation_policy::Same(app.callbackProof, actual)) return false;
+    const auto& callback = actual ? actual : app.callbackProof;
+    if (byLabel && TrayAccountSlot(app))
+        return false;  // Explorer exposes a label, not the identity of a particular account.
+    std::lock_guard lock(g_bgSnapshotMutex);
+    for (const auto& other : g_lastBgSnapshot) {
+        if (other.pid == app.pid && other.pinKey == app.pinKey &&
+            _wcsicmp(other.exePath.c_str(), app.exePath.c_str()) == 0) {
+            // Unequal epochs are not ordered. A generic row may be stale,
+            // but it can also be a replacement published during a slow check.
+            if (app.processBirth && other.processBirth && app.processBirth != other.processBirth) {
+                if (TrayAccountSlot(app) || TrayAccountSlot(other) ||
+                    (conflict && conflict != other.processBirth)) return false;
+                conflict = other.processBirth;
+                continue;
+            }
+            if (requirePanel && other.mainProof && !activation_policy::Same(app.mainProof, other.mainProof))
+                return false; // A newer captured panel supersedes this cross-process handoff.
+            if (other.notifyUidKnown != app.notifyUidKnown) {
+                // 允许源一(注册表)与源二/源三之间的瞬态 UID 补全差异，仅在双方均已知且明确不等时视作冲突
+            } else if (app.notifyUidKnown && other.notifyUidKnown && other.notifyUid != app.notifyUid) {
+                return false;
+            }
+            if (callback && other.callbackProof &&
+                !activation_policy::Same(callback, other.callbackProof)) return false;
+            continue;
+        }
+        // Strong ownership can conflict across roles, e.g. a stale callback
+        // row names the new primary of another account. The family PID list
+        // itself contains discovery hints, not proof of ownership.
+        const auto claimed = [&](DWORD id) {
+            return id && (id == other.pid || (other.mainProof && id == other.mainProof.pid) ||
+                          (other.callbackProof && id == other.callbackProof.pid));
+        };
+        if (claimed(app.pid) || (app.mainProof && claimed(app.mainProof.pid)) ||
+            (callback && claimed(callback.pid))) return false;
+        if (byLabel && (activation_tray::LabelScore(other.name, app.name, app.tooltip) ||
+                        activation_tray::LabelScore(other.tooltip, app.name, app.tooltip))) return false;
+    }
+    return true;
+}
+
+template<class Fresh = std::nullptr_t>
+bool TraySnapshotCurrent(const BackgroundTrayApp& app, bool byLabel = false,
+                         const activation_policy::WindowKey& actual = {}, bool requirePanel = false,
+                         const Fresh& fresh = nullptr) {
+    uint64_t conflict = 0;
+    if (!ScanTraySnapshot(app, byLabel, actual, requirePanel, conflict)) return false;
+    if (!conflict) return true;
+
+    // Only this ambiguous generic case pays for one extra primary lifetime
+    // read. The mutex is released. Check the action deadline again, then
+    // compare the latest rows once; do not chase another epoch or retry.
+    if (TrayBirth(app.pid) != app.processBirth) return false;
+    if constexpr (!std::is_same_v<Fresh, std::nullptr_t>) {
+        if (!fresh()) return false;
+    }
+    uint64_t last = 0;
+    return ScanTraySnapshot(app, byLabel, actual, requirePanel, last) && (!last || last == conflict);
+}
+
+bool TraySlotUnique(const BackgroundTrayApp& app, bool byLabel = false, bool requirePanel = false) {
+    return app.pid && !app.exePath.empty() && SameTrayLifetime(app) &&
+           TraySnapshotCurrent(app, byLabel, {}, requirePanel);
+}
+
+bool IsCurrentTrayWindow(HWND hwnd, const BackgroundTrayApp& app) {
+    const auto proof = Launcher::CurrentWindowKey(hwnd);
+    if (!proof) return false;
+    if ((app.isMultiInstanceAccount || app.pinKey.find(L'#') != std::wstring::npos) &&
+        proof.pid != app.pid && std::find(app.pids.begin(), app.pids.end(), proof.pid) == app.pids.end())
+        return false;
+    if (app.isVirtualGameWindow)
+        return proof.pid == app.pid && activation_policy::Same(proof, app.mainProof);
+    return VerifyTrayPid(proof.pid, app.exePath) == TrayProcess::Match;
+}
+
+void ForgetStaleWindows(BackgroundTrayApp& app) {
+    if (app.mainHwnd && (!activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(app.mainHwnd)) ||
+                         !IsCurrentTrayWindow(app.mainHwnd, app))) {
+        app.mainHwnd = nullptr;
+    }
+    if (app.trayCallbackHwnd &&
+        (!activation_policy::Same(app.callbackProof, Launcher::CurrentWindowKey(app.trayCallbackHwnd)) ||
+         !IsCurrentTrayWindow(app.trayCallbackHwnd, app))) {
+        app.trayCallbackHwnd = nullptr;
+        app.notifyUid = 0;
+        app.notifyUidKnown = false;
+    }
+}
+
+// A detached QQ/TIM conversation is not the application's main panel,
+// even when the old panel was destroyed instead of hidden. Keep this in
+// sync with the launcher's classification. Do not log a window title.
+bool TrayPanelCurrent(HWND hwnd, const std::wstring& lower) {
+    if (!hwnd) return false;
+    if (activation_tray::IsMainPanelTitle(lower, L"")) return true;
+    wchar_t title[32]{};
+    return InternalGetWindowText(hwnd, title, ARRAYSIZE(title)) && activation_tray::IsMainPanelTitle(lower, title);
+}
+
+// A real tray host may forward to the captured primary in another process.
+// This is not permission to scan a family for an arbitrary sibling, nor to
+// close that primary. The callback and the original panel must both survive.
+bool CapturedTrayPanelCurrent(const BackgroundTrayApp& app, const std::wstring& lower) {
+    if (!app.mainHwnd || !app.trayCallbackHwnd || !app.mainProof || !app.callbackProof ||
+        app.mainProof.pid != app.pid ||
+        !app.processBirth || !app.callbackBirth || !IsWindowVisible(app.mainHwnd)) return false;
+    const auto family = activation_tray::ImageFamily(lower);
+    if ((app.callbackProof.pid != app.pid && family == 0) ||
+        !TrayPanelCurrent(app.mainHwnd, lower) ||
+        !IsWindowEnabled(app.mainHwnd) || IsHungAppWindow(app.mainHwnd) ||
+        !activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(app.mainHwnd)) ||
+        !activation_policy::Same(app.callbackProof, Launcher::CurrentWindowKey(app.trayCallbackHwnd))) return false;
+    const auto parent = GetWindow(app.mainHwnd, GW_OWNER);
+    const auto owner = Launcher::CurrentWindowKey(parent);
+    if (parent && (!owner || owner.pid != app.pid)) return false;
+    return IsCurrentTrayWindow(app.mainHwnd, app) && IsCurrentTrayWindow(app.trayCallbackHwnd, app) &&
+           !Launcher::IsElevatedWindow(app.mainHwnd) && !Launcher::IsElevatedWindow(app.trayCallbackHwnd) &&
+           TraySlotUnique(app, false, true) && TrayPanelCurrent(app.mainHwnd, lower) &&
+           GetWindow(app.mainHwnd, GW_OWNER) == parent &&
+           (!parent || activation_policy::Same(owner, Launcher::CurrentWindowKey(parent))) &&
+           activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(app.mainHwnd)) &&
+           activation_policy::Same(app.callbackProof, Launcher::CurrentWindowKey(app.trayCallbackHwnd));
+}
+
 HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std::wstring& preferredTitle = {},
                            bool allowHidden = false, bool strictPidOnly = false) {
     std::wstring targetNameLower =
@@ -901,7 +1191,8 @@ HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std
     std::unordered_set<DWORD> familyPids;
     if (hintPid != 0) familyPids.insert(hintPid);
 
-    if (!strictPidOnly || familyPids.empty()) {
+    if (strictPidOnly && !hintPid) return nullptr;
+    if (!strictPidOnly) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{sizeof(pe)};
@@ -922,6 +1213,9 @@ HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std
                                 targetNameLower == L"aliim.exe") &&
                                (nmLow == L"aliworkbench.exe" || nmLow == L"qianniu.exe" || nmLow == L"aliim.exe")) {
                         match = true;
+                    } else if ((targetNameLower == L"steam.exe" && nmLow == L"steamwebhelper.exe") ||
+                               (targetNameLower == L"steamwebhelper.exe" && nmLow == L"steam.exe")) {
+                        match = true;
                     }
                     if (match) familyPids.insert(pe.th32ProcessID);
                 } while (Process32NextW(snap, &pe));
@@ -929,6 +1223,9 @@ HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std
             CloseHandle(snap);
         }
     }
+    std::erase_if(familyPids, [&](DWORD pid) {
+        return VerifyTrayPid(pid, exePath) != TrayProcess::Match;
+    });
     if (familyPids.empty()) return nullptr;
 
     struct SearchCtx {
@@ -976,6 +1273,7 @@ HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std
             GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
             wchar_t title[160]{};
             InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
+            if (!activation_tray::IsMainPanelTitle(c->exeNameLower, title)) return TRUE;
             if (title[0] && !c->prefTitleLower.empty()) {
                 const std::wstring tLow = AppResolver::NormalizeLower(title);
                 if (tLow == c->prefTitleLower) score += 55;
@@ -1028,13 +1326,29 @@ HWND FindBestAppMainWindow(const std::wstring& exePath, DWORD hintPid, const std
                     score -= 120;
                 }
             } else if (c->exeNameLower == L"wegame.exe") {
-                if (wcscmp(cls, L"CefTopWindow") == 0 || _wcsicmp(title, L"WeGame") == 0) {
-                    score += 155;
-                } else if (wcsstr(title, L"悬浮") != nullptr || wcsstr(title, L"迷你") != nullptr) {
-                    score -= 120;
+                WINDOWPLACEMENT wgWp{sizeof(wgWp)};
+                RECT wgRc{};
+                if (GetWindowPlacement(hwnd, &wgWp)) wgRc = wgWp.rcNormalPosition;
+                else GetWindowRect(hwnd, &wgRc);
+                const int wgW = wgRc.right - wgRc.left;
+                const int wgH = wgRc.bottom - wgRc.top;
+                if (wgW < 480 || wgH < 340) return TRUE;
+                if (_wcsicmp(title, L"WeGame") == 0) {
+                    score += 190;
+                } else if (wcscmp(cls, L"CefTopWindow") == 0 && title[0] != L'\0' &&
+                           wcsstr(title, L"悬浮") == nullptr && wcsstr(title, L"迷你") == nullptr) {
+                    score += 110;
                 } else {
-                    score -= 40;
+                    score -= 100;
                 }
+            } else if (c->exeNameLower == L"todesk.exe") {
+                WINDOWPLACEMENT tdWp{sizeof(tdWp)};
+                RECT tdRc{};
+                if (GetWindowPlacement(hwnd, &tdWp)) tdRc = tdWp.rcNormalPosition;
+                else GetWindowRect(hwnd, &tdRc);
+                if ((tdRc.right - tdRc.left) < 520 || (tdRc.bottom - tdRc.top) < 360) return TRUE;
+                if (_wcsicmp(title, L"ToDesk") == 0) score += 190;
+                else if (wcsstr(title, L"远程") != nullptr || wcsstr(title, L"-") != nullptr) score -= 90;
             } else if (c->exeNameLower == L"league of legends.exe") {
                 if (wcscmp(cls, L"RiotWindowClass") == 0) {
                     score += 220;
@@ -1111,6 +1425,11 @@ std::wstring ResolveLaunchableMainExe(const std::wstring& exePath) {
         std::error_code ec;
         if (whMain != exePath && std::filesystem::exists(whMain, ec)) return whMain;
     }
+    if (fnLow == L"doubao.exe" || fnLow == L"doubaowork.exe") {
+        const std::wstring dbMain = tray_wake::NormalizeDoubaoLauncherExePath(exePath);
+        std::error_code ec;
+        if (dbMain != exePath && std::filesystem::exists(dbMain, ec)) return dbMain;
+    }
     if (const std::wstring main360 = tray_wake::Resolve360MainExeName(fnLow); !main360.empty()) {
         std::error_code ec;
         for (const auto& baseDir : {p.parent_path(), p.parent_path().parent_path(),
@@ -1118,6 +1437,27 @@ std::wstring ResolveLaunchableMainExe(const std::wstring& exePath) {
             if (baseDir.empty()) continue;
             const std::filesystem::path cand = baseDir / main360;
             if (std::filesystem::exists(cand, ec)) return cand.wstring();
+        }
+    }
+    if (fnLow == L"qqpctray.exe") {
+        std::error_code ec;
+        for (const auto& baseDir : {p.parent_path(), p.parent_path().parent_path()}) {
+            if (baseDir.empty()) continue;
+            if (std::filesystem::exists(baseDir / L"QQPCTray.exe", ec)) {
+                return (baseDir / L"QQPCTray.exe").wstring();
+            }
+            if (std::filesystem::exists(baseDir / L"QQPCMGR.exe", ec)) {
+                return (baseDir / L"QQPCMGR.exe").wstring();
+            }
+        }
+    }
+    if (fnLow == L"hipstray.exe") {
+        std::error_code ec;
+        for (const auto& baseDir : {p.parent_path(), p.parent_path().parent_path()}) {
+            if (baseDir.empty()) continue;
+            if (std::filesystem::exists(baseDir / L"HipsMain.exe", ec)) {
+                return (baseDir / L"HipsMain.exe").wstring();
+            }
         }
     }
     if (fnLow == L"wpscloudsvr.exe" || fnLow == L"wpsupdate.exe" || fnLow == L"wpsnotify.exe") {
@@ -1140,6 +1480,7 @@ DWORD QueryProcessIntegrityLevel(HANDLE hProc) {
     if (!hProc) return 0;
     HANDLE hTok = nullptr;
     if (!OpenProcessToken(hProc, TOKEN_QUERY, &hTok) || !hTok) return 0;
+    winrt::handle token{hTok};
     DWORD len = 0;
     GetTokenInformation(hTok, TokenIntegrityLevel, nullptr, 0, &len);
     DWORD il = 0;
@@ -1153,24 +1494,94 @@ DWORD QueryProcessIntegrityLevel(HANDLE hProc) {
             }
         }
     }
-    CloseHandle(hTok);
     return il;
 }
 
-void EnableCurrentProcessImpersonatePrivilege() {
-    HANDLE hTok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok) || !hTok) return;
-    TOKEN_PRIVILEGES tp{};
-    if (LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &tp.Privileges[0].Luid)) {
-        tp.PrivilegeCount = 1;
-        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+// 通过标准桌面 Explorer COM 接口 (IShellWindows -> IShellDispatch2::ShellExecute) 以中完整性降权拉起应用，
+// 完全避免 OpenProcessToken + DuplicateTokenEx + CreateProcessWithTokenW 触发杀软高危启发式误报！
+bool TryShellDispatchExecuteViaExplorer(const std::wstring& target, const std::wstring& extraArgs,
+                                        const std::wstring& workDir, const std::function<bool()>& confirm) {
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    struct ComScope {
+        HRESULT hr = E_FAIL;
+        ComScope() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+        ~ComScope() {
+            if (SUCCEEDED(hr)) CoUninitialize();
+        }
+    } com;
+
+    winrt::com_ptr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(shellWindows.put()))) ||
+        !shellWindows) {
+        return false;
     }
-    CloseHandle(hTok);
+
+    VARIANT vtLoc{};
+    vtLoc.vt = VT_I4;
+    vtLoc.lVal = CSIDL_DESKTOP;
+    VARIANT vtEmpty{};
+    vtEmpty.vt = VT_EMPTY;
+    long desktopHwnd = 0;
+    winrt::com_ptr<IDispatch> dispDesktop;
+    if (FAILED(shellWindows->FindWindowSW(&vtLoc, &vtEmpty, SWC_DESKTOP, &desktopHwnd, SWFO_NEEDDISPATCH,
+                                          dispDesktop.put())) ||
+        !dispDesktop) {
+        return false;
+    }
+
+    winrt::com_ptr<IServiceProvider> sp;
+    if (FAILED(dispDesktop->QueryInterface(IID_PPV_ARGS(sp.put()))) || !sp) return false;
+
+    winrt::com_ptr<IShellBrowser> browser;
+    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.put()))) || !browser) return false;
+
+    winrt::com_ptr<IShellView> view;
+    if (FAILED(browser->QueryActiveShellView(view.put())) || !view) return false;
+
+    winrt::com_ptr<IDispatch> dispView;
+    if (FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(dispView.put()))) || !dispView) return false;
+
+    winrt::com_ptr<IShellFolderViewDual> folderView;
+    if (FAILED(dispView->QueryInterface(IID_PPV_ARGS(folderView.put()))) || !folderView) return false;
+
+    winrt::com_ptr<IDispatch> dispApp;
+    if (FAILED(folderView->get_Application(dispApp.put())) || !dispApp) return false;
+
+    winrt::com_ptr<IShellDispatch2> shellDisp;
+    if (FAILED(dispApp->QueryInterface(IID_PPV_ARGS(shellDisp.put()))) || !shellDisp) return false;
+
+    if (!confirm()) return false;
+    BSTR bFile = SysAllocString(target.c_str());
+    VARIANT vArgs{};
+    vArgs.vt = VT_BSTR;
+    vArgs.bstrVal = SysAllocString(extraArgs.c_str());
+    VARIANT vDir{};
+    vDir.vt = VT_BSTR;
+    vDir.bstrVal = SysAllocString(workDir.c_str());
+    VARIANT vOp{};
+    vOp.vt = VT_BSTR;
+    vOp.bstrVal = SysAllocString(L"open");
+    VARIANT vShow{};
+    vShow.vt = VT_I4;
+    vShow.lVal = SW_SHOWNORMAL;
+
+    const HRESULT hrExec = shellDisp->ShellExecute(bFile, vArgs, vDir, vOp, vShow);
+
+    SysFreeString(bFile);
+    VariantClear(&vArgs);
+    VariantClear(&vDir);
+    VariantClear(&vOp);
+    return SUCCEEDED(hrExec);
+#endif
 }
 
-// 使用与桌面 Shell (explorer.exe) 一致的令牌和正确安装目录拉起单实例应用
-bool LaunchDeElevatedViaExplorerToken(const std::wstring& exePath, const std::wstring& extraArgs = {}) {
+// 使用与桌面 Shell (explorer.exe) 一致的完整性级别和正确安装目录拉起单实例应用
+bool LaunchDeElevatedViaExplorerToken(const std::wstring& exePath, const std::wstring& extraArgs,
+                                     const std::function<bool()>& confirm) {
     const std::wstring target = ResolveLaunchableMainExe(exePath);
     if (target.empty()) return false;
     const std::wstring workDir = Str::ParentDirectory(target);
@@ -1180,43 +1591,22 @@ bool LaunchDeElevatedViaExplorerToken(const std::wstring& exePath, const std::ws
     HWND shellHwnd = GetShellWindow();
     DWORD shellPid = 0;
     if (shellHwnd) GetWindowThreadProcessId(shellHwnd, &shellPid);
-    if (shellPid != 0) {
-        if (HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shellPid)) {
-            const DWORD selfIl = QueryProcessIntegrityLevel(GetCurrentProcess());
-            const DWORD shellIl = QueryProcessIntegrityLevel(hProc);
-            if (selfIl > shellIl && shellIl != 0) {
-                EnableCurrentProcessImpersonatePrivilege();
-                HANDLE hTok = nullptr;
-                if (OpenProcessToken(hProc, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &hTok) && hTok) {
-                    HANDLE hDup = nullptr;
-                    if (DuplicateTokenEx(hTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary,
-                                         &hDup) &&
-                        hDup) {
-                        STARTUPINFOW si{sizeof(si)};
-                        PROCESS_INFORMATION pi{};
-                        std::wstring cmd = fullCmd;
-                        if (CreateProcessWithTokenW(hDup, LOGON_WITH_PROFILE, target.c_str(), cmd.data(), 0,
-                                                    nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si,
-                                                    &pi)) {
-                            CloseHandle(pi.hThread);
-                            CloseHandle(pi.hProcess);
-                            CloseHandle(hDup);
-                            CloseHandle(hTok);
-                            CloseHandle(hProc);
-                            return true;
-                        }
-                        CloseHandle(hDup);
-                    }
-                    CloseHandle(hTok);
-                }
-            }
-            CloseHandle(hProc);
-        }
+    // Choose one normal launch path. Never fall through from a lower-
+    // integrity shell's rejection to a privileged copy of this process.
+    const DWORD selfIl = QueryProcessIntegrityLevel(GetCurrentProcess());
+    if (!selfIl) return false;
+    if (selfIl > SECURITY_MANDATORY_MEDIUM_RID) {
+        winrt::handle shell{shellPid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid) : nullptr};
+        if (!shell) return false;
+        const DWORD shellIl = QueryProcessIntegrityLevel(shell.get());
+        if (!shellIl || shellIl > SECURITY_MANDATORY_MEDIUM_RID) return false;
+        return TryShellDispatchExecuteViaExplorer(target, extraArgs, workDir, confirm);
     }
 
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     std::wstring cmd = fullCmd;
+    if (!confirm()) return false;
     if (CreateProcessW(target.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
                        workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
@@ -1224,78 +1614,126 @@ bool LaunchDeElevatedViaExplorerToken(const std::wstring& exePath, const std::ws
         return true;
     }
 
-    SHELLEXECUTEINFOW sei{sizeof(sei)};
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpFile = target.c_str();
-    sei.lpParameters = extraArgs.empty() ? nullptr : extraArgs.c_str();
-    sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei) != FALSE;
+    return false;
 }
 
-bool TryInvokeInHwnd(IUIAutomation* uia, HWND rootHwnd, const std::wstring& targetName) {
-    if (!uia || !rootHwnd || !IsWindow(rootHwnd) || targetName.empty()) return false;
-
-    winrt::com_ptr<IUIAutomationElement> rootEl;
-    if (FAILED(uia->ElementFromHandle(rootHwnd, rootEl.put())) || !rootEl) return false;
-
-    auto tryTriggerElement = [](IUIAutomationElement* el) -> bool {
-        if (!el) return false;
-        winrt::com_ptr<IUIAutomationInvokePattern> inv;
-        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(inv.put()))) && inv) {
-            return SUCCEEDED(inv->Invoke());
-        }
-        return false;
+// Resolve a single existing accessibility object. Do not show or modify
+// Explorer's windows, use a screen coordinate, or synthesize mouse input.
+// The shell can have more privileges than the sender. Never use it as a
+// way around a denied target, even if no callback HWND was discovered.
+bool TrayCanProxy(const BackgroundTrayApp& app) {
+    if ((app.mainHwnd && Launcher::IsElevatedWindow(app.mainHwnd)) ||
+        (app.trayCallbackHwnd && Launcher::IsElevatedWindow(app.trayCallbackHwnd))) return false;
+    const auto allowed = [](DWORD pid) {
+        winrt::handle held{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+        if (!held) return false;
+        const DWORD sender = QueryProcessIntegrityLevel(GetCurrentProcess());
+        const DWORD target = QueryProcessIntegrityLevel(held.get());
+        return sender && target && target <= sender;
     };
+    return allowed(app.pid) && (!app.callbackProof || app.callbackProof.pid == app.pid ||
+                                allowed(app.callbackProof.pid));
+}
 
-    // 1. 精确名称匹配
-    VARIANT varName{};
-    varName.vt = VT_BSTR;
-    varName.bstrVal = SysAllocString(targetName.c_str());
-    winrt::com_ptr<IUIAutomationCondition> cond;
-    const HRESULT hr = uia->CreatePropertyCondition(UIA_NamePropertyId, varName, cond.put());
-    SysFreeString(varName.bstrVal);
-    if (SUCCEEDED(hr) && cond) {
-        winrt::com_ptr<IUIAutomationElement> el;
-        if (SUCCEEDED(rootEl->FindFirst(TreeScope_Descendants, cond.get(), el.put())) && el) {
-            if (tryTriggerElement(el.get())) return true;
+bool InvokeKnownTrayObject(const BackgroundTrayApp& app, bool contextMenu,
+                           const std::function<bool()>& current,
+                           const std::function<bool()>& beforeInvoke = {}) {
+    if ((app.name.empty() && app.tooltip.empty()) || !current()) return false;
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto shell = Launcher::CurrentWindowKey(GetShellWindow());
+    const auto trayKey = Launcher::CurrentWindowKey(tray);
+    if (!shell || !trayKey || shell.pid != trayKey.pid) return false;
+    winrt::com_ptr<IUIAutomation> uia;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(uia.put()))) || !uia) return false;
+
+    VARIANT v{};
+    v.vt = VT_I4;
+    winrt::com_ptr<IUIAutomationCondition> button, list, condition;
+    v.lVal = UIA_ButtonControlTypeId;
+    if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, button.put()))) return false;
+    v.lVal = UIA_ListItemControlTypeId;
+    if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, list.put()))) return false;
+    if (FAILED(uia->CreateOrCondition(button.get(), list.get(), condition.put()))) return false;
+
+    auto read = [](IUIAutomationElement* el, auto method) {
+        BSTR value = nullptr;
+        const HRESULT hr = (el->*method)(&value);
+        std::wstring text;
+        if (SUCCEEDED(hr) && value) text.assign(value, SysStringLen(value));
+        SysFreeString(value);
+        return text;
+    };
+    auto score = [&](IUIAutomationElement* el, bool trayContainer) {
+        int pid = 0;
+        BOOL enabled = FALSE;
+        if (FAILED(el->get_CurrentProcessId(&pid)) || static_cast<DWORD>(pid) != shell.pid ||
+            FAILED(el->get_CurrentIsEnabled(&enabled)) || !enabled) return 0;
+        const auto label = read(el, &IUIAutomationElement::get_CurrentName);
+        int rank = activation_tray::LabelScore(label, app.name, app.tooltip);
+        if (!rank && !app.name.empty() && label.size() > app.name.size() &&
+            _wcsnicmp(label.c_str(), app.name.c_str(), app.name.size()) == 0) {
+            const wchar_t sep = label[app.name.size()];
+            if (sep == L' ' || sep == L'-' || sep == L'\u2014' || sep == L':' || sep == L'\uFF1A' ||
+                sep == L'(' || sep == L'\uFF08' || sep == L'\n' || sep == L'\r') {
+                rank = 1;
+            }
         }
-    }
-
-    // 2. 安全子串匹配（仅在真实托盘容器内部匹配，严禁命中关闭/退出按钮）
-    const std::wstring targetLower = AppResolver::NormalizeLower(targetName);
-    if (targetLower.size() < 2) return false;
-
-    VARIANT varBtn{};
-    varBtn.vt = VT_I4;
-    varBtn.lVal = UIA_ButtonControlTypeId;
-    winrt::com_ptr<IUIAutomationCondition> btnCond;
-    if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, btnCond.put())) && btnCond) {
-        winrt::com_ptr<IUIAutomationElementArray> arr;
-        if (SUCCEEDED(rootEl->FindAll(TreeScope_Descendants, btnCond.get(), arr.put())) && arr) {
-            int count = 0;
-            arr->get_Length(&count);
-            for (int i = 0; i < count && i < 96; ++i) {
-                winrt::com_ptr<IUIAutomationElement> item;
-                if (FAILED(arr->GetElement(i, item.put())) || !item) continue;
-                BSTR bName = nullptr;
-                item->get_CurrentName(&bName);
-                std::wstring nm = bName ? std::wstring(bName) : L"";
-                if (bName) SysFreeString(bName);
-                if (nm.empty()) continue;
-                const std::wstring nmLower = AppResolver::NormalizeLower(nm);
-                if (nmLower.find(L"关闭") != std::wstring::npos || nmLower.find(L"退出") != std::wstring::npos ||
-                    nmLower.find(L"close") != std::wstring::npos || nmLower.find(L"quit") != std::wstring::npos) {
-                    continue;
-                }
-                if (nmLower.find(targetLower) != std::wstring::npos) {
-                    if (tryTriggerElement(item.get())) return true;
-                }
+        if (!rank) return 0;
+        const auto id = read(el, &IUIAutomationElement::get_CurrentAutomationId);
+        const auto cls = read(el, &IUIAutomationElement::get_CurrentClassName);
+        return activation_tray::AllowedSurface(trayContainer, id, cls) ? rank : 0;
+    };
+    activation_tray::Selection choice;
+    winrt::com_ptr<IUIAutomationElement> best;
+    activation_policy::WindowKey saved;
+    HWND container = nullptr;
+    int selectedRank = 0;
+    const HWND roots[]{FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr),
+                       FindWindowW(L"NotifyIconOverflowWindow", nullptr),
+                       FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr), tray};
+    for (HWND root : roots) {
+        if (!root) continue;
+        const auto key = Launcher::CurrentWindowKey(root);
+        if (!key || key.pid != shell.pid || !current()) return false;
+        winrt::com_ptr<IUIAutomationElement> element;
+        if (FAILED(uia->ElementFromHandle(root, element.put())) || !element) continue;
+        winrt::com_ptr<IUIAutomationElementArray> items;
+        if (FAILED(element->FindAll(TreeScope_Descendants, condition.get(), items.put())) || !items) continue;
+        int count = 0;
+        if (FAILED(items->get_Length(&count)) || count < 0 || count > 512) return false;
+        for (int i = 0; i < count; ++i) {
+            if (!current()) return false;
+            winrt::com_ptr<IUIAutomationElement> item;
+            if (FAILED(items->GetElement(i, item.put())) || !item) continue;
+            const int rank = score(item.get(), root != tray);
+            if (rank <= 0) continue;
+            BOOL same = FALSE;
+            if (best && FAILED(uia->CompareElements(best.get(), item.get(), &same))) return false;
+            if (choice.Consider(rank, same != FALSE)) {
+                best = item;
+                container = root;
+                saved = key;
+                selectedRank = rank;
             }
         }
     }
-    return false;
+    if (!choice.Unique() || !best) return false;
+    auto verified = [&] {
+        return current() && activation_policy::Same(saved, Launcher::CurrentWindowKey(container)) &&
+               activation_policy::Same(trayKey, Launcher::CurrentWindowKey(tray)) &&
+               score(best.get(), container != tray) == selectedRank && current();
+    };
+    if (contextMenu) {
+        auto provider = best.try_as<IUIAutomationElement3>();
+        return provider && verified() && (!beforeInvoke || beforeInvoke()) &&
+               SUCCEEDED(provider->ShowContextMenu());
+    }
+    winrt::com_ptr<IUIAutomationInvokePattern> invoke;
+    return SUCCEEDED(best->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.put()))) &&
+           invoke && verified() && (!beforeInvoke || beforeInvoke()) && SUCCEEDED(invoke->Invoke());
 }
+
 
 }  // namespace
 
@@ -1578,41 +2016,59 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         CloseHandle(snap);
     }
 
+    auto mergeGroupPids = [](ProcGroup& dst, const ProcGroup& src) {
+        for (DWORD p : src.pids) {
+            if (std::find(dst.pids.begin(), dst.pids.end(), p) == dst.pids.end()) {
+                dst.pids.push_back(p);
+            }
+        }
+    };
     auto mergeFamily = [&](const wchar_t* a, const wchar_t* b) {
         auto itA = runningByName.find(a);
         auto itB = runningByName.find(b);
-        if (itA != runningByName.end() && itB != runningByName.end()) {
-            for (DWORD p : itB->second.pids) {
-                if (std::find(itA->second.pids.begin(), itA->second.pids.end(), p) == itA->second.pids.end()) {
-                    itA->second.pids.push_back(p);
-                }
-            }
-            for (DWORD p : itA->second.pids) {
-                if (std::find(itB->second.pids.begin(), itB->second.pids.end(), p) == itB->second.pids.end()) {
-                    itB->second.pids.push_back(p);
-                }
+        if (itA == runningByName.end() || itB == runningByName.end()) return;
+        const bool compat = (itA->second.exePath.empty() || itB->second.exePath.empty())
+                                ? true
+                                : activation_tray::CompatibleImage(itA->second.exePath, itB->second.exePath);
+        if (!compat) return;
+        mergeGroupPids(itA->second, itB->second);
+        mergeGroupPids(itB->second, itA->second);
+        if (!itA->second.exePath.empty() && !itB->second.exePath.empty()) {
+            const std::wstring pathA = AppResolver::NormalizeLower(itA->second.exePath);
+            const std::wstring pathB = AppResolver::NormalizeLower(itB->second.exePath);
+            auto pA = runningByPath.find(pathA);
+            auto pB = runningByPath.find(pathB);
+            if (pA != runningByPath.end() && pB != runningByPath.end()) {
+                mergeGroupPids(pA->second, pB->second);
+                mergeGroupPids(pB->second, pA->second);
             }
         }
     };
     mergeFamily(L"weixin.exe", L"wechat.exe");
     mergeFamily(L"douyin_tray.exe", L"douyin.exe");
+    mergeFamily(L"steam.exe", L"steamwebhelper.exe");
     mergeFamily(L"aliworkbench.exe", L"qianniu.exe");
     mergeFamily(L"aliworkbench.exe", L"aliim.exe");
     mergeFamily(L"geminiapplauncher.exe", L"gemini.exe");
     mergeFamily(L"listary.exe", L"listaryservice.exe");
 
     // 实时采集系统内真正存活的托盘回调窗口与会话存活窗口属主集合（零跨进程侵入、亚毫秒完成）
-    const auto liveTrayCallbackByPid = CollectLiveTrayCallbackWindows();
+    const auto liveTrayWindows = CollectLiveTrayCallbackWindows();
+    const auto& liveTrayPresencePids = liveTrayWindows.presencePids;
+    const auto& liveTrayCallbackByPid = liveTrayWindows.protocolByPid;
     const auto pidsWithLiveWindow = CollectPidsWithAnyLiveSessionWindow();
     auto groupHasLiveTrayCallback = [&](const ProcGroup& pg, HWND* outCb = nullptr) -> bool {
+        if (outCb) *outCb = nullptr;
+        bool hasPresence = false;
         for (DWORD p : pg.pids) {
             auto it = liveTrayCallbackByPid.find(p);
             if (it != liveTrayCallbackByPid.end()) {
                 if (outCb) *outCb = it->second;
                 return true;
             }
+            if (liveTrayPresencePids.contains(p)) hasPresence = true;
         }
-        return false;
+        return hasPresence;
     };
     auto groupOwnsAnyLiveWindow = [&](const ProcGroup& pg) -> bool {
         for (DWORD p : pg.pids) {
@@ -1760,33 +2216,49 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         return true;
     };
 
-    // 专项支持：千牛 (AliWorkbench.exe / Qianniu.exe / AliIM.exe) 多账号同时登录独立托盘项！
-    // 每个已登录千牛主窗口（无论当前可见还是已隐藏到系统托盘）各自生成一个可精准切回的独立托盘项，绝不互相覆盖！
+    // 专项支持：千牛 (AliWorkbench.exe / Qianniu.exe / AliIM.exe) 多账号同时登录独立托盘项（BUG-17 根治）！
+    // 千牛单账号在线时往往同时运行 AliWorkbench.exe（工作台 PID 1）与 AliIM.exe/附属宿主（旺旺接待中心 PID 2），
+    // 必须按 tray_wake::ExtractQianniuAccountKey(title) 跨 PID 合并同一账号并聚合全部关联 PID + 真实托盘回调句柄，
+    // 确保登录 2 个账号严格只显示 2 个图标（不再裂变为 4 个），且单开/双开均可精准点击唤起！
     {
         std::unordered_set<DWORD> qnPids;
+        std::unordered_set<DWORD> qnWorkbenchPids;
         std::wstring qnExePath;
         for (const wchar_t* qnName : {L"aliworkbench.exe", L"qianniu.exe", L"aliim.exe"}) {
             auto it = runningByName.find(qnName);
             if (it != runningByName.end()) {
-                if (qnExePath.empty() && !it->second.exePath.empty()) qnExePath = it->second.exePath;
-                for (DWORD p : it->second.pids) qnPids.insert(p);
+                const bool isWb = (wcscmp(qnName, L"aliim.exe") != 0);
+                if (isWb && qnExePath.empty() && !it->second.exePath.empty()) qnExePath = it->second.exePath;
+                for (DWORD p : it->second.pids) {
+                    qnPids.insert(p);
+                    if (isWb) qnWorkbenchPids.insert(p);
+                }
+            }
+        }
+        if (qnExePath.empty()) {
+            if (auto itIm = runningByName.find(L"aliim.exe"); itIm != runningByName.end()) {
+                qnExePath = itIm->second.exePath;
             }
         }
         if (!qnPids.empty()) {
             struct QnAccountWin {
                 HWND hwnd = nullptr;
                 DWORD pid = 0;
+                std::vector<DWORD> pids;
                 std::wstring title;
+                std::wstring accountKey;
                 int score = 0;
             };
             struct QnEnumCtx {
                 const std::unordered_set<DWORD>* pids = nullptr;
+                const std::unordered_set<DWORD>* workbenchPids = nullptr;
                 std::vector<QnAccountWin> accounts;
-            } qnCtx{&qnPids, {}};
+            } qnCtx{&qnPids, &qnWorkbenchPids, {}};
 
             EnumWindows(
                 [](HWND hwnd, LPARAM lp) -> BOOL {
                     auto* c = reinterpret_cast<QnEnumCtx*>(lp);
+                    if (!IsWindow(hwnd)) return TRUE;
                     DWORD pid = 0;
                     GetWindowThreadProcessId(hwnd, &pid);
                     if (pid == 0 || c->pids->find(pid) == c->pids->end()) return TRUE;
@@ -1798,17 +2270,26 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
                     wchar_t title[192]{};
                     InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
                     if (!title[0]) return TRUE;
-                    // 过滤浮窗/小挂件，保留真实千牛工作台/接待中心主窗口（含收起到托盘后的隐藏主窗）
+                    if (wcsstr(title, L"登录") != nullptr || wcsstr(title, L"设置") != nullptr ||
+                        wcsstr(title, L"更新") != nullptr) {
+                        return TRUE;
+                    }
                     const bool looksMain =
                         (wcscmp(cls, L"StandardFrame") == 0 || wcsstr(title, L"千牛") != nullptr ||
                          wcsstr(title, L"工作台") != nullptr || wcsstr(title, L"接待") != nullptr ||
                          wcsstr(title, L"旺旺") != nullptr || wcsncmp(cls, L"Chrome_WidgetWin_", 17) == 0 ||
                          wcsncmp(cls, L"Qt", 2) == 0);
                     if (!looksMain) return TRUE;
+                    std::wstring acctKey = tray_wake::ExtractQianniuAccountKey(title);
+                    if (acctKey.empty()) {
+                        acctKey = L"pid#" + std::to_wstring(pid);
+                    }
                     int score = 0;
+                    if (c->workbenchPids && c->workbenchPids->count(pid) > 0) score += 75;
                     if (wcscmp(cls, L"StandardFrame") == 0) score += 100;
-                    if (IsWindowVisible(hwnd)) score += 40;
-                    if (wcsstr(title, L"工作台") != nullptr || wcsstr(title, L"千牛") != nullptr) score += 30;
+                    if (IsWindowVisible(hwnd)) score += 60;
+                    if (wcsstr(title, L"工作台") != nullptr) score += 45;
+                    else if (wcsstr(title, L"千牛") != nullptr) score += 25;
                     WINDOWPLACEMENT wp{sizeof(wp)};
                     RECT rc{};
                     if (GetWindowPlacement(hwnd, &wp)) {
@@ -1819,48 +2300,92 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
                     const int w = std::max(0, static_cast<int>(rc.right - rc.left));
                     const int h = std::max(0, static_cast<int>(rc.bottom - rc.top));
                     score += std::min(50, (w * h) / 40000);
-                    // 按 PID/主窗去重：同一千牛实例进程仅保留评分最高的代表主窗，防止单开双窗（工作台+接待窗）误判双开
+
+                    // 核心去重：同一账号标识 (accountKey) 或同一 PID 严格归并为唯一千牛账号，并聚合其所有关联进程 PID！
                     for (auto& existing : c->accounts) {
-                        if (existing.hwnd == hwnd || existing.pid == pid) {
+                        const bool sameAccount =
+                            (existing.hwnd == hwnd) || (existing.pid == pid) ||
+                            (!acctKey.empty() && existing.accountKey == acctKey);
+                        if (sameAccount) {
+                            if (std::find(existing.pids.begin(), existing.pids.end(), pid) == existing.pids.end()) {
+                                existing.pids.push_back(pid);
+                            }
                             if (score > existing.score) {
-                                existing = {hwnd, pid, title, score};
+                                auto mergedPids = std::move(existing.pids);
+                                existing = {hwnd, pid, std::move(mergedPids), title, acctKey, score};
                             }
                             return TRUE;
                         }
                     }
-                    c->accounts.push_back({hwnd, pid, title, score});
+                    c->accounts.push_back({hwnd, pid, {pid}, title, acctKey, score});
                     return TRUE;
                 },
                 reinterpret_cast<LPARAM>(&qnCtx));
 
-            if (qnCtx.accounts.size() >= 2) {
+            // 无论单账号还是多账号，一律屏蔽附属 aliim.exe 再次在下方扫描中独立冒出第 2 个重复千牛/旺旺托盘图标！
+            seenPinKeys.insert(L"aliim");
+            for (const auto& [imPid, imExe] : pidToExePath) {
+                if (AppResolver::NormalizeLower(std::filesystem::path(imExe).filename().wstring()) == L"aliim.exe") {
+                    seenKeys.insert(AppResolver::NormalizeLower(imExe));
+                }
+            }
+
+            if (!qnCtx.accounts.empty()) {
+                // 先移除 NotifyIconSettings 阶段可能已推入的旧千牛/旺旺散装项，统一由已校验存活窗口的账号列表接管！
+                result.erase(
+                    std::remove_if(result.begin(), result.end(),
+                                   [](const BackgroundTrayApp& item) {
+                                       return item.pinKey == L"aliworkbench" || item.pinKey == L"qianniu" ||
+                                              item.pinKey == L"aliim" || item.pinKey == L"wangwang" ||
+                                              item.pinKey.rfind(L"aliworkbench#", 0) == 0;
+                                   }),
+                    result.end());
                 seenPinKeys.insert(L"aliworkbench");
                 seenPinKeys.insert(L"qianniu");
-                seenPinKeys.insert(L"aliim");
                 if (!qnExePath.empty()) seenKeys.insert(AppResolver::NormalizeLower(qnExePath));
 
-                size_t idx = 0;
+                const bool multiAccounts = (qnCtx.accounts.size() >= 2);
                 for (const auto& acct : qnCtx.accounts) {
                     if (result.size() >= maxCount) break;
-                    ++idx;
                     BackgroundTrayApp app;
-                    const auto itP = pidToExePath.find(acct.pid);
+                    DWORD primaryPid = acct.pid;
+                    for (DWORD candP : acct.pids) {
+                        if (qnWorkbenchPids.count(candP) > 0) {
+                            primaryPid = candP;
+                            break;
+                        }
+                    }
+                    const auto itP = pidToExePath.find(primaryPid);
                     app.exePath = (itP != pidToExePath.end() && !itP->second.empty())
                                       ? itP->second
                                       : (!qnExePath.empty() ? qnExePath : L"AliWorkbench.exe");
-                    app.pid = acct.pid;
-                    app.pids = {acct.pid};
+                    app.pid = primaryPid;
+                    app.pids = acct.pids;
+                    if (! multiAccounts) {
+                        for (DWORD p : qnPids) {
+                            if (std::find(app.pids.begin(), app.pids.end(), p) == app.pids.end()) {
+                                app.pids.push_back(p);
+                            }
+                        }
+                    }
                     app.mainHwnd = acct.hwnd;
-                    auto cbIt = liveTrayCallbackByPid.find(acct.pid);
-                    if (cbIt != liveTrayCallbackByPid.end()) app.trayCallbackHwnd = cbIt->second;
-                    app.tooltip = acct.title;
+                    for (DWORD candP : app.pids) {
+                        auto cbIt = liveTrayCallbackByPid.find(candP);
+                        if (cbIt != liveTrayCallbackByPid.end() && IsWindow(cbIt->second)) {
+                            app.trayCallbackHwnd = cbIt->second;
+                            break;
+                        }
+                    }
+                    app.tooltip = !acct.accountKey.empty() && acct.accountKey.rfind(L"pid#", 0) != 0
+                                      ? acct.accountKey
+                                      : acct.title;
                     app.name = acct.title;
                     if (app.name.find(L"千牛") == std::wstring::npos) {
                         app.name = L"千牛 - " + app.name;
                     }
-                    app.pinKey = L"aliworkbench#" +
-                                 std::to_wstring(reinterpret_cast<uintptr_t>(acct.hwnd));
-                    app.isMultiInstanceAccount = true;
+                    // 使用稳定的规范化账号键构造 pinKey（而非易随窗口隐藏重建变化的裸 HWND），杜绝固定状态丢失与死句柄残留！
+                    app.pinKey = multiAccounts ? (L"aliworkbench#" + acct.accountKey) : L"aliworkbench";
+                    app.isMultiInstanceAccount = multiAccounts;
                     seenPinKeys.insert(app.pinKey);
                     seenFriendlyNames.insert(AppResolver::NormalizeLower(app.name));
                     if (populateAppIcons(app, AppResolver::NormalizeLower(app.exePath), app.exePath,
@@ -1975,7 +2500,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
     auto appendAppFromGroup = [&](const ProcGroup& pg, const std::wstring& tip,
                                   const std::wstring& fallbackExe = {}, DWORD notifyUid = 0,
                                   const std::vector<uint8_t>& iconSnapPng = {},
-                                  HWND explicitTrayCb = nullptr) {
+                                  HWND explicitTrayCb = nullptr, bool uidKnown = false) {
         if (result.size() >= maxCount || pg.primaryPid == 0) return;
         const std::wstring resolvedExe = !pg.exePath.empty() ? pg.exePath : fallbackExe;
         const std::wstring effectivePath = !resolvedExe.empty() ? resolvedExe : pg.nameLower;
@@ -1985,16 +2510,17 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         if (pinKey == L"wechat") pinKey = L"weixin";
         if (pinKey == L"qianniu" || pinKey == L"aliim") pinKey = L"aliworkbench";
         const std::wstring dedupKey = AppResolver::NormalizeLower(effectivePath);
-        if (seenKeys.count(dedupKey) > 0 || (!pinKey.empty() && seenPinKeys.count(pinKey) > 0)) {
-            if (notifyUid != 0) {
-                for (auto& existing : result) {
-                    if (existing.pinKey == pinKey && existing.notifyUid == 0) {
-                        existing.notifyUid = notifyUid;
-                    }
-                }
-            }
-            return;
-        }
+        if (seenKeys.count(dedupKey)) return;
+        // A pin or a label can be shared by distinct installations. Retain
+        // each independently verified callback and never donate a UID, title,
+        // icon or HWND to a different path or an older registration.
+        const bool distinct = explicitTrayCb && !pinKey.empty() &&
+            std::any_of(result.begin(), result.end(), [&](const BackgroundTrayApp& other) {
+                return other.pinKey == pinKey && other.trayCallbackHwnd &&
+                       other.trayCallbackHwnd != explicitTrayCb &&
+                       AppResolver::NormalizeLower(other.exePath) != dedupKey;
+            });
+        if (!distinct && !pinKey.empty() && seenPinKeys.count(pinKey)) return;
         seenKeys.insert(dedupKey);
         if (!pinKey.empty()) seenPinKeys.insert(pinKey);
 
@@ -2006,13 +2532,14 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         app.tooltip = tip;
         app.pinKey = pinKey;
         app.notifyUid = notifyUid;
+        app.notifyUidKnown = uidKnown || notifyUid != 0;
         app.trayCallbackHwnd = explicitTrayCb;
         if (!app.trayCallbackHwnd) {
             groupHasLiveTrayCallback(pg, &app.trayCallbackHwnd);
         }
         app.name = CleanTrayFriendlyName(effectivePath, tip);
         const std::wstring friendlyNameLow = AppResolver::NormalizeLower(app.name);
-        if (!friendlyNameLow.empty() && !seenFriendlyNames.insert(friendlyNameLow).second) {
+        if (!friendlyNameLow.empty() && !seenFriendlyNames.insert(friendlyNameLow).second && !explicitTrayCb) {
             return;
         }
 
@@ -2035,8 +2562,8 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
     };
 
     // 2. 源一：交叉比对 HKCU\Control Panel\NotifyIconSettings 注册表（Windows 11 22H2+）
-    //    先按 pinKey 择优聚合同一软件的多条历史注册表子键，优先取含 IconSnapshot / InitialTooltip / 精确路径匹配 / IsPromoted 最高条目，
-    //    彻底杜绝旧空子键先占坑导致新图标与提示文本被丢弃！
+    // Registration evidence belongs to a live exact path. Keep the chosen
+    // row intact; stale rows for a same-named executable are not aliases.
     struct RegTrayCandidate {
         const ProcGroup* pg = nullptr;
         std::wstring normExe;
@@ -2045,6 +2572,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         std::vector<uint8_t> snapPng;
         HWND cbHwnd = nullptr;
         int score = 0;
+        bool uidKnown = false;
     };
     std::unordered_map<std::wstring, RegTrayCandidate> bestRegByPin;
     std::vector<std::wstring> bestRegOrder;
@@ -2088,11 +2616,10 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
             DWORD notifyUid = 0;
             DWORD uidType = 0;
             DWORD cbUid = sizeof(notifyUid);
-            if (RegQueryValueExW(sub, L"UID", nullptr, &uidType, reinterpret_cast<BYTE*>(&notifyUid),
-                                 &cbUid) != ERROR_SUCCESS ||
-                uidType != REG_DWORD) {
-                notifyUid = 0;
-            }
+            const bool uidKnown = RegQueryValueExW(sub, L"UID", nullptr, &uidType,
+                reinterpret_cast<BYTE*>(&notifyUid), &cbUid) == ERROR_SUCCESS &&
+                uidType == REG_DWORD && cbUid == sizeof(notifyUid);
+            if (!uidKnown) notifyUid = 0;
             DWORD isPromoted = 0;
             DWORD promType = 0;
             DWORD cbPromoted = sizeof(isPromoted);
@@ -2123,15 +2650,9 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
                 AppResolver::NormalizeLower(std::filesystem::path(normExe).filename().wstring());
             if (IsSystemNoiseProcess(fileNameLower)) continue;
 
-            const ProcGroup* pgPtr = nullptr;
-            bool exactPathHit = false;
-            if (auto itPath = runningByPath.find(normLower); itPath != runningByPath.end()) {
-                pgPtr = &itPath->second;
-                exactPathHit = true;
-            } else if (auto itName = runningByName.find(fileNameLower); itName != runningByName.end()) {
-                pgPtr = &itName->second;
-            }
-            if (!pgPtr) continue;
+            const auto itPath = runningByPath.find(normLower);
+            if (itPath == runningByPath.end()) continue;
+            const ProcGroup* pgPtr = &itPath->second;
 
             HWND cbHwnd = nullptr;
             bool isLiveTray =
@@ -2153,37 +2674,22 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
             // 只要该进程：(1) 当前真实存活且非系统噪音/多进程浏览器，(2) 在 NotifyIconSettings 中有真实图标快照或提示名/UID，
             // 且 (3) 当前会话内拥有存活窗口句柄（Shell_NotifyIconW 必绑存活 HWND，已退出软件与无窗口后台服务均为 false），即完整收录！
             if (!isLiveTray && !IsMultiProcNonTrayBrowser(fileNameLower) &&
-                (!snapPng.empty() || tipBuf[0] != L'\0' || isPromoted != 0 || notifyUid != 0) &&
+                (!snapPng.empty() || tipBuf[0] != L'\0' || isPromoted != 0 || uidKnown) &&
                 groupOwnsAnyLiveWindow(*pgPtr)) {
                 isLiveTray = true;
             }
             if (!isLiveTray) continue;
 
-            std::wstring pkey = ComputeTrayPinKey(!pgPtr->exePath.empty() ? pgPtr->exePath : normExe);
-            if (pkey == L"wechat") pkey = L"weixin";
-            if (pkey == L"qianniu" || pkey == L"aliim") pkey = L"aliworkbench";
-            const int sc = (exactPathHit ? 50 : 0) + (!snapPng.empty() ? 30 : 0) +
-                           (tipBuf[0] != L'\0' ? 15 : 0) + (isPromoted != 0 ? 10 : 0) +
-                           (notifyUid != 0 ? 5 : 0);
-            auto itBest = bestRegByPin.find(pkey);
+            const int sc = (!snapPng.empty() ? 30 : 0) + (tipBuf[0] ? 15 : 0) +
+                           (isPromoted ? 10 : 0) + (uidKnown ? 5 : 0);
+            const auto itBest = bestRegByPin.find(normLower);
             if (itBest == bestRegByPin.end()) {
-                bestRegOrder.push_back(pkey);
-                bestRegByPin.emplace(pkey, RegTrayCandidate{pgPtr, normExe, tipBuf, notifyUid,
-                                                            std::move(snapPng), cbHwnd, sc});
+                bestRegOrder.push_back(normLower);
+                bestRegByPin.emplace(normLower, RegTrayCandidate{pgPtr, normExe, tipBuf, notifyUid,
+                                                                std::move(snapPng), cbHwnd, sc, uidKnown});
             } else if (sc > itBest->second.score) {
-                if (notifyUid == 0 && itBest->second.notifyUid != 0) notifyUid = itBest->second.notifyUid;
-                if (snapPng.empty() && !itBest->second.snapPng.empty()) snapPng = std::move(itBest->second.snapPng);
-                if (!tipBuf[0] && !itBest->second.tip.empty()) {
-                    itBest->second.pg = pgPtr;
-                    itBest->second.normExe = normExe;
-                    itBest->second.notifyUid = notifyUid;
-                    itBest->second.snapPng = std::move(snapPng);
-                    itBest->second.cbHwnd = cbHwnd ? cbHwnd : itBest->second.cbHwnd;
-                    itBest->second.score = sc;
-                } else {
-                    itBest->second = RegTrayCandidate{pgPtr, normExe, tipBuf, notifyUid,
-                                                      std::move(snapPng), cbHwnd, sc};
-                }
+                itBest->second = RegTrayCandidate{pgPtr, normExe, tipBuf, notifyUid,
+                                                  std::move(snapPng), cbHwnd, sc, uidKnown};
             }
         }
         RegCloseKey(hNotify);
@@ -2191,16 +2697,26 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
     for (const auto& pk : bestRegOrder) {
         if (result.size() >= maxCount) break;
         const auto& c = bestRegByPin[pk];
-        appendAppFromGroup(*c.pg, c.tip, c.normExe, c.notifyUid, c.snapPng, c.cbHwnd);
+        appendAppFromGroup(*c.pg, c.tip, c.normExe, c.notifyUid, c.snapPng, c.cbHwnd, c.uidKnown);
     }
 
     // 3. 源二：扫描当前拥有真实实时托盘回调窗口 (HWND_MESSAGE / 顶层隐藏托盘窗) 的所有存活进程！
     //    注意：普通多进程浏览器（Chrome / Edge / Firefox / VSCode）自带空壳 Chrome_StatusTrayWindow，
     //    若未在系统托盘实际出现可见/溢出按钮则严格过滤，彻底杜绝顶部菜单栏出现无菜单的幽灵浏览器图标！
-    for (const auto& [cbPid, cbHwnd] : liveTrayCallbackByPid) {
+    for (const DWORD cbPid : liveTrayPresencePids) {
         if (result.size() >= maxCount) break;
         auto itNm = pidToNameLower.find(cbPid);
         if (itNm == pidToNameLower.end() || IsSystemNoiseProcess(itNm->second)) continue;
+        const auto image = pidToExePath.find(cbPid);
+        if (image == pidToExePath.end()) continue;
+        if (itNm->second == L"steamwebhelper.exe") {
+            const auto itSteam = runningByName.find(L"steam.exe");
+            if (itSteam != runningByName.end() &&
+                (itSteam->second.exePath.empty() ||
+                 activation_tray::CompatibleImage(itSteam->second.exePath, image->second))) {
+                continue;
+            }
+        }
         if (IsMultiProcNonTrayBrowser(itNm->second)) {
             const std::wstring stem = std::filesystem::path(itNm->second).stem().wstring();
             bool hasRealUiaBtn = false;
@@ -2213,9 +2729,11 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
             }
             if (!hasRealUiaBtn) continue;
         }
-        auto itPg = runningByName.find(itNm->second);
-        if (itPg != runningByName.end()) {
-            appendAppFromGroup(itPg->second, L"", L"", 0, {}, cbHwnd);
+        const auto byPath = runningByPath.find(AppResolver::NormalizeLower(image->second));
+        if (byPath != runningByPath.end()) {
+            const auto itProto = liveTrayCallbackByPid.find(cbPid);
+            HWND explicitCb = (itProto != liveTrayCallbackByPid.end()) ? itProto->second : nullptr;
+            appendAppFromGroup(byPath->second, L"", L"", 0, {}, explicitCb);
         }
     }
 
@@ -2303,6 +2821,12 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         }
     }
 
+    for (auto& app : result) {
+        app.mainProof = Launcher::CurrentWindowKey(app.mainHwnd);
+        app.callbackProof = Launcher::CurrentWindowKey(app.trayCallbackHwnd);
+        app.processBirth = TrayBirth(app.pid);
+        app.callbackBirth = app.callbackProof.pid == app.pid ? app.processBirth : TrayBirth(app.callbackProof.pid);
+    }
     std::sort(result.begin(), result.end(),
               [](const BackgroundTrayApp& a, const BackgroundTrayApp& b) { return a.name < b.name; });
 
@@ -2318,129 +2842,319 @@ std::vector<BackgroundTrayApp> TrayBridge::GetCachedBackgroundApps() {
     return g_lastBgSnapshot;
 }
 
-void TrayBridge::QuitBackgroundApp(const BackgroundTrayApp& app, std::function<void()> onCompleted) {
-    std::vector<DWORD> targetPids = app.pids;
-    if (targetPids.empty() && app.pid != 0) targetPids.push_back(app.pid);
-    const std::wstring exeNameLower =
-        AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
-    const std::wstring pinKey = app.pinKey;
-    const bool singleAccountOnly = (pinKey.find(L'#') != std::wstring::npos);
-
-    std::thread([targetPids = std::move(targetPids), exeNameLower, pinKey, singleAccountOnly,
-                 cb = std::move(onCompleted)]() {
-        try {
-            std::unordered_set<DWORD> allPids(targetPids.begin(), targetPids.end());
-            if (!singleAccountOnly) {
-                HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-                if (snap != INVALID_HANDLE_VALUE) {
-                    PROCESSENTRY32W pe{sizeof(pe)};
-                    if (Process32FirstW(snap, &pe)) {
-                        do {
-                            if (pe.th32ProcessID <= 4) continue;
-                            const std::wstring nm = AppResolver::NormalizeLower(pe.szExeFile);
-                            if ((!exeNameLower.empty() && nm == exeNameLower) ||
-                                (pinKey == L"weixin" && (nm == L"weixin.exe" || nm == L"wechat.exe")) ||
-                                (pinKey == L"douyin" && (nm == L"douyin.exe" || nm == L"douyin_tray.exe"))) {
-                                allPids.insert(pe.th32ProcessID);
-                            }
-                        } while (Process32NextW(snap, &pe));
-                    }
-                    CloseHandle(snap);
-                }
-            }
-
-            struct CloseCtx {
-                const std::unordered_set<DWORD>* pids = nullptr;
-            } cctx{&allPids};
-            // UX-11：仅投递标准 WM_CLOSE 走软件优雅退出钩子（如代理清理系统代理、办公软件保存提示），
-            // 严禁投递 WM_QUIT 粗暴打断消息循环！
-            EnumWindows(
-                [](HWND hwnd, LPARAM lp) -> BOOL {
-                    const auto* c = reinterpret_cast<const CloseCtx*>(lp);
-                    DWORD pid = 0;
-                    GetWindowThreadProcessId(hwnd, &pid);
-                    if (pid != 0 && c->pids->count(pid) > 0) {
-                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    }
-                    return TRUE;
-                },
-                reinterpret_cast<LPARAM>(&cctx));
-
-            // 最多优雅等待 2500ms（每 100ms 轮询存活，提前退出即立即收尾不白等）
-            auto collectAlivePids = [&]() -> std::vector<DWORD> {
-                std::vector<DWORD> alive;
-                for (DWORD pid : allPids) {
-                    HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                    if (!hp) continue;
-                    DWORD code = 0;
-                    if (GetExitCodeProcess(hp, &code) && code == STILL_ACTIVE) {
-                        alive.push_back(pid);
-                    }
-                    CloseHandle(hp);
-                }
-                return alive;
-            };
-
-            std::vector<DWORD> remaining;
-            for (int waitIdx = 0; waitIdx < 25; ++waitIdx) {
-                Sleep(100);
-                remaining = collectAlivePids();
-                if (remaining.empty()) break;
-            }
-
-            const bool isProxyApp =
-                (exeNameLower.find(L"clash") != std::wstring::npos ||
-                 exeNameLower.find(L"v2ray") != std::wstring::npos ||
-                 exeNameLower.find(L"mihomo") != std::wstring::npos ||
-                 exeNameLower.find(L"karing") != std::wstring::npos ||
-                 exeNameLower.find(L"nekoray") != std::wstring::npos ||
-                 exeNameLower.find(L"flclash") != std::wstring::npos ||
-                 pinKey == L"clash" || pinKey == L"v2rayn");
-
-            if (!remaining.empty()) {
-                Launcher::ForceQuitProcesses(remaining, {}, L"", !singleAccountOnly);
-            }
-
-            // 若强退的是本地代理软件且系统代理仍残留在 127.0.0.1 / localhost，自动清理防全机断网！
-            if (isProxyApp) {
-                HKEY hk = nullptr;
-                if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
-                                  KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS) {
-                    DWORD proxyEn = 0;
-                    DWORD cbEn = sizeof(proxyEn);
-                    wchar_t srvBuf[256]{};
-                    DWORD cbSrv = sizeof(srvBuf) - sizeof(wchar_t);
-                    DWORD typeSrv = 0;
-                    const bool enabledNow =
-                        (RegQueryValueExW(hk, L"ProxyEnable", nullptr, nullptr,
-                                          reinterpret_cast<BYTE*>(&proxyEn), &cbEn) == ERROR_SUCCESS &&
-                         proxyEn != 0);
-                    const bool hasSrv =
-                        (RegQueryValueExW(hk, L"ProxyServer", nullptr, &typeSrv,
-                                          reinterpret_cast<BYTE*>(srvBuf), &cbSrv) == ERROR_SUCCESS &&
-                         (typeSrv == REG_SZ || typeSrv == REG_EXPAND_SZ));
-                    RegCloseKey(hk);
-                    if (enabledNow && hasSrv) {
-                        const std::wstring srvLow = AppResolver::NormalizeLower(srvBuf);
-                        if (srvLow.find(L"127.0.0.1") != std::wstring::npos ||
-                            srvLow.find(L"localhost") != std::wstring::npos) {
-                            SetSystemProxyEnabled(false);
-                        }
-                    }
-                }
-            }
-
-            {
-                ScopedComInit comInit(COINIT_APARTMENTTHREADED);
-                EnumerateBackgroundApps(64);
-            }
-        } catch (...) {
+bool TrayBridge::HasUniqueTrayMain(const BackgroundTrayApp& app) {
+    const auto main = app.mainProof;
+    if (!main || !activation_policy::Same(main, Launcher::CurrentWindowKey(app.mainHwnd)) ||
+        main.pid != app.pid || !TraySlotUnique(app) || Launcher::IsElevatedWindow(app.mainHwnd))
+        return false;
+    const auto name = AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    if (app.callbackProof && app.callbackProof.pid != main.pid) {
+        if (activation_tray::ImageFamily(name) == 0 ||
+            !app.trayCallbackHwnd || !IsCurrentTrayWindow(app.trayCallbackHwnd, app) ||
+            Launcher::IsElevatedWindow(app.trayCallbackHwnd)) {
+            return false;
         }
-        if (cb) cb();
-    }).detach();
+    }
+    return IsCurrentTrayWindow(app.mainHwnd, app) && TrayPanelCurrent(app.mainHwnd, name) &&
+           activation_policy::Same(main, Launcher::CurrentWindowKey(app.mainHwnd)) &&
+           TraySnapshotCurrent(app, false, {}, true);
 }
 
+namespace {
+bool SameExitImageOrCompanion(const BackgroundTrayApp& app, const std::wstring& liveImage) {
+    if (activation_close::ExactImage(app.exePath, liveImage)) return true;
+    const auto name = AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    return activation_tray::ImageFamily(name) != 0 &&
+           activation_tray::CompatibleImage(app.exePath, liveImage);
+}
+bool IsProtectedHostOrSelfExe(const std::wstring& exeNameLower) {
+    if (exeNameLower.empty()) return true;
+    static constexpr const wchar_t* kProtected[] = {
+        L"explorer.exe", L"svchost.exe", L"csrss.exe", L"winlogon.exe", L"dwm.exe",
+        L"wininit.exe", L"services.exe", L"lsass.exe", L"smss.exe", L"system",
+        L"applicationframehost.exe", L"shellexperiencehost.exe", L"startmenuexperiencehost.exe",
+        L"searchhost.exe", L"searchapp.exe", L"runtimebroker.exe", L"textinputhost.exe",
+        L"systemsettings.exe", L"sihost.exe", L"ctfmon.exe", L"taskhostw.exe",
+        L"macdock.exe", L"macdockisland.exe",
+    };
+    for (const wchar_t* p : kProtected) {
+        if (exeNameLower == p) return true;
+    }
+    return false;
+}
+
+bool TerminateExactImageFamily(const BackgroundTrayApp& app, DWORD primaryPid, HANDLE primaryObserved) {
+    const std::wstring exeNameLow =
+        AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    if (primaryPid <= 4 || primaryPid == GetCurrentProcessId() || IsProtectedHostOrSelfExe(exeNameLow) ||
+        IsSystemNoiseProcess(exeNameLow)) {
+        return false;
+    }
+    const DWORD selfPid = GetCurrentProcessId();
+    auto terminateOne = [&](DWORD pid, bool allowCompanion = false) -> bool {
+        if (pid <= 4 || pid == selfPid) return false;
+        winrt::handle proc{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                                       FALSE, pid)};
+        if (!proc) return false;
+        wchar_t candImg[2048]{};
+        DWORD candLen = ARRAYSIZE(candImg);
+        if (!QueryFullProcessImageNameW(proc.get(), 0, candImg, &candLen) || !candLen) return false;
+        const std::wstring liveImg(candImg, candLen);
+        const std::wstring liveNameLow =
+            AppResolver::NormalizeLower(std::filesystem::path(liveImg).filename().wstring());
+        if (IsProtectedHostOrSelfExe(liveNameLow) || IsSystemNoiseProcess(liveNameLow)) return false;
+        const bool okImg = allowCompanion ? SameExitImageOrCompanion(app, liveImg)
+                                          : activation_close::ExactImage(app.exePath, liveImg);
+        if (!okImg) return false;
+        if (WaitForSingleObject(proc.get(), 0) == WAIT_OBJECT_0) return true;
+        return TerminateProcess(proc.get(), 0) != FALSE;
+    };
+
+    const bool hasCompanionFamily = activation_tray::ImageFamily(exeNameLow) != 0;
+    const bool primaryKilled = terminateOne(primaryPid, hasCompanionFamily);
+    if (!primaryKilled) return false;
+
+    const bool primaryExited = (WaitForSingleObject(primaryObserved, 600) == WAIT_OBJECT_0);
+    // 多账号实例严禁波及其他独立实例进程；单实例 Electron/Chromium（如豆包工作）仅清理同路径残留子进程，
+    // 已知主/托盘分离家族（如抖音 douyin.exe + douyin_tray.exe、Steam steam.exe + steamwebhelper.exe）同步清理同安装根伴侣进程
+    if (!app.isMultiInstanceAccount && app.pinKey.find(L'#') == std::wstring::npos) {
+        if (hasCompanionFamily && app.callbackProof && app.callbackProof.pid != primaryPid) {
+            terminateOne(app.callbackProof.pid, true);
+        }
+        if (hasCompanionFamily) {
+            for (DWORD p : app.pids) {
+                if (p != primaryPid) terminateOne(p, true);
+            }
+        }
+        Sleep(120);
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{sizeof(pe)};
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID <= 4 || pe.th32ProcessID == selfPid || pe.th32ProcessID == primaryPid)
+                        continue;
+                    const std::wstring candName = AppResolver::NormalizeLower(pe.szExeFile);
+                    const bool matchName = (candName == exeNameLow) ||
+                        (hasCompanionFamily && activation_tray::ImageFamily(candName) ==
+                                                   activation_tray::ImageFamily(exeNameLow));
+                    if (!matchName) continue;
+                    terminateOne(pe.th32ProcessID, hasCompanionFamily);
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+    }
+    return primaryExited || (WaitForSingleObject(primaryObserved, 200) == WAIT_OBJECT_0);
+}
+
+bool RequestTrayExit(const BackgroundTrayApp& app, const std::wstring& liveImage) {
+    // Never send a close to a tray callback, an unrelated application family, or an alias
+    // chosen solely by basename. Validate the exact captured window at submission.
+    return SameExitImageOrCompanion(app, liveImage) &&
+           TrayBridge::HasUniqueTrayMain(app) &&
+           Launcher::CloseIfCurrent(app.mainProof);
+}
+
+bool IsDocumentEditorExe(const std::wstring& exeNameLower) {
+    return exeNameLower == L"wps.exe" || exeNameLower == L"ksolaunch.exe" ||
+           exeNameLower == L"wpsoffice.exe" || exeNameLower == L"et.exe" ||
+           exeNameLower == L"wpp.exe" || exeNameLower == L"winword.exe" ||
+           exeNameLower == L"excel.exe" || exeNameLower == L"powerpnt.exe" ||
+           exeNameLower == L"notepad.exe" || exeNameLower == L"code.exe" ||
+           exeNameLower == L"cursor.exe" || exeNameLower == L"sublime_text.exe";
+}
+
+DWORD ExitState(const BackgroundTrayApp& app, uint64_t event = 0) {
+    const HWND main = app.mainHwnd;
+    if (!main || !app.mainProof) {
+        // 无主窗口的纯后台托盘应用（非文档编辑器、非多账号、非高权、身份与生存期均核验通过）：
+        // 直接按同路径精确退出，不再直接弹「没有可关闭的主窗口」导致用户点退出毫无反应！
+        const std::wstring exeLow =
+            AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+        if (!app.exePath.empty() && app.pid > 4 && !IsDocumentEditorExe(exeLow) &&
+            !TrayAccountSlot(app) && !IsProtectedHostOrSelfExe(exeLow) &&
+            VerifyTrayPid(app.pid, app.exePath) == TrayProcess::Match &&
+            SameTrayLifetime(app) && TrayCanProxy(app)) {
+            winrt::handle observed{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                               FALSE, app.pid)};
+            wchar_t image[2048]{};
+            DWORD count = ARRAYSIZE(image);
+            if (observed && QueryFullProcessImageNameW(observed.get(), 0, image, &count) && count &&
+                WaitForSingleObject(observed.get(), 0) == WAIT_TIMEOUT &&
+                SameExitImageOrCompanion(app, std::wstring(image, count))) {
+                const bool wasProxy = (app.pinKey == L"clash-verge" || app.pinKey == L"clash" ||
+                                       app.pinKey == L"flclash" || app.pinKey == L"mihomo-party" ||
+                                       app.pinKey == L"v2rayn" || app.pinKey == L"karing");
+                const bool proxyWasOn = wasProxy && QueryLiveProxyActiveState(app.pinKey, app.exePath);
+                const bool killed = TerminateExactImageFamily(app, app.pid, observed.get());
+                LOG(L"Tray event=%llu tray_only_exit=1 exact_terminate=%d", event, killed);
+                if (killed) {
+                    if (proxyWasOn) TrayBridge::SetSystemProxyEnabled(false, app.exePath);
+                    return ERROR_SUCCESS;
+                }
+            }
+        }
+        return Launcher::kExitNoWindow;
+    }
+    if (!TrayBridge::HasUniqueTrayMain(app)) return Launcher::kExitUnverified;
+    winrt::handle observed{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                       FALSE, app.mainProof.pid)};
+    wchar_t image[2048]{};
+    DWORD count = ARRAYSIZE(image);
+    if (!observed || !QueryFullProcessImageNameW(observed.get(), 0, image, &count) || !count ||
+        WaitForSingleObject(observed.get(), 0) != WAIT_TIMEOUT) return Launcher::kExitUnverified;
+
+    const auto prompted = [&] {
+        if (!activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(main)) ||
+            IsWindowEnabled(main)) return false;
+        const auto dialog = GetLastActivePopup(main);
+        return dialog && dialog != main && IsWindowVisible(dialog) && IsWindowEnabled(dialog) &&
+               Launcher::CurrentWindowKey(dialog).pid == app.mainProof.pid;
+    };
+    if (prompted()) return Launcher::kExitPrompt;
+    const std::wstring liveImage(image, count);
+    const std::wstring liveExeLow =
+        AppResolver::NormalizeLower(std::filesystem::path(liveImage).filename().wstring());
+    const bool isDocEditor = IsDocumentEditorExe(liveExeLow);
+    const bool wasVisibleAtStart = (IsWindowVisible(main) != FALSE);
+    const bool posted = RequestTrayExit(app, liveImage);
+    LOG(L"Tray event=%llu verify=window+image close_posted=%d was_vis=%d doc=%d",
+        event, posted, wasVisibleAtStart, isDocEditor);
+    if (!posted) return Launcher::kExitUnverified;
+
+    // 数据安全与退出体验平衡（TB-02）：
+    // • 文档/办公软件（WPS/ET/WPP/Word/Excel/PPT/VSCode/Cursor/Notepad 等）一律只走优雅关闭，绝不自动强杀；
+    // • 检测到真实模态保存确认框 (#32770 prompted()) 时一律让用户决定，绝不强杀；
+    // • 非文档软件用户显式点击 Finder 栏「退出」后：
+    //   - 主窗口隐藏/最小化到托盘（含 IsIconic）宽限 900/1000ms，
+    //   - 主窗口销毁但进程仍驻留（如抖音/Electron 销毁 BrowserWindow 留后台）宽限 1200ms 供落盘，
+    //   - 忽略 WM_CLOSE 或弹内嵌托盘确认页但无模态保存框宽限 1600ms，
+    //   随后复核 processBirth + 非高权限执行精确家族退出并同步清理代理/PAC。
+    const ULONGLONG startMs = GetTickCount64();
+    ULONGLONG hiddenSinceMs = 0;
+    ULONGLONG destroyedSinceMs = 0;
+    auto tryTerminateResident = [&](const wchar_t* reasonTag) -> DWORD {
+        const bool canAutoTerminate = !isDocEditor &&
+            (!app.processBirth || TrayBirth(app.mainProof.pid) == app.processBirth) &&
+            !Launcher::IsElevatedWindow(main);
+        if (!canAutoTerminate) return Launcher::kExitResident;
+        const bool wasProxy = (app.pinKey == L"clash-verge" || app.pinKey == L"clash" ||
+                               app.pinKey == L"flclash" || app.pinKey == L"mihomo-party" ||
+                               app.pinKey == L"v2rayn" || app.pinKey == L"karing");
+        const bool proxyWasOn = wasProxy && QueryLiveProxyActiveState(app.pinKey, app.exePath);
+        const bool killed = TerminateExactImageFamily(app, app.mainProof.pid, observed.get());
+        LOG(L"Tray event=%llu close_to_tray_detected=1 reason=%ls exact_terminate=%d", event, reasonTag, killed);
+        if (killed) {
+            if (proxyWasOn) {
+                TrayBridge::SetSystemProxyEnabled(false, app.exePath);
+            }
+            return ERROR_SUCCESS;
+        }
+        return Launcher::kExitResident;
+    };
+    for (;;) {
+        const DWORD state = WaitForSingleObject(observed.get(), 60);
+        if (state == WAIT_OBJECT_0) return ERROR_SUCCESS;
+        if (state != WAIT_TIMEOUT) return Launcher::kExitPending;
+        if (prompted()) return Launcher::kExitPrompt;
+
+        const ULONGLONG nowMs = GetTickCount64();
+        const bool sameHandle = activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(main));
+        const bool hidToTray = sameHandle && (!IsWindowVisible(main) || IsIconic(main));
+        if (!sameHandle) {
+            if (destroyedSinceMs == 0) destroyedSinceMs = nowMs;
+            hiddenSinceMs = 0;
+            if (!isDocEditor && (nowMs - destroyedSinceMs) >= 1200ULL) {
+                return tryTerminateResident(L"destroyed-resident");
+            }
+        } else if (hidToTray) {
+            if (hiddenSinceMs == 0) hiddenSinceMs = nowMs;
+            destroyedSinceMs = 0;
+            if (!isDocEditor && (nowMs - hiddenSinceMs) >= (wasVisibleAtStart ? 900ULL : 1000ULL)) {
+                return tryTerminateResident(L"hidden-or-iconic");
+            }
+        } else {
+            hiddenSinceMs = 0;
+            destroyedSinceMs = 0;
+            if (!isDocEditor && (nowMs - startMs) >= 1600ULL) {
+                return tryTerminateResident(L"ignored-wm-close");
+            }
+        }
+        if ((nowMs - startMs) >= 2200ULL) break;
+    }
+    if (prompted()) return Launcher::kExitPrompt;
+    if (!activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(main)) || !IsWindowVisible(main))
+        return Launcher::kExitResident;
+    return Launcher::kExitPending;
+}
+}
+
+void TrayBridge::QuitBackgroundApp(const BackgroundTrayApp& app, std::function<void()> onCompleted) {
+    struct Pending {
+        std::mutex mutex;
+        std::unordered_set<uintptr_t> windows;
+    };
+    static const auto state = std::make_shared<Pending>();
+    const auto pending = state;
+    const auto window = app.mainProof.hwnd;
+    {
+        std::lock_guard lock(pending->mutex);
+        if (window && !pending->windows.insert(window).second) return;
+    }
+    const auto release = [pending, window] {
+        std::lock_guard lock(pending->mutex);
+        if (window) pending->windows.erase(window);
+    };
+    try {
+        std::thread([app, cb = onCompleted, release] {
+            DWORD result = Launcher::kExitUnverified;
+            const auto event = NextTrayEvent();
+            try {
+                TraceTraySelection(event, app, 4);
+                result = ExitState(app, event);
+            } catch (...) { LOG(L"Tray event=%llu close_exception=1", event); }
+            release();
+            if (result == ERROR_SUCCESS) {
+                // 立即从缓存快照剔除已退出槽位并率先通知 Finder 栏瞬间移除（消除 ~5 秒残留）
+                {
+                    std::lock_guard<std::mutex> lk(g_bgSnapshotMutex);
+                    std::erase_if(g_lastBgSnapshot, [&](const BackgroundTrayApp& row) {
+                        if (app.mainProof && row.mainProof &&
+                            activation_policy::Same(app.mainProof, row.mainProof)) {
+                            return true;
+                        }
+                        if (app.pid && row.pid == app.pid && !app.exePath.empty() &&
+                            SameExitImageOrCompanion(app, row.exePath)) {
+                            return true;
+                        }
+                        return false;
+                    });
+                }
+                if (cb) cb();
+            } else {
+                Launcher::ReportTrayStatus(result);
+            }
+            LOG(L"Tray event=%llu verified_process_exit=%d terminal=0x%08lX",
+                event, result == ERROR_SUCCESS, result);
+            try {
+                ScopedComInit comInit(COINIT_APARTMENTTHREADED);
+                EnumerateBackgroundApps(96, true);
+            } catch (...) {
+                // Snapshot failures are not another outcome of the close request.
+                LOG(L"Tray: post-close refresh unavailable");
+            }
+            if (cb) cb();
+        }).detach();
+    } catch (...) {
+        release();
+        Launcher::ReportExitUnverified();
+        if (onCompleted) onCompleted();
+    }
+}
+
+std::unordered_set<DWORD> CollectAppFamilyPids(const std::wstring& exePath, DWORD hintPid,
+                                              const std::vector<DWORD>& knownPids);
 std::unordered_set<DWORD> CollectAppFamilyPids(const std::wstring& exePath, DWORD hintPid,
                                               const std::vector<DWORD>& knownPids) {
     std::unordered_set<DWORD> familyPids(knownPids.begin(), knownPids.end());
@@ -2494,6 +3208,8 @@ std::unordered_set<DWORD> CollectAppFamilyPids(const std::wstring& exePath, DWOR
                             nmLow == L"wpp.exe")) {
                     match = true;
                 } else if (allowSameDirFamily &&
+                           !IsSystemNoiseProcess(nmLow) &&
+                           !tray_wake::IsIndependentSiblingMainExeInSameDir(targetNameLower, nmLow) &&
                            familyPids.find(pe.th32ProcessID) == familyPids.end()) {
                     // 归并独立安装子目录内的同套件守护/覆盖层进程（如 IntelGraphicsSoftware.exe 与 Overlay/Service、Steam 等）
                     if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
@@ -2517,185 +3233,313 @@ std::unordered_set<DWORD> CollectAppFamilyPids(const std::wstring& exePath, DWOR
     return familyPids;
 }
 
-// 原生托盘消息窗口直达唤醒（统一基于 tray_wake::ClassifyTrayCallbackWindow，支持两阶段渐进唤醒：
-// Phase 1：单次精准协议直发（微信 4.x 强制使用 0x8385 + NOTIFYICON_VERSION_4 NIN_SELECT 0x0400，零冗余脉冲守住 UX-10 防闪回）
-// Phase 2：仅当 Phase 1 等待后仍未唤出主窗时才触发一次兼容兜底（如 NTQQ/千牛双击、老版本 WM_LBUTTONUP、uid 探测）
-// 严禁对 TrayWakeProtocol::None（如网易云 orpheus_trayicon_window）盲发任何 WM_USER/WM_APP 消息！）
-bool TryTriggerNativeTrayCallbackWindow(const std::unordered_set<DWORD>& familyPids,
-                                        HWND preferredCallbackHwnd = nullptr,
-                                        DWORD notifyUid = 0,
-                                        bool fallbackPhase = false) {
-    if (familyPids.empty() && !preferredCallbackHwnd) return false;
+namespace {
+// Limit slow COM providers without waiting on a UI thread. Under pressure
+// one latest request replaces all pending work; the intent invalidates older work.
+struct NativeWakeQueue {
+    std::mutex mutex;
+    unsigned active = 0;
+    std::function<void()> latest;
+};
 
-    POINT pt{};
-    GetCursorPos(&pt);
-    const WPARAM wpPt = MAKEWPARAM(pt.x, pt.y);
+struct NativeWakeTicket {
+    std::shared_ptr<NativeWakeQueue> queue;
+    std::function<void()> body;
 
-    auto inspectAndTrigger = [&](HWND hwnd) -> bool {
-        if (!hwnd || !IsWindow(hwnd)) return false;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (hwnd != preferredCallbackHwnd && (pid == 0 || familyPids.find(pid) == familyPids.end())) {
-            return false;
-        }
-
-        wchar_t title[128]{};
-        InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
-        wchar_t cls[128]{};
-        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
-
-        const tray_wake::TrayWakeSpec spec =
-            tray_wake::ClassifyTrayCallbackWindow(cls, title, IsWindowVisible(hwnd) != FALSE);
-        if (spec.protocol == tray_wake::TrayWakeProtocol::None) {
-            return false;
-        }
-        if (fallbackPhase && !spec.allowPhase2Fallback) {
-            return false;
-        }
-
-        AllowSetForegroundWindow(pid);
-        switch (spec.protocol) {
-            case tray_wake::TrayWakeProtocol::WeChat4NotifyV4:
-                if (!fallbackPhase) {
-                    // 真机实证铁律：微信 4.x WxTrayIconMessageWindow 注册为 NOTIFYICON_VERSION_4，
-                    // 单次 0x8385 + MAKELPARAM(NIN_SELECT=0x0400, 0) 即可毫秒级精准唤醒已登录主窗！
-                    PostMessageW(hwnd, 0x8385, wpPt, MAKELPARAM(0x0400 /*NIN_SELECT*/, 0));
-                } else {
-                    PostMessageW(hwnd, 0x8385, 0, WM_LBUTTONDOWN);
-                    PostMessageW(hwnd, 0x8385, 0, WM_LBUTTONUP);
-                }
-                return true;
-
-            case tray_wake::TrayWakeProtocol::QtTrayNotifyV4:
-                if (!fallbackPhase) {
-                    PostMessageW(hwnd, WM_APP + 101 /*0x8065*/, wpPt, MAKELPARAM(0x0400 /*NIN_SELECT*/, 0));
-                } else {
-                    PostMessageW(hwnd, WM_APP + 101 /*0x8065*/, 0, WM_LBUTTONDOWN);
-                    PostMessageW(hwnd, WM_APP + 101 /*0x8065*/, 0, WM_LBUTTONUP);
-                }
-                return true;
-
-            case tray_wake::TrayWakeProtocol::ElectronChromiumTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 1;
-                if (!fallbackPhase) {
-                    PostMessageW(hwnd, WM_APP + 1 /*0x8001*/, uid, WM_LBUTTONDOWN);
-                    PostMessageW(hwnd, WM_APP + 1 /*0x8001*/, uid, WM_LBUTTONUP);
-                } else {
-                    // 兼容 NTQQ 9.9 / 千牛 CEF 双击唤醒及未采到 notifyUid 时的 uid=0/2 兜底
-                    PostMessageW(hwnd, WM_APP + 1 /*0x8001*/, uid, WM_LBUTTONDBLCLK);
-                    if (notifyUid == 0) {
-                        for (WPARAM altId : {WPARAM{0}, WPARAM{2}}) {
-                            PostMessageW(hwnd, WM_APP + 1 /*0x8001*/, altId, WM_LBUTTONUP);
-                            PostMessageW(hwnd, WM_APP + 1 /*0x8001*/, altId, WM_LBUTTONDBLCLK);
-                        }
-                    }
-                }
-                return true;
+    static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+        std::unique_ptr<NativeWakeTicket> job(static_cast<NativeWakeTicket*>(context));
+        auto& state = *job->queue;
+        for (;;) {
+            try {
+                job->body();
+            } catch (...) {
+                LOG(L"Tray wake: unexpected worker failure");
             }
-
-            case tray_wake::TrayWakeProtocol::ListaryNotifyV4: {
-                const WORD uid = static_cast<WORD>((notifyUid != 0) ? notifyUid : 1);
-                PostMessageW(hwnd, 0x8055, wpPt, MAKELPARAM(WM_LBUTTONUP /*0x0202*/, uid));
-                return true;
+            job->body = {};
+            std::lock_guard lock(state.mutex);
+            if (!state.latest) {
+                --state.active;
+                return;
             }
-
-            case tray_wake::TrayWakeProtocol::TauriTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 2;
-                PostMessageW(hwnd, 0x1772, uid, WM_LBUTTONDOWN);
-                PostMessageW(hwnd, 0x1772, uid, WM_LBUTTONUP);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::GeminiTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 1;
-                PostMessageW(hwnd, WM_APP /*0x8000*/, uid, WM_LBUTTONUP /*0x0202*/);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::MochiTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 1;
-                PostMessageW(hwnd, 0x042A /*WM_USER+42*/, uid, WM_LBUTTONUP /*0x0202*/);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::DouyinTray:
-                PostMessageW(hwnd, 0x041B, 0x65, WM_LBUTTONUP);
-                return true;
-
-            case tray_wake::TrayWakeProtocol::GameViewerTray:
-                if (!fallbackPhase) {
-                    PostMessageW(hwnd, 0x07E9, 1, WM_LBUTTONUP);
-                } else {
-                    PostMessageW(hwnd, 0x07E9, 1, WM_LBUTTONDBLCLK);
-                }
-                return true;
-
-            case tray_wake::TrayWakeProtocol::HNotifyIconTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 1;
-                PostMessageW(hwnd, WM_USER + 1, uid, WM_LBUTTONDOWN);
-                PostMessageW(hwnd, WM_USER + 1, uid, WM_LBUTTONUP);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::WpfTaskbarIconTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 0;
-                PostMessageW(hwnd, WM_USER /*0x0400*/, uid, WM_LBUTTONDOWN);
-                PostMessageW(hwnd, WM_USER /*0x0400*/, uid, WM_LBUTTONUP);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::WinFormsTray: {
-                const WPARAM uid = (notifyUid != 0) ? notifyUid : 1;
-                PostMessageW(hwnd, 0x0800, uid, WM_LBUTTONDOWN);
-                PostMessageW(hwnd, 0x0800, uid, WM_LBUTTONUP);
-                return true;
-            }
-
-            case tray_wake::TrayWakeProtocol::WeChat3Restore:
-                PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
-                return true;
-
-            case tray_wake::TrayWakeProtocol::None:
-            default:
-                return false;
-        }
-    };
-
-    if (preferredCallbackHwnd && IsWindow(preferredCallbackHwnd)) {
-        if (inspectAndTrigger(preferredCallbackHwnd)) return true;
-    }
-
-    bool triggered = false;
-    HWND msgChild = nullptr;
-    while ((msgChild = FindWindowExW(HWND_MESSAGE, msgChild, nullptr, nullptr)) != nullptr) {
-        if (inspectAndTrigger(msgChild)) {
-            triggered = true;
+            job->body.swap(state.latest);
         }
     }
+};
 
-    struct EnumCtx {
-        const std::function<bool(HWND)>* fn = nullptr;
-        bool hit = false;
-    };
-    std::function<bool(HWND)> fnWrap = inspectAndTrigger;
-    EnumCtx ectx{&fnWrap, false};
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<EnumCtx*>(lp);
-            if ((*c->fn)(hwnd)) c->hit = true;
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ectx));
-
-    return triggered || ectx.hit;
+std::shared_ptr<NativeWakeQueue> WakeQueue() {
+    static const auto queue = std::make_shared<NativeWakeQueue>();
+    return queue;
 }
 
-bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
+template<typename Fn>
+bool ScheduleTrayWake(Fn&& body) noexcept {
+    try {
+        auto job = std::make_unique<NativeWakeTicket>();
+        const auto state = WakeQueue();
+        job->queue = state;
+        job->body = std::forward<Fn>(body);
+        std::lock_guard lock(state->mutex);
+        if (state->active >= 2) {
+            state->latest.swap(job->body);
+            return true;
+        }
+        auto* ticket = job.release();
+        if (!TrySubmitThreadpoolCallback(NativeWakeTicket::Run, ticket, nullptr)) {
+            delete ticket;
+            return false;
+        }
+        ++state->active;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+}  // namespace
+
+// Discovery includes cached PID hints and sibling processes. They are not
+// proof that the selected app is still running or owns a callback window.
+std::unordered_set<DWORD> LiveTrayFamily(const BackgroundTrayApp& app, bool& uncertain) {
+    const bool specific = app.isMultiInstanceAccount || app.pinKey.find(L'#') != std::wstring::npos;
+    auto pids = specific ? std::unordered_set<DWORD>{app.pids.begin(), app.pids.end()}
+                         : CollectAppFamilyPids(app.exePath, app.pid, app.pids);
+    if (app.pid) pids.insert(app.pid);
+    uncertain = false;
+    std::erase_if(pids, [&](DWORD pid) {
+        const auto result = VerifyTrayPid(pid, app.exePath);
+        if (result == TrayProcess::Unknown &&
+            (pid == app.pid || std::find(app.pids.begin(), app.pids.end(), pid) != app.pids.end()))
+            uncertain = true;
+        return result != TrayProcess::Match;
+    });
+    return pids;
+}
+
+// A process may host several tray callbacks (different accounts or plug-ins).
+// Do not guess the first message window, or send the same action to all of them.
+activation_policy::WindowKey UniqueTrayCallback(const BackgroundTrayApp& app,
+        const std::unordered_set<DWORD>& verifiedPids, const std::function<bool(HWND)>& accepts,
+        bool* refused = nullptr) {
+    if (refused) *refused = true;
+    activation_policy::WindowKey found;
+    bool conflict = false;
+    std::function<bool(HWND)> visit = [&](HWND hwnd) {
+        const auto key = Launcher::CurrentWindowKey(hwnd);
+        if (!key || !verifiedPids.contains(key.pid)) return true;
+        // A second live installation or login is not an alternative recipient.
+        // When we know the user's callback owner, restrict discovery to that
+        // one process, but still reject two competing hosts inside it.
+        if (app.callbackProof && app.callbackProof.pid != key.pid) return true;
+        if (!accepts(hwnd)) return true;
+        if (found && !activation_policy::Same(found, key)) {
+            conflict = true;
+            return false;
+        }
+        found = key;
+        return true;
+    };
+    HWND child = nullptr;
+    for (unsigned i = 0; ; ++i) {
+        if (i >= 4096) return {};
+        const HWND next = FindWindowExW(HWND_MESSAGE, child, nullptr, nullptr);
+        if (!next) break;
+        if (child == next || !visit(next)) return {};
+        child = next;
+    }
+    const auto enumerate = [](HWND hwnd, LPARAM lp) -> BOOL {
+        const auto* f = reinterpret_cast<const std::function<bool(HWND)>*>(lp);
+        return (*f)(hwnd) ? TRUE : FALSE;
+    };
+    if (!EnumWindows(enumerate, reinterpret_cast<LPARAM>(&visit)) || conflict) return {};
+    if (!found) {
+        if (refused) *refused = false;
+        return {};
+    }
+    const HWND hwnd = reinterpret_cast<HWND>(found.hwnd);
+    if ((!app.trayCallbackHwnd && found.pid != app.pid &&
+         (TrayAccountSlot(app) || !verifiedPids.contains(found.pid))) ||
+        (app.trayCallbackHwnd && !activation_policy::Same(found, app.callbackProof)) ||
+        !IsCurrentTrayWindow(hwnd, app) || Launcher::IsElevatedWindow(hwnd) ||
+        !activation_policy::Same(found, Launcher::CurrentWindowKey(hwnd))) return {};
+    if (refused) *refused = false;
+    return found;
+}
+
+enum class TrayDispatch { Unavailable, Refused, Partial, Posted, AccessDenied, Changed };
+
+struct NativeWakeProof {
+    activation_policy::WindowKey callback;
+    activation_policy::WindowKey dispatchedCallback;
+    tray_wake::TrayWakeProtocol protocol = tray_wake::TrayWakeProtocol::None;
+    UINT callbackMsg = 0;
+    uint64_t birth{};
+};
+
+bool ElevatedTrayRecipient(HWND hwnd, const activation_policy::WindowKey& selected) {
+    return hwnd && activation_policy::Same(selected, Launcher::CurrentWindowKey(hwnd)) &&
+           Launcher::IsElevatedWindow(hwnd);
+}
+
+DWORD CheckTraySelection(const BackgroundTrayApp& app) {
+    if (app.isVirtualGameWindow) return ERROR_SUCCESS;
+    if (ElevatedTrayRecipient(app.trayCallbackHwnd, app.callbackProof))
+        return Launcher::kTrayAccessDenied;
+    if (!TraySlotUnique(app) || (app.trayCallbackHwnd &&
+        (!activation_policy::Same(app.callbackProof, Launcher::CurrentWindowKey(app.trayCallbackHwnd)) ||
+         !IsCurrentTrayWindow(app.trayCallbackHwnd, app)))) return Launcher::kTrayChanged;
+    return ERROR_SUCCESS;
+}
+
+TrayDispatch TryTriggerNativeTrayCallbackWindow(const std::unordered_set<DWORD>& familyPids,
+        const BackgroundTrayApp& app, const activation_policy::Intent& intent,
+        TrayBridge::TrayGesture gesture, const std::function<bool()>& active,
+        NativeWakeProof* proof = nullptr) {
+    if (familyPids.empty()) return TrayDispatch::Unavailable;
+    const auto classify = [](HWND hwnd) {
+        wchar_t cls[128]{}, title[128]{};
+        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+        InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
+        if (wcscmp(cls, L"Chrome_StatusTrayWindow") == 0) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (tray_wake::IsIgnoredDummyTrayWindow(QueryTrayProcessImageNameLower(pid), cls)) {
+                return tray_wake::TrayWakeSpec{};
+            }
+        }
+        return tray_wake::ClassifyTrayCallbackWindow(cls, title, IsWindowVisible(hwnd) != FALSE);
+    };
+    bool refused = false;
+    const auto key = UniqueTrayCallback(app, familyPids, [&](HWND h) {
+        return classify(h).protocol != tray_wake::TrayWakeProtocol::None;
+    }, &refused);
+    if (!key) return refused ? TrayDispatch::Refused : TrayDispatch::Unavailable;
+    const HWND hwnd = reinterpret_cast<HWND>(key.hwnd);
+    if (!active() || !TraySlotUnique(app) || Launcher::IsElevatedWindow(hwnd) ||
+        !activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd))) return TrayDispatch::Refused;
+    // A callback found at dispatch time may vouch for the original same-PID
+    // panel only, never for a replacement, an account, or another app.
+    const bool bindForReceipt = proof && gesture == TrayBridge::TrayGesture::Wake &&
+        !TrayAccountSlot(app) && !app.trayCallbackHwnd && !app.callbackProof && !app.callbackBirth &&
+        app.mainHwnd && app.mainProof && app.mainProof.pid == app.pid && app.pid == key.pid &&
+        key.hwnd != app.mainProof.hwnd && app.processBirth;
+    const uint64_t callbackBirth = bindForReceipt ? TrayBirth(key.pid) : 0;
+    if (callbackBirth && callbackBirth != app.processBirth) return TrayDispatch::Refused;
+    const auto spec = classify(hwnd);
+    const auto uid = app.notifyUid;
+    using Protocol = tray_wake::TrayWakeProtocol;
+    if (uid > 0xffffu && (spec.protocol == Protocol::WeChat4NotifyV4 ||
+                         spec.protocol == Protocol::QtTrayNotifyV4 ||
+                         spec.protocol == Protocol::ListaryNotifyV4)) return TrayDispatch::Refused;
+    POINT pt{};
+    GetCursorPos(&pt);
+    const WPARAM point = MAKEWPARAM(pt.x, pt.y);
+    const bool dbl = gesture == TrayBridge::TrayGesture::Double && spec.allowPhase2Fallback;
+    const auto post = [&](UINT msg, WPARAM wp, LPARAM lp) {
+        if (!active() || !Launcher::TrayIntentCurrent(intent, hwnd) ||
+            !activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd))) return TrayDispatch::Refused;
+        if (!TraySnapshotCurrent(app, false, key, false, active)) return TrayDispatch::Changed;
+        SetLastError(ERROR_SUCCESS);
+        if (PostMessageW(hwnd, msg, wp, lp)) return TrayDispatch::Posted;
+        return GetLastError() == ERROR_ACCESS_DENIED ? TrayDispatch::AccessDenied : TrayDispatch::Refused;
+    };
+    const auto once = [&](WPARAM wp, LPARAM lp) { return post(spec.callbackMsg, wp, lp); };
+    const auto button = [&](WPARAM id) {
+        if (dbl) return once(id, WM_LBUTTONDBLCLK);
+        const auto first = once(id, WM_LBUTTONDOWN);
+        if (first != TrayDispatch::Posted) return first;
+        return once(id, WM_LBUTTONUP) == TrayDispatch::Posted ? TrayDispatch::Posted : TrayDispatch::Partial;
+    };
+    // Reading the process lifetime can outlive the ticket. A proven stale
+    // target must not receive either a foreground grant or an input packet.
+    if (!activation_policy::Same(key, Launcher::CurrentWindowKey(hwnd)) || !active())
+        return TrayDispatch::Refused;
+    if (!TraySnapshotCurrent(app, false, key, false, active)) return TrayDispatch::Changed;
+    AllowSetForegroundWindow(key.pid);
+    const auto send = [&] {
+        switch (spec.protocol) {
+            case Protocol::WeChat4NotifyV4:
+            case Protocol::QtTrayNotifyV4:
+                return once(point, MAKELPARAM(NIN_SELECT, static_cast<WORD>(uid)));
+            case Protocol::ElectronChromiumTray:
+            case Protocol::WinFormsTray:
+                return button(TrayUid(app, 1));
+            case Protocol::ListaryNotifyV4:
+                return once(point, MAKELPARAM(WM_LBUTTONUP, static_cast<WORD>(TrayUid(app, 1))));
+            case Protocol::TauriTray:
+                return button(TrayUid(app, 2));
+            case Protocol::GeminiTray:
+            case Protocol::MochiTray:
+                return once(TrayUid(app, 1), WM_LBUTTONUP);
+            case Protocol::DouyinTray:
+                return once(TrayUid(app, 0x65), WM_LBUTTONUP);
+            case Protocol::GameViewerTray:
+                return once(TrayUid(app, 1), dbl ? WM_LBUTTONDBLCLK : WM_LBUTTONUP);
+            case Protocol::HNotifyIconTray:
+            case Protocol::WpfTaskbarIconTray:
+                return button(uid);
+            case Protocol::WeChat3Restore:
+                return post(WM_SYSCOMMAND, SC_RESTORE, 0);
+            default:
+                return TrayDispatch::Refused;
+        }
+    };
+    const auto sent = send();
+    if (proof && sent == TrayDispatch::Posted) {
+        proof->dispatchedCallback = key;
+        proof->protocol = spec.protocol;
+        proof->callbackMsg = spec.callbackMsg;
+        if (callbackBirth && callbackBirth == app.processBirth) {
+            proof->callback = key;
+            proof->birth = callbackBirth;
+        }
+    }
+    return sent;
+}
+
+bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& cached, HMONITOR monitor,
+        TrayGesture gesture, std::shared_ptr<const activation_policy::Intent> pending) {
+    // A launcher request keeps its original generation until the queue has
+    // finished. Re-entering BeginIntent here would invalidate coalesced clicks.
+    const auto event = NextTrayEvent();
+    TraceTraySelection(event, cached, static_cast<unsigned>(gesture));
+    if (pending && !Launcher::TrayIntentCurrent(*pending)) {
+        LOG(L"Tray event=%llu terminal=superseded", event);
+        return true;
+    }
+    auto app = cached;
+    const auto activate = [&](HWND hwnd) {
+        const bool live = IsCurrentTrayWindow(hwnd, app);
+        if (app.trayInputAt && GetTickCount64() - app.trayInputAt >= 3000) {
+            LOG(L"Tray event=%llu route=visible terminal=input-expired", event);
+            Launcher::ReportTrayStatus(Launcher::kTrayInputExpired);
+            return true;
+        }
+        if (!live) {
+            LOG(L"Tray event=%llu route=visible verified=0 terminal=stale", event);
+            return false;
+        }
+        // A queued activation has its own Launcher receipt. Do not call
+        // submission proof of focus or display another error here.
+        const bool accepted = pending
+            ? Launcher::TrayIntentCurrent(*pending, hwnd) &&
+              Launcher::ActivateTrayIfCurrent(Launcher::CurrentWindowKey(hwnd), *pending, monitor)
+            : Launcher::ActivateWindow(hwnd, monitor);
+        LOG(L"Tray event=%llu route=visible verified=1 terminal=activation-handoff accepted=%d", event, accepted);
+        return pending || accepted;
+    };
+    if (const auto result = CheckTraySelection(app); result != ERROR_SUCCESS) {
+        LOG(L"Tray event=%llu verified=0 terminal=0x%08lX", event, result);
+        Launcher::ReportTrayStatus(result);
+        return true;
+    }
+    ForgetStaleWindows(app);
+    if (app.isVirtualGameWindow && !app.mainHwnd) {
+        LOG(L"Tray event=%llu verified=0 terminal=no-virtual-window", event);
+        Launcher::ReportTrayActionDenied();
+        return false;
+    }
     RecordUserTrayInteraction();
     if (app.isVirtualGameWindow && app.mainHwnd && IsWindow(app.mainHwnd)) {
-        LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [VirtualGameWindow]: %s hwnd=0x%p", app.name.c_str(),
-            app.mainHwnd);
-        return Launcher::ActivateWindow(app.mainHwnd);
+        return activate(app.mainHwnd);
     }
     std::wstring fnLow =
         AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
@@ -2707,47 +3551,20 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
          fnLow == L"weixin.exe" || fnLow == L"wechat.exe");
     const bool isQqFamily =
         (app.pinKey == L"qq" || app.pinKey == L"tim" || fnLow == L"qq.exe" || fnLow == L"tim.exe");
-    const bool isQianniuFamily =
-        (app.pinKey.rfind(L"aliworkbench", 0) == 0 || app.pinKey == L"qianniu" || app.pinKey == L"aliim" ||
-         fnLow == L"aliworkbench.exe" || fnLow == L"qianniu.exe" || fnLow == L"aliim.exe");
-    // 关键修复：微信/千牛多开槽位隐藏到托盘时 mainHwnd 可能为空，不可再要求 mainHwnd != nullptr！
-    const bool isSpecificMultiAccountSlot =
-        app.isMultiInstanceAccount || (app.pinKey.find(L'#') != std::wstring::npos);
+    const bool isSpecificMultiAccountSlot = TrayAccountSlot(app);
+    // Identity constraints for a bound tray entry are not the same as an
+    // account-specific prohibition on the app's own single-instance IPC.
+    const bool strictMain = isSpecificMultiAccountSlot || app.callbackProof || app.mainProof ||
+                            gesture != TrayGesture::Wake;
+    const DWORD targetPid = app.callbackProof ? app.callbackProof.pid : app.pid;
 
-    // 0. 微信/千牛等多开专属槽位：精准恢复对应 PID 绑定的可见主窗，绝不误切到第 1 个实例！
-    if (isSpecificMultiAccountSlot) {
-        HWND ownVisible = (app.mainHwnd && IsWindow(app.mainHwnd) && IsWindowVisible(app.mainHwnd))
-                              ? app.mainHwnd
-                              : FindBestAppMainWindow(app.exePath, app.pid, app.name,
-                                                      /*allowHidden=*/false, /*strictPidOnly=*/true);
-        if (ownVisible && IsWindow(ownVisible) && IsWindowVisible(ownVisible) && !IsHungAppWindow(ownVisible)) {
-            if (!isWeChatFamily) {
-                return Launcher::ActivateWindow(ownVisible);
-            }
-            wchar_t cls[96]{};
-            GetClassNameW(ownVisible, cls, ARRAYSIZE(cls));
-            wchar_t title[160]{};
-            InternalGetWindowText(ownVisible, title, ARRAYSIZE(title));
-            WINDOWPLACEMENT wxWp{sizeof(wxWp)};
-            RECT wxRc{};
-            if (GetWindowPlacement(ownVisible, &wxWp)) wxRc = wxWp.rcNormalPosition;
-            else GetWindowRect(ownVisible, &wxRc);
-            if (tray_wake::IsWeChatTrueMainWindowCandidate(cls, title, wxRc.right - wxRc.left,
-                                                           wxRc.bottom - wxRc.top)) {
-                return Launcher::ActivateWindow(ownVisible);
-            }
-        }
-    }
-
-    // 1. 查找当前已处于可见状态的主窗口（排除独立子聊天窗与 175x197 隐藏/浮层辅助窗对主面板唤醒的拦截）
-    HWND visibleMain = isSpecificMultiAccountSlot
-                           ? nullptr
-                           : FindBestAppMainWindow(app.exePath, app.pid, app.name, /*allowHidden=*/false);
-    if (!visibleMain && !isSpecificMultiAccountSlot && app.mainHwnd && IsWindow(app.mainHwnd) &&
-        IsWindowVisible(app.mainHwnd)) {
-        if (!IsBogusHelperWindow(app.mainHwnd, fnLow, true)) {
-            visibleMain = app.mainHwnd;
-        }
+    HWND visibleMain = nullptr;
+    if (strictMain && app.mainHwnd &&
+        (app.mainProof.pid == targetPid || CapturedTrayPanelCurrent(app, fnLow)) &&
+        IsWindowVisible(app.mainHwnd) && !IsBogusHelperWindow(app.mainHwnd, fnLow, true)) {
+        visibleMain = app.mainHwnd;
+    } else {
+        visibleMain = FindBestAppMainWindow(app.exePath, targetPid, app.name, /*allowHidden=*/false, strictMain);
     }
     if (isWeChatFamily && visibleMain && IsWindow(visibleMain)) {
         wchar_t cls[96]{};
@@ -2762,54 +3579,110 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
                                                         wxRc.bottom - wxRc.top)) {
             visibleMain = nullptr;
         }
-    } else if (isQqFamily && visibleMain && IsWindow(visibleMain)) {
-        // 若 QQ 主面板已隐藏到托盘、仅余独立聊天窗，点击托盘/Dock QQ 应优先把主面板唤出（除非没有隐藏主面板）
-        wchar_t title[160]{};
-        InternalGetWindowText(visibleMain, title, ARRAYSIZE(title));
-        if (wcscmp(title, L"QQ") != 0 && wcscmp(title, L"TIM") != 0) {
-            HWND hiddenTrueMain = FindBestAppMainWindow(app.exePath, app.pid,
-                                                        (fnLow == L"tim.exe") ? L"TIM" : L"QQ",
-                                                        /*allowHidden=*/true);
-            if (hiddenTrueMain && hiddenTrueMain != visibleMain && !IsWindowVisible(hiddenTrueMain)) {
-                visibleMain = nullptr;
-            }
-        }
+    } else if (visibleMain && !TrayPanelCurrent(visibleMain, fnLow)) {
+        visibleMain = nullptr;
     }
     if (visibleMain && IsWindow(visibleMain) && IsWindowVisible(visibleMain) && !IsHungAppWindow(visibleMain)) {
-        LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [VisibleMain]: %s hwnd=0x%p", app.name.c_str(),
-            visibleMain);
-        return Launcher::ActivateWindow(visibleMain);
+        return activate(visibleMain);
     }
 
-    // 2. 目标应用已收起到系统托盘（!IsWindowVisible）：先在当前交互线程授予前台解锁权限，再由后台工作线程执行唤醒，UI 0ms 阻塞
-    {
-        HWND curFg = GetForegroundWindow();
-        const DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-        const DWORD selfTid = GetCurrentThreadId();
-        const bool attached = (fgTid != 0 && fgTid != selfTid) && (AttachThreadInput(fgTid, selfTid, TRUE) != FALSE);
-        AllowSetForegroundWindow(ASFW_ANY);
-        if (app.pid != 0) AllowSetForegroundWindow(app.pid);
-        for (DWORD p : app.pids) {
-            if (p != 0) AllowSetForegroundWindow(p);
-        }
-        if (attached) AttachThreadInput(fgTid, selfTid, FALSE);
-    }
-    const BackgroundTrayApp copy = app;
-
-    std::thread([copy, fnLow, isWeChatFamily, isQqFamily, isQianniuFamily, isSpecificMultiAccountSlot]() {
+    // Only a live verified process may receive a tray request. No joining
+    // input queues or granting every process foreground permission.
+    const auto intent = pending ? *pending : Launcher::BeginIntent();
+    const auto started = app.trayInputAt ? app.trayInputAt : GetTickCount64();
+    if (!ScheduleTrayWake([copy = std::move(app), pending = std::move(pending), event, fnLow, isWeChatFamily, isQqFamily,
+                          isSpecificMultiAccountSlot, strictMain, targetPid, intent, monitor, started, gesture]() {
+        // The same deadline applies while queued and after dispatch. Once a
+        // request may have reached the target, expiry cannot mean refusal.
+        bool submitted = false, finished = false;
+        const auto finish = [&](const wchar_t* reason, DWORD code = ERROR_SUCCESS) {
+            if (finished) return;
+            finished = true;
+            LOG(L"Tray event=%llu submitted=%d terminal=%ls status=0x%08lX ms=%llu",
+                event, submitted, reason, code, GetTickCount64() - started);
+            if (code != ERROR_SUCCESS) Launcher::ReportTrayStatus(code);
+        };
+        const auto uncertainResult = [&] {
+            return submitted ? Launcher::kTrayRequestUnconfirmed : Launcher::kTrayActionDenied;
+        };
         try {
-            AllowSetForegroundWindow(ASFW_ANY);
-            const std::unordered_set<DWORD> familyPids =
-                isSpecificMultiAccountSlot
-                    ? std::unordered_set<DWORD>{copy.pid}
-                    : CollectAppFamilyPids(copy.exePath, copy.pid, copy.pids);
-
+            (void)pending; // keep the weak coalescing token alive across dispatch and observation
+            NativeWakeProof nativeProof;
+            auto finishVisible = [&](HWND hwnd, bool requireCaptured = false,
+                                     const BackgroundTrayApp* afterDispatch = nullptr) {
+                if (afterDispatch && (!CapturedTrayPanelCurrent(*afterDispatch, fnLow) ||
+                    GetForegroundWindow() != hwnd || GetTickCount64() - started >= 3000)) return false;
+                const auto key = Launcher::CurrentWindowKey(hwnd);
+                if (!key || !IsWindowVisible(hwnd) ||
+                    (requireCaptured && !activation_policy::Same(key, copy.mainProof)) ||
+                    (strictMain && key.pid != targetPid &&
+                     (!activation_policy::Same(key, copy.mainProof) || !CapturedTrayPanelCurrent(copy, fnLow))) ||
+                    !IsCurrentTrayWindow(hwnd, copy) || !TrayPanelCurrent(hwnd, fnLow) ||
+                    !TraySlotUnique(afterDispatch ? *afterDispatch : copy, false, afterDispatch != nullptr)) return false;
+                LOG(L"Tray event=%llu confirmation=visible", event);
+                if (Launcher::TrayIntentCurrent(intent, hwnd)) {
+                    if (!submitted && GetTickCount64() - started >= 3000) {
+                        finish(L"expired", copy.trayInputAt ? Launcher::kTrayInputExpired : uncertainResult());
+                        return true;
+                    }
+                    const bool accepted = Launcher::ActivateTrayIfCurrent(key, intent, monitor);
+                    finish(accepted ? L"activation-handoff" : L"activation-not-accepted");
+                } else {
+                    finish(L"superseded");
+                }
+                return true;  // Never toggle or launch again after finding a real window.
+            };
+            bool observingWake = false;
+            const auto current = [&] {
+                if (finished) return false;
+                if (!Launcher::TrayIntentCurrent(intent)) {
+                    // The exact selected primary can become visible and gain
+                    // focus between the visibility and foreground samples.
+                    // Reconcile this one race only after a wake was submitted.
+                    // Never discover a replacement or re-enter dispatch here.
+                    if (observingWake && copy.mainHwnd && GetTickCount64() - started < 3000 &&
+                        GetForegroundWindow() == copy.mainHwnd &&
+                        Launcher::TrayIntentCurrent(intent, copy.mainHwnd) &&
+                        GetForegroundWindow() == copy.mainHwnd && GetTickCount64() - started < 3000) {
+                        if (nativeProof.callback) {
+                            // This is a local observation record, not a cache repair.
+                            auto observed = copy;
+                            observed.trayCallbackHwnd = reinterpret_cast<HWND>(nativeProof.callback.hwnd);
+                            observed.callbackProof = nativeProof.callback;
+                            observed.callbackBirth = nativeProof.birth;
+                            if (finishVisible(copy.mainHwnd, true, &observed)) return false;
+                        } else if (finishVisible(copy.mainHwnd, true, &copy)) return false;
+                    }
+                    finish(L"superseded");
+                    return false;
+                }
+                if (GetTickCount64() - started < 3000) return true;
+                finish(L"expired", !submitted && copy.trayInputAt
+                    ? Launcher::kTrayInputExpired : uncertainResult());
+                return false;
+            };
+            if (!current()) return;
+            bool uncertain = false;
+            auto familyPids = LiveTrayFamily(copy, uncertain);
+            if (!current()) return;
+            LOG(L"Tray event=%llu intent=%llu live_primary=%d live_callback=%d family=%zu unknown=%d",
+                event, intent.serial, familyPids.contains(copy.pid), familyPids.contains(copy.callbackProof.pid),
+                familyPids.size(), uncertain);
+            if (!TraySlotUnique(copy) || (copy.callbackProof && !familyPids.contains(copy.callbackProof.pid)) ||
+                (gesture != TrayGesture::Wake && !familyPids.contains(copy.pid)) ||
+                (uncertain && familyPids.empty())) {
+                finish(L"identity", Launcher::kTrayActionDenied);
+                return;
+            }
             auto checkWokenWindow = [&]() -> HWND {
-                if (isSpecificMultiAccountSlot) {
-                    if (copy.mainHwnd && IsWindow(copy.mainHwnd) && IsWindowVisible(copy.mainHwnd)) {
+                if (strictMain) {
+                    if (copy.mainHwnd && IsWindowVisible(copy.mainHwnd) &&
+                        (copy.mainProof.pid == targetPid || CapturedTrayPanelCurrent(copy, fnLow)) &&
+                        activation_policy::Same(copy.mainProof, Launcher::CurrentWindowKey(copy.mainHwnd)) &&
+                        IsCurrentTrayWindow(copy.mainHwnd, copy) && TrayPanelCurrent(copy.mainHwnd, fnLow)) {
                         return copy.mainHwnd;
                     }
-                    return FindBestAppMainWindow(copy.exePath, copy.pid, copy.name,
+                    return FindBestAppMainWindow(copy.exePath, targetPid, copy.name,
                                                  /*allowHidden=*/false, /*strictPidOnly=*/true);
                 }
                 const std::wstring prefTitle = isQqFamily
@@ -2818,92 +3691,196 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
                 return FindBestAppMainWindow(copy.exePath, copy.pid, prefTitle, /*allowHidden=*/false);
             };
 
-            auto hasWebViewOrCefChild = [](HWND parent) -> bool {
-                if (!parent || !IsWindow(parent)) return false;
-                bool found = false;
-                EnumChildWindows(
-                    parent,
-                    [](HWND child, LPARAM lp) -> BOOL {
-                        wchar_t ccls[96]{};
-                        if (GetClassNameW(child, ccls, ARRAYSIZE(ccls))) {
-                            if (wcsncmp(ccls, L"Chrome_WidgetWin_", 17) == 0 ||
-                                wcscmp(ccls, L"Chrome_RenderWidgetHostHWND") == 0 ||
-                                wcscmp(ccls, L"Intermediate D3D Window") == 0 ||
-                                wcscmp(ccls, L"CefBrowserWindow") == 0 ||
-                                wcsstr(ccls, L"WebView") != nullptr) {
-                                *reinterpret_cast<bool*>(lp) = true;
-                                return FALSE;
-                            }
-                        }
-                        return TRUE;
-                    },
-                    reinterpret_cast<LPARAM>(&found));
-                return found;
+            auto waitForWindow = [&](int samples, DWORD interval) {
+                observingWake = submitted && gesture == TrayGesture::Wake;
+                for (int i = 0; i < samples; ++i) {
+                    if (finishVisible(checkWokenWindow()) || !current()) return true;
+                    if (i + 1 < samples) Sleep(interval);
+                }
+                return false;
             };
-
-            // 阶段 A-1：原生托盘回调消息精准单发唤醒（微信 4.x 0x8385 + NIN_SELECT、Qt 0x8065 + NIN_SELECT、Electron/Tauri/WPF 等）
-            const bool hadNativeTrayCallback =
-                TryTriggerNativeTrayCallbackWindow(familyPids, copy.trayCallbackHwnd, copy.notifyUid,
-                                                   /*fallbackPhase=*/false);
-            if (hadNativeTrayCallback) {
-                const int waitRounds = isWeChatFamily ? 12 : 7;
-                for (int attempt = 0; attempt < waitRounds; ++attempt) {
-                    Sleep(40);
-                    if (HWND woken = checkWokenWindow(); woken && IsWindow(woken) && IsWindowVisible(woken)) {
-                        LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageA1 NativeTray Woken]: %s hwnd=0x%p",
-                            copy.name.c_str(), woken);
-                        Launcher::ActivateWindow(woken);
-                        return;
-                    }
-                }
-            }
-
-            // 阶段 A-2：仅当 Stage A-1 未唤出可见主窗且协议允许二阶段兼容补发时才执行；
-            // BUG 5 铁律：微信 4.x (WeChat4NotifyV4) 与 Qt 托盘为 Toggle 切换，禁止二次发点击把刚弹出的窗口又藏回去！
-            if (TryTriggerNativeTrayCallbackWindow(familyPids, copy.trayCallbackHwnd, copy.notifyUid,
-                                                   /*fallbackPhase=*/true)) {
-                for (int attempt = 0; attempt < 5; ++attempt) {
-                    Sleep(45);
-                    if (HWND woken = checkWokenWindow(); woken && IsWindow(woken) && IsWindowVisible(woken)) {
-                        LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageA2 FallbackTray Woken]: %s hwnd=0x%p",
-                            copy.name.c_str(), woken);
-                        Launcher::ActivateWindow(woken);
-                        return;
-                    }
-                }
-            }
-
-            // 阶段 B：通过系统托盘 UIA InvokePattern 触发（多开同名槽位或微信已发过单次原生托盘唤醒时严禁再发一次 Toggle！）
-            if (!(isSpecificMultiAccountSlot && isWeChatFamily) && !(hadNativeTrayCallback && isWeChatFamily)) {
-                bool invoked = false;
-                {
-                    ScopedComInit comInit(COINIT_MULTITHREADED);
-                    if (!copy.tooltip.empty()) invoked = TrayBridge::InvokeTrayIcon(copy.tooltip);
-                    if (!invoked && !copy.name.empty()) invoked = TrayBridge::InvokeTrayIcon(copy.name);
-                    if (!invoked && fnLow == L"cloudmusic.exe") invoked = TrayBridge::InvokeTrayIcon(L"网易云音乐");
-                    if (!invoked && isWeChatFamily) invoked = TrayBridge::InvokeTrayIcon(L"微信");
-                    if (!invoked && !fnLow.empty()) {
-                        const std::wstring stem = std::filesystem::path(fnLow).stem().wstring();
-                        if (stem.size() >= 3) invoked = TrayBridge::InvokeTrayIcon(stem);
-                    }
-                    if (!invoked && isQqFamily) invoked = TrayBridge::InvokeTrayIcon(L"QQ");
-                    if (!invoked && isQianniuFamily) invoked = TrayBridge::InvokeTrayIcon(L"千牛");
-                }
-                if (invoked) {
-                    for (int attempt = 0; attempt < 5; ++attempt) {
-                        Sleep(45);
-                        if (HWND woken = checkWokenWindow(); woken && IsWindow(woken) && IsWindowVisible(woken)) {
-                            LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageB UIA Woken]: %s hwnd=0x%p",
-                                copy.name.c_str(), woken);
-                            Launcher::ActivateWindow(woken);
+            const std::wstring pinKeyLow = AppResolver::NormalizeLower(copy.pinKey);
+            const std::wstring exePathLow = AppResolver::NormalizeLower(copy.exePath);
+            const bool restrictedTarget = (copy.mainHwnd && Launcher::IsElevatedWindow(copy.mainHwnd)) ||
+                (copy.trayCallbackHwnd && Launcher::IsElevatedWindow(copy.trayCallbackHwnd));
+            const bool selfProtectedSecurityApp =
+                !restrictedTarget && activation_tray::IsSecurityTrayLauncher(fnLow) && !isSpecificMultiAccountSlot;
+            if (restrictedTarget || (familyPids.contains(copy.pid) && !TrayCanProxy(copy))) {
+                if (selfProtectedSecurityApp) {
+                    // 电脑管家 / 360 / 火绒等安全软件内核自保护常拦截 OpenProcess；
+                    // 经桌面 Explorer 中完整性安全拉起其主界面（不提权、不绕过 UAC）。
+                    const std::wstring launchExe = ResolveLaunchableMainExe(copy.exePath);
+                    if (!launchExe.empty() && current()) {
+                        const bool launched = LaunchDeElevatedViaExplorerToken(launchExe, {}, current);
+                        submitted = launched;
+                        LOG(L"Tray event=%llu route=security-shell accepted=%d", event, launched);
+                        if (launched) {
+                            finish(L"security-shell-posted");
                             return;
                         }
                     }
                 }
+                finish(L"authority", restrictedTarget ? Launcher::kTrayAccessDenied
+                                                        : Launcher::kTrayActionDenied);
+                return;
+            }
+            // Resolution, placement and COM acquisition can outlive this row.
+            // Recheck at the last handoff, not just when the work was queued.
+            const auto fallbackCurrent = [&] {
+                if (finished) return false;
+                DWORD status = CheckTraySelection(copy);
+                if (status == ERROR_SUCCESS && ElevatedTrayRecipient(copy.mainHwnd, copy.mainProof))
+                    status = Launcher::kTrayAccessDenied;
+                if (status == ERROR_SUCCESS && ((copy.mainHwnd &&
+                        !activation_policy::Same(copy.mainProof, Launcher::CurrentWindowKey(copy.mainHwnd))) ||
+                    (familyPids.contains(copy.pid) && VerifyTrayPid(copy.pid, copy.exePath) != TrayProcess::Match)))
+                    status = Launcher::kTrayChanged;
+                if (status == ERROR_SUCCESS && familyPids.contains(copy.pid) && !TrayCanProxy(copy))
+                    status = Launcher::kTrayActionDenied;
+                // Token queries can pump or block too. Observe visibility only
+                // after them. A visible panel is not proof of interactivity.
+                HWND panel = nullptr;
+                if (status == ERROR_SUCCESS) {
+                    if (copy.mainHwnd && IsWindowVisible(copy.mainHwnd)) panel = copy.mainHwnd;
+                    else if (targetPid && familyPids.contains(targetPid))
+                        panel = FindBestAppMainWindow(copy.exePath, targetPid, copy.name, false, true);
+                }
+                if (panel) {
+                    const auto key = Launcher::CurrentWindowKey(panel);
+                    // A different unowned panel in that same PID cannot replace
+                    // a still-live captured window. Do not wake the old one either.
+                    if (!key || (copy.mainHwnd && !activation_policy::Same(key, copy.mainProof)) ||
+                        (key.pid != targetPid && !CapturedTrayPanelCurrent(copy, fnLow)) ||
+                        IsBogusHelperWindow(panel, fnLow, true) || IsHungAppWindow(panel))
+                        status = Launcher::kTrayChanged;
+                    else if (Launcher::IsElevatedWindow(panel))
+                        status = Launcher::kTrayAccessDenied;
+                    else if (GetTickCount64() - started < 3000 && finishVisible(panel, copy.mainHwnd != nullptr))
+                        return false; // Launcher owns restore, modal validation and the focus receipt.
+                    else
+                        status = Launcher::kTrayChanged;
+                }
+                if (!current()) return false;
+                // Token checks are external calls. Re-read the slot after them,
+                // never retaining the snapshot lock across a Win32 handoff.
+                if (status == ERROR_SUCCESS && TraySlotUnique(copy)) return current();
+                finish(L"fallback-invalidated", status == ERROR_SUCCESS ? Launcher::kTrayChanged : status);
+                return false;
+            };
+            const bool knownSingle = activation_tray::KnownSingleInstance(fnLow) &&
+                tray_wake::CanRelaunchExeWhenProcessAlive(fnLow, pinKeyLow, isSpecificMultiAccountSlot);
+            const bool preferElectronSingleInstance =
+                knownSingle && tray_wake::IsElectronSingleInstanceRelaunchPreferred(fnLow, L"");
+
+            // 豆包 / 豆包工作 / 飞书等 Chromium/Electron 单实例应用防卡死快路径：
+            // 严禁先用硬编码 uid=0/1/2 轰炸托盘回调窗或走 Stage B2 跨进程强显隐藏 Chrome_WidgetWin_1（必发白屏/无响应死锁）；
+            // 直接经桌面 Explorer 中完整性安全重拉起外层引导器，由其原生单实例 IPC 干净恢复渲染器与交互！
+            if (gesture == TrayGesture::Wake && preferElectronSingleInstance && !uncertain && current()) {
+                const std::wstring launchExe = ResolveLaunchableMainExe(copy.exePath);
+                if (!launchExe.empty() && current()) {
+                    const bool launched = LaunchDeElevatedViaExplorerToken(launchExe, {}, fallbackCurrent);
+                    submitted = launched;
+                    LOG(L"Tray event=%llu route=ipc accepted=%d", event, launched);
+                    if (!launched) {
+                        if (current()) finish(L"ipc-refused", Launcher::kTrayActionDenied);
+                    } else if (!waitForWindow(22, 65) && current()) {
+                        finish(L"ipc-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                    }
+                    return; // even a failure may be a privilege refusal
+                }
             }
 
-            const std::wstring pinKeyLow = AppResolver::NormalizeLower(copy.pinKey);
-            const std::wstring exePathLow = AppResolver::NormalizeLower(copy.exePath);
+            if (finishVisible(checkWokenWindow()) || !current()) return;
+
+            // A tray gesture promises its protocol's callback, not that a main
+            // window will appear. A Dock wake has the stronger restore contract.
+            // Never infer a second click from a slow, absent or hidden surface.
+            if (!familyPids.empty() && current()) {
+                // Do not finalize inside a two-packet adapter: DOWN may
+                // already have succeeded when UP notices the deadline.
+                const auto sent = TryTriggerNativeTrayCallbackWindow(familyPids, copy, intent, gesture, [&] {
+                    return GetTickCount64() - started < 3000 && Launcher::TrayIntentCurrent(intent);
+                }, &nativeProof);
+                submitted = sent == TrayDispatch::Posted || sent == TrayDispatch::Partial;
+                LOG(L"Tray event=%llu route=callback dispatch=%d require_visible=%d",
+                    event, static_cast<int>(sent), gesture == TrayGesture::Wake);
+                if (sent == TrayDispatch::Changed) {
+                    if (current()) finish(L"callback-changed", Launcher::kTrayChanged);
+                    return;
+                }
+                if (sent == TrayDispatch::Refused || sent == TrayDispatch::Partial ||
+                    sent == TrayDispatch::AccessDenied) {
+                    if (current()) finish(L"callback-incomplete", sent == TrayDispatch::Partial
+                        ? Launcher::kTrayRequestUnconfirmed : sent == TrayDispatch::AccessDenied
+                        ? Launcher::kTrayAccessDenied : Launcher::kTrayActionDenied);
+                    return;
+                }
+                if (sent == TrayDispatch::Posted) {
+                    if (gesture != TrayGesture::Wake) {
+                        finish(L"callback-posted");
+                    } else if (nativeProof.protocol == tray_wake::TrayWakeProtocol::TauriTray &&
+                               nativeProof.dispatchedCallback && nativeProof.callbackMsg) {
+                        // 部分 Tauri/WRY tray-icon 应用（如 Oink 0.3.7）忽略左键单击，仅在双击时唤醒主窗；
+                        // 先等待 540ms（Clash Verge / Cockpit Tools 约 25~150ms 即弹出，不触发补发），
+                        // 仍未见主窗且目标未变更时再补发一次 WM_LBUTTONDBLCLK。
+                        if (!waitForWindow(9, 60) && current()) {
+                            const HWND cbHwnd = reinterpret_cast<HWND>(nativeProof.dispatchedCallback.hwnd);
+                            const auto fresh = [&] { return GetTickCount64() - started < 3000 && Launcher::TrayIntentCurrent(intent); };
+                            if (activation_policy::Same(nativeProof.dispatchedCallback, Launcher::CurrentWindowKey(cbHwnd)) &&
+                                !Launcher::IsElevatedWindow(cbHwnd) &&
+                                TraySlotUnique(copy) &&
+                                TraySnapshotCurrent(copy, false, nativeProof.dispatchedCallback, false, fresh) &&
+                                Launcher::TrayIntentCurrent(intent, cbHwnd)) {
+                                AllowSetForegroundWindow(nativeProof.dispatchedCallback.pid);
+                                if (PostMessageW(cbHwnd, nativeProof.callbackMsg, TrayUid(copy, 2), WM_LBUTTONDBLCLK)) {
+                                    LOG(L"Tray event=%llu route=callback fallback=tauri-dblclk", event);
+                                    if (!waitForWindow(14, 60) && current()) {
+                                        finish(L"callback-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                                    }
+                                } else if (current()) {
+                                    finish(L"callback-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                                }
+                            } else if (current()) {
+                                finish(L"callback-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                            }
+                        }
+                    } else if (!waitForWindow(22, 60) && current()) {
+                        finish(L"callback-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                    }
+                    return;
+                }
+            }
+
+            // A provider may have delivered the click before returning an error.
+            // Only a failure *before* entering Invoke can take another route.
+            if (!familyPids.empty() && current() && TraySlotUnique(copy, true)) {
+                ScopedComInit comInit(COINIT_MULTITHREADED);
+                bool entered = false;
+                const auto beforeInvoke = [&] {
+                    if (!TraySlotUnique(copy, true) || !TrayCanProxy(copy) ||
+                        VerifyTrayPid(copy.pid, copy.exePath) != TrayProcess::Match ||
+                        (copy.trayCallbackHwnd && (!activation_policy::Same(copy.callbackProof,
+                            Launcher::CurrentWindowKey(copy.trayCallbackHwnd)) ||
+                            Launcher::IsElevatedWindow(copy.trayCallbackHwnd))) || !current()) return false;
+                    if (!TraySnapshotCurrent(copy, true, {}, false, current)) {
+                        finish(L"provider-changed", Launcher::kTrayChanged);
+                        return false;
+                    }
+                    entered = submitted = true;
+                    return true;
+                };
+                const bool accepted = InvokeKnownTrayObject(copy, false, current, beforeInvoke);
+                if (entered) {
+                    LOG(L"Tray event=%llu route=provider entered=1 accepted=%d", event, accepted);
+                    if (accepted && gesture != TrayGesture::Wake) {
+                        finish(L"provider-accepted");
+                    } else if (!waitForWindow(22, 60) && current()) {
+                        finish(L"provider-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                    }
+                    return;
+                }
+            }
+            if (!current()) return;
             const bool isMsixApp =
                 tray_wake::IsMsixProtectedExePath(exePathLow) || fnLow == L"chatgpt.exe";
             const bool skipDirectHiddenWake =
@@ -2913,40 +3890,60 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
             // 严禁走 Stage B2 强显隐藏 Electron 伴侣窗或 Stage C 裸启受保护 WindowsApps exe（会触发拒访或崩溃闪退）；
             // 直接读取存活进程的包 AUMID 并经 Out-of-Proc COM IApplicationActivationManager 干净唤醒！
             if (isMsixApp) {
-                std::wstring msixAumid;
-                for (DWORD p : familyPids) {
-                    if (p <= 4) continue;
-                    if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p)) {
-                        UINT32 aLen = 0;
-                        if (GetApplicationUserModelId(hp, &aLen, nullptr) == ERROR_INSUFFICIENT_BUFFER && aLen > 1) {
-                            std::wstring rawAumid(aLen, L'\0');
-                            if (GetApplicationUserModelId(hp, &aLen, rawAumid.data()) == ERROR_SUCCESS) {
-                                while (!rawAumid.empty() && rawAumid.back() == L'\0') rawAumid.pop_back();
-                                if (!rawAumid.empty()) {
-                                    msixAumid = std::move(rawAumid);
-                                    CloseHandle(hp);
-                                    break;
-                                }
-                            }
-                        }
-                        CloseHandle(hp);
+                // A package ID identifies an application, not an account. Prefer
+                // the captured primary. Only an explicit, still-bound callback
+                // may supply an ID when that primary has no application ID.
+                // Family discovery (including a same-image sibling) is not proof.
+                DWORD failure = Launcher::kTrayActionDenied;
+                const DWORD delegate = copy.trayCallbackHwnd && copy.callbackProof && copy.callbackBirth &&
+                    copy.callbackProof.pid != copy.pid ? copy.callbackProof.pid : 0;
+                for (DWORD p : {copy.pid, delegate}) {
+                    if (isSpecificMultiAccountSlot || !copy.processBirth || !p ||
+                        !familyPids.contains(p) || !fallbackCurrent()) break;
+                    winrt::handle hp{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, p)};
+                    if (!hp) {
+                        if (GetLastError() == ERROR_ACCESS_DENIED) failure = Launcher::kTrayAccessDenied;
+                        break;
                     }
-                }
-                if (!msixAumid.empty()) {
+                    UINT32 length = 0;
+                    const LONG query = GetApplicationUserModelId(hp.get(), &length, nullptr);
+                    if (query == APPMODEL_ERROR_NO_APPLICATION || query == APPMODEL_ERROR_NO_PACKAGE ||
+                        query == ERROR_NOT_FOUND) continue;
+                    if (query != ERROR_INSUFFICIENT_BUFFER || length <= 1) {
+                        if (query == ERROR_ACCESS_DENIED) failure = Launcher::kTrayAccessDenied;
+                        break;
+                    }
+                    std::wstring id(length, L'\0');
+                    const LONG read = GetApplicationUserModelId(hp.get(), &length, id.data());
+                    if (read != ERROR_SUCCESS) {
+                        if (read == ERROR_ACCESS_DENIED) failure = Launcher::kTrayAccessDenied;
+                        break;
+                    }
+                    while (!id.empty() && id.back() == L'\0') id.pop_back();
+                    if (id.empty() || id.find(L'\0') != std::wstring::npos || !current()) break;
                     ScopedComInit comInit(COINIT_APARTMENTTHREADED);
                     winrt::com_ptr<IApplicationActivationManager> aam;
-                    if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
-                                                   CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(aam.put()))) &&
-                        aam) {
-                        DWORD activatedPid = 0;
-                        if (SUCCEEDED(aam->ActivateApplication(msixAumid.c_str(), nullptr, AO_NONE, &activatedPid))) {
-                            LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [MSIX AAM Woken]: %s aumid=%s",
-                                copy.name.c_str(), msixAumid.c_str());
-                            return;
-                        }
+                    const auto created = CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
+                                                         CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(aam.put()));
+                    if (FAILED(created) || !aam) {
+                        if (created == E_ACCESSDENIED) failure = Launcher::kTrayAccessDenied;
+                        break;
                     }
+                    if (WaitForSingleObject(hp.get(), 0) != WAIT_TIMEOUT ||
+                        VerifyTrayPid(p, copy.exePath) != TrayProcess::Match || !fallbackCurrent()) break;
+                    DWORD activatedPid = 0;
+                    const auto result = aam->ActivateApplication(id.c_str(), nullptr, AO_NONE, &activatedPid);
+                    if (FAILED(result)) {
+                        if (result == E_ACCESSDENIED) failure = Launcher::kTrayAccessDenied;
+                        break;
+                    }
+                    submitted = true;
+                    LOG(L"Tray event=%llu route=msix delegated=%d accepted=1", event, p != copy.pid);
+                    if (!waitForWindow(22, 65) && current())
+                        finish(L"msix-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                    return;
                 }
-                LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [MSIX SkipUnsafeFallback]: %s", copy.name.c_str());
+                if (current()) finish(L"msix-unavailable", failure);
                 return;
             }
 
@@ -2958,98 +3955,166 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
                                                    ? ((fnLow == L"tim.exe") ? L"TIM" : L"QQ")
                                                    : ((fnLow == L"qqmusic.exe") ? L"QQ音乐"
                                                       : (fnLow == L"cloudmusic.exe") ? L"网易云音乐"
-                                                      : (fnLow == L"wegame.exe") ? L"WeGame"
                                                       : (isWeChatFamily ? L"微信" : copy.name));
-                HWND hiddenMain = (copy.mainHwnd && IsWindow(copy.mainHwnd) &&
+                HWND hiddenMain = (copy.mainHwnd && copy.mainProof.pid == targetPid &&
+                                   activation_policy::Same(copy.mainProof, Launcher::CurrentWindowKey(copy.mainHwnd)) &&
+                                   IsCurrentTrayWindow(copy.mainHwnd, copy) &&
                                    !IsBogusHelperWindow(copy.mainHwnd, fnLow, true))
                                       ? copy.mainHwnd
-                                      : FindBestAppMainWindow(copy.exePath, copy.pid, wantTitle,
-                                                              /*allowHidden=*/true,
-                                                              /*strictPidOnly=*/isSpecificMultiAccountSlot);
+                                      : FindBestAppMainWindow(copy.exePath, targetPid, wantTitle,
+                                                              /*allowHidden=*/true, strictMain);
                 if (hiddenMain && IsWindow(hiddenMain)) {
+                    const auto key = Launcher::CurrentWindowKey(hiddenMain);
                     wchar_t hCls[96]{};
-                    GetClassNameW(hiddenMain, hCls, ARRAYSIZE(hCls));
-                    DWORD targetPid = 0;
-                    GetWindowThreadProcessId(hiddenMain, &targetPid);
-                    AllowSetForegroundWindow(ASFW_ANY);
-                    if (targetPid != 0) AllowSetForegroundWindow(targetPid);
-                    DWORD_PTR dummyRes = 0;
-                    SendMessageTimeoutW(hiddenMain, WM_SYSCOMMAND, SC_RESTORE, 0,
-                                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 120, &dummyRes);
-                    ShowWindowAsync(hiddenMain, SW_SHOW);
-                    WINDOWPLACEMENT wp{sizeof(wp)};
-                    const bool restoreMax =
-                        GetWindowPlacement(hiddenMain, &wp) && ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
-                    ShowWindowAsync(hiddenMain, restoreMax ? SW_SHOWMAXIMIZED : SW_RESTORE);
-                    if (wcsncmp(hCls, L"HwndWrapper[", 12) == 0 || wcscmp(hCls, L"OrpheusBrowserHost") == 0 ||
-                        wcsncmp(hCls, L"mmui::", 6) == 0 || wcsncmp(hCls, L"Qt", 2) == 0 ||
-                        hasWebViewOrCefChild(hiddenMain)) {
-                        PostMessageW(hiddenMain, WM_ACTIVATE, WA_ACTIVE, 0);
-                        RedrawWindow(hiddenMain, nullptr, nullptr,
-                                     RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
+                    if (!key || !GetClassNameW(hiddenMain, hCls, ARRAYSIZE(hCls))) {
+                        if (current()) finish(L"hidden-stale", Launcher::kTrayChanged);
+                        return;
                     }
-                    for (int attempt = 0; attempt < 8; ++attempt) {
-                        Sleep(35);
-                        if (IsWindowVisible(hiddenMain)) {
-                            LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageB2 DirectMainWake]: %s hwnd=0x%p",
-                                copy.name.c_str(), hiddenMain);
-                            Launcher::ActivateWindow(hiddenMain);
+                    // 架构级硬防线（BUG-6/8/16/17）：对所有现代自绘/GPU 托管框架隐藏窗
+                    // （Chromium/Electron、Avalonia UI、WPF HwndWrapper、Qt QWindow、CEF CefTopWindow、Tauri、WinUI3）
+                    // 严禁跨进程裸调 SW_SHOW / SC_RESTORE，彻底消灭绕过框架 Show() 生命周期导致的死黑屏、空壳与白屏卡死！
+                    if (finishVisible(hiddenMain) || !current()) return;
+                    if (!tray_wake::IsModernGpuManagedHiddenWindowClass(hCls) &&
+                        IsCurrentTrayWindow(hiddenMain, copy) && TrayPanelCurrent(hiddenMain, fnLow) &&
+                        !Launcher::IsElevatedWindow(hiddenMain) &&
+                        !IsHungAppWindow(hiddenMain) && activation_policy::Same(key, Launcher::CurrentWindowKey(hiddenMain))) {
+                        WINDOWPLACEMENT wp{sizeof(wp)};
+                        const bool restoreMax = GetWindowPlacement(hiddenMain, &wp) &&
+                                                (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+                        if (!fallbackCurrent()) return;
+                        if (!activation_policy::Same(key, Launcher::CurrentWindowKey(hiddenMain)) ||
+                            !TraySlotUnique(copy)) {
+                            finish(L"hidden-replaced", Launcher::kTrayChanged);
                             return;
                         }
+                        if (IsWindowVisible(hiddenMain)) {
+                            if (!finishVisible(hiddenMain, copy.mainHwnd != nullptr) && current())
+                                finish(L"hidden-replaced", Launcher::kTrayChanged);
+                            return;
+                        }
+                        if (!current()) return;
+                        SetLastError(ERROR_SUCCESS);
+                        if (ShowWindowAsync(hiddenMain, restoreMax ? SW_SHOWMAXIMIZED : SW_RESTORE)) {
+                            submitted = true;
+                            for (int i = 0; i < 8; ++i) {
+                                if (!activation_policy::Same(key, Launcher::CurrentWindowKey(hiddenMain))) break;
+                                if (finishVisible(hiddenMain) || !current()) return;
+                                Sleep(35);
+                            }
+                            if (current()) finish(L"hidden-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                        } else {
+                            const bool denied = GetLastError() == ERROR_ACCESS_DENIED;
+                            if (current()) finish(L"hidden-refused", denied ? Launcher::kTrayAccessDenied
+                                                                            : Launcher::kTrayActionDenied);
+                        }
+                        return; // no new process after a refused restore
                     }
                 }
             }
 
-            // 阶段 C（最终安全兜底）：实时复核进程是否仍存活；若进程存活且属于微信/QQ/千牛/企微/钉钉/TG/Discord/代理软件，
-            // 严格禁止再次执行 exe（杜绝弹出全新微信登录窗口！）；飞书（Electron 单实例）与网易云等支持原生单实例 IPC 恢复。
-            const std::unordered_set<DWORD> livePidsNow =
-                isSpecificMultiAccountSlot
-                    ? std::unordered_set<DWORD>{}
-                    : CollectAppFamilyPids(copy.exePath, 0, {});
-            const bool processStillAlive = !livePidsNow.empty() || !familyPids.empty();
+            // The PID set gathered before a callback may now be entirely
+            // stale. Re-query before relaunching, and fail closed when access
+            // is denied or when the selection names a specific account.
+            if (finishVisible(checkWokenWindow()) || !current()) return;
+            familyPids = LiveTrayFamily(copy, uncertain);
             const std::wstring launchExe = ResolveLaunchableMainExe(copy.exePath);
             const bool allowSafeSingleInstanceRelaunch =
-                !launchExe.empty() &&
-                (!processStillAlive ||
-                 tray_wake::CanRelaunchExeWhenProcessAlive(fnLow, pinKeyLow, isSpecificMultiAccountSlot));
+                !launchExe.empty() && current() &&
+                activation_tray::CanRelaunch(isSpecificMultiAccountSlot, !familyPids.empty(), uncertain, knownSingle);
             if (allowSafeSingleInstanceRelaunch) {
                 const std::wstring relaunchArgs = (fnLow == L"cloudmusic.exe") ? L"--orpheus" : L"";
-                bool launched = LaunchDeElevatedViaExplorerToken(launchExe, relaunchArgs);
-                if (!launched) {
-                    // 360 安全卫士 / 360 杀毒 / Windhawk 等需常规 Shell 通道（带 COM STA）拉起主界面
-                    ScopedComInit comInit(COINIT_APARTMENTTHREADED);
-                    AllowSetForegroundWindow(ASFW_ANY);
-                    const std::wstring workDir = std::filesystem::path(launchExe).parent_path().wstring();
-                    SHELLEXECUTEINFOW sei{sizeof(sei)};
-                    sei.lpFile = launchExe.c_str();
-                    sei.lpParameters = relaunchArgs.empty() ? nullptr : relaunchArgs.c_str();
-                    sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
-                    sei.nShow = SW_SHOWNORMAL;
-                    launched = (ShellExecuteExW(&sei) != FALSE);
-                }
+                const bool launched = LaunchDeElevatedViaExplorerToken(launchExe, relaunchArgs, fallbackCurrent);
+                submitted = launched;
+                LOG(L"Tray event=%llu route=relaunch accepted=%d", event, launched);
                 if (launched) {
-                    const int maxPoll = (fnLow == L"cloudmusic.exe") ? 14 : 22;
-                    for (int attempt = 0; attempt < maxPoll; ++attempt) {
-                        Sleep(65);
-                        HWND woken = checkWokenWindow();
-                        if (woken && IsWindow(woken) && IsWindowVisible(woken)) {
-                            LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageC ReLaunch Woken]: %s hwnd=0x%p",
-                                copy.name.c_str(), woken);
-                            Launcher::ActivateWindow(woken);
-                            return;
-                        }
-                    }
-                    LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageC NoVisibleWindow]: %s",
-                        copy.name.c_str());
+                    if (!waitForWindow((fnLow == L"cloudmusic.exe") ? 14 : 22, 65) && current())
+                        finish(L"relaunch-unconfirmed", Launcher::kTrayRequestUnconfirmed);
+                    return;
                 }
-            } else {
-                LOG(L"TrayBridge::ActivateOrLaunchBackgroundApp [StageC BlockedForLiveProcess]: %s exe=%s pin=%s alive=%zu",
-                    copy.name.c_str(), fnLow.c_str(), pinKeyLow.c_str(), familyPids.size());
             }
+            if (current()) finish(L"no-route", Launcher::kTrayActionDenied);
         } catch (...) {
+            if (Launcher::TrayIntentCurrent(intent)) finish(L"exception", uncertainResult());
+            else finish(L"superseded");
         }
-    }).detach();
+    })) {
+        // Consume the user request even on a scheduling failure: callers
+        // must not interpret a busy service as a reason to launch a duplicate.
+        LOG(L"Tray event=%llu terminal=queue-unavailable", event);
+        Launcher::ReportTrayActionDenied();
+    }
     return true;
+}
+
+bool TrayBridge::ToggleBackgroundApp(const BackgroundTrayApp& cached, TrayGesture gesture) {
+    auto app = cached;
+    if (const auto result = CheckTraySelection(app); result != ERROR_SUCCESS) {
+        const auto event = NextTrayEvent();
+        TraceTraySelection(event, app, static_cast<unsigned>(gesture));
+        LOG(L"Tray event=%llu verified=0 terminal=0x%08lX", event, result);
+        Launcher::ReportTrayStatus(result);
+        return true;
+    }
+    ForgetStaleWindows(app);
+    RecordUserTrayInteraction();
+    const std::wstring fnLow =
+        AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    const bool isWeChatFamily = (fnLow == L"weixin.exe" || fnLow == L"wechat.exe" ||
+                                 app.pinKey.rfind(L"weixin", 0) == 0);
+    const bool isSpecificMultiAccountSlot = TrayAccountSlot(app);
+    // Identity constraints for a bound tray entry are not the same as an
+    // account-specific prohibition on the app's own single-instance IPC.
+    const bool strictMain = isSpecificMultiAccountSlot || app.callbackProof || app.mainProof ||
+                            gesture != TrayGesture::Wake;
+    const DWORD targetPid = app.callbackProof ? app.callbackProof.pid : app.pid;
+
+    HWND visibleMain = nullptr;
+    if (strictMain && app.mainHwnd &&
+        (app.mainProof.pid == targetPid || CapturedTrayPanelCurrent(app, fnLow)) && IsWindowVisible(app.mainHwnd) &&
+        !IsIconic(app.mainHwnd) && !IsBogusHelperWindow(app.mainHwnd, fnLow, true)) {
+        visibleMain = app.mainHwnd;
+    } else {
+        visibleMain = FindBestAppMainWindow(app.exePath, targetPid, app.name, /*allowHidden=*/false, strictMain);
+    }
+
+    if (isWeChatFamily && visibleMain && IsWindow(visibleMain)) {
+        wchar_t cls[96]{};
+        GetClassNameW(visibleMain, cls, ARRAYSIZE(cls));
+        wchar_t title[160]{};
+        InternalGetWindowText(visibleMain, title, ARRAYSIZE(title));
+        WINDOWPLACEMENT wxWp{sizeof(wxWp)};
+        RECT wxRc{};
+        if (GetWindowPlacement(visibleMain, &wxWp)) wxRc = wxWp.rcNormalPosition;
+        else GetWindowRect(visibleMain, &wxRc);
+        if (!tray_wake::IsWeChatTrueMainWindowCandidate(cls, title, wxRc.right - wxRc.left,
+                                                        wxRc.bottom - wxRc.top)) {
+            visibleMain = nullptr;
+        }
+    } else if (visibleMain && !TrayPanelCurrent(visibleMain, fnLow)) {
+        visibleMain = nullptr;
+    }
+    if (visibleMain && IsWindow(visibleMain) && IsWindowVisible(visibleMain) && !IsIconic(visibleMain)) {
+        DWORD cloaked = 0;
+        const bool isCloaked = SUCCEEDED(DwmGetWindowAttribute(visibleMain, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                               cloaked != 0;
+        if (!isCloaked) {
+            if (Launcher::CanCollapseWindow(visibleMain) && IsCurrentTrayWindow(visibleMain, app)) {
+                const auto event = NextTrayEvent();
+                TraceTraySelection(event, app, static_cast<unsigned>(gesture));
+                if (app.trayInputAt && GetTickCount64() - app.trayInputAt >= 3000) {
+                    LOG(L"Tray event=%llu terminal=input-expired", event);
+                    Launcher::ReportTrayStatus(Launcher::kTrayInputExpired);
+                    return true;
+                }
+                const bool minimized = Launcher::MinimizeWindow(visibleMain);
+                LOG(L"Tray event=%llu verified=1 terminal=minimize-handoff accepted=%d", event, minimized);
+                if (minimized) return true;
+                Launcher::ReportTrayActionDenied();
+                return false;
+            }
+        }
+    }
+    return ActivateOrLaunchBackgroundApp(app, nullptr, gesture);
 }
 
 std::vector<TrayIconEntry> TrayBridge::EnumerateTrayIcons() {
@@ -3078,72 +4143,10 @@ std::vector<TrayIconEntry> TrayBridge::EnumerateTrayIcons() {
 }
 
 bool TrayBridge::InvokeTrayIcon(const std::wstring& name) {
-    if (name.empty()) return false;
-    winrt::com_ptr<IUIAutomation> uia;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(uia.put()))) ||
-        !uia) {
-        return false;
-    }
-
-    // 覆盖 Windows 10 TrayNotifyWnd、Windows 11 Shell_TrayWnd (XAML DesktopWindowContentBridge 托盘区，排除 Appid: 任务栏固定项)、
-    // 经典 NotifyIconOverflowWindow 与 Windows 11 TopLevelWindowForOverflowXamlIsland
-    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        if (HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) {
-            if (TryInvokeInHwnd(uia.get(), notify, name)) return true;
-        }
-        // Windows 11 22H2~25H2 固定托盘图标直接位于 Shell_TrayWnd 下 XAML Island 中
-        winrt::com_ptr<IUIAutomationElement> rootEl;
-        if (SUCCEEDED(uia->ElementFromHandle(tray, rootEl.put())) && rootEl) {
-            VARIANT varBtn{};
-            varBtn.vt = VT_I4;
-            varBtn.lVal = UIA_ButtonControlTypeId;
-            winrt::com_ptr<IUIAutomationCondition> btnCond;
-            if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, btnCond.put())) && btnCond) {
-                winrt::com_ptr<IUIAutomationElementArray> arr;
-                if (SUCCEEDED(rootEl->FindAll(TreeScope_Descendants, btnCond.get(), arr.put())) && arr) {
-                    const std::wstring wantLow = AppResolver::NormalizeLower(name);
-                    int cnt = 0;
-                    arr->get_Length(&cnt);
-                    for (int i = 0; i < cnt && i < 160; ++i) {
-                        winrt::com_ptr<IUIAutomationElement> item;
-                        if (FAILED(arr->GetElement(i, item.put())) || !item) continue;
-                        BSTR bAid = nullptr, bNm = nullptr;
-                        std::wstring aid, nm;
-                        if (SUCCEEDED(item->get_CurrentAutomationId(&bAid)) && bAid) {
-                            aid.assign(bAid, SysStringLen(bAid));
-                            SysFreeString(bAid);
-                        }
-                        if (aid.rfind(L"Appid:", 0) == 0) continue;
-                        if (SUCCEEDED(item->get_CurrentName(&bNm)) && bNm) {
-                            nm.assign(bNm, SysStringLen(bNm));
-                            SysFreeString(bNm);
-                        }
-                        const std::wstring nmLow = AppResolver::NormalizeLower(nm);
-                        if (nmLow.empty() || nmLow.find(L"关闭") != std::wstring::npos ||
-                            nmLow.find(L"退出") != std::wstring::npos ||
-                            nmLow.find(L"隐藏") != std::wstring::npos) {
-                            continue;
-                        }
-                        if (nmLow == wantLow || (wantLow.size() >= 2 && nmLow.find(wantLow) != std::wstring::npos)) {
-                            winrt::com_ptr<IUIAutomationInvokePattern> inv;
-                            if (SUCCEEDED(item->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(inv.put()))) &&
-                                inv && SUCCEEDED(inv->Invoke())) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
-        if (TryInvokeInHwnd(uia.get(), overflow, name)) return true;
-    }
-    if (HWND topOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-        if (TryInvokeInHwnd(uia.get(), topOverflow, name)) return true;
-    }
-    return false;
+    BackgroundTrayApp app{};
+    app.name = name;
+    const auto intent = Launcher::BeginIntent();
+    return InvokeKnownTrayObject(app, false, [&] { return Launcher::IntentCurrent(intent); });
 }
 
 namespace {
@@ -3213,7 +4216,7 @@ void ExtractWin32HMenuTree(HMENU hMenu, int depth, std::vector<ContextMenuItem>&
             item.id = 0;
         } else {
             const UINT rawId = GetMenuItemID(hMenu, i);
-            if (rawId == 0xFFFFFFFF || rawId == 0) {
+            if (rawId == 0 || rawId > 0xFFFFu) {
                 item.enabled = false;
             } else {
                 item.id = kNativeCmdIdBase + static_cast<int>(rawId);
@@ -3234,13 +4237,15 @@ struct TrayRightClickTarget {
     WPARAM uid = 0;
     bool supportsWin32HMenu = false;
     bool usesContextMenuLParam = false;
+    bool upOnly = false;
+    bool fallbackContextMenuV4 = false;
 };
 
-TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app) {
-    const bool isMultiSlot = app.isMultiInstanceAccount || (app.pinKey.find(L'#') != std::wstring::npos);
-    const std::unordered_set<DWORD> familyPids =
-        (isMultiSlot && app.pid != 0) ? std::unordered_set<DWORD>{app.pid}
-                                      : CollectAppFamilyPids(app.exePath, app.pid, app.pids);
+TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app,
+        const std::unordered_set<DWORD>* verified = nullptr, bool* blocked = nullptr) {
+    bool uncertain = false;
+    const auto queried = verified ? std::unordered_set<DWORD>{} : LiveTrayFamily(app, uncertain);
+    const auto& familyPids = verified ? *verified : queried;
     TrayRightClickTarget found{};
     if (familyPids.empty()) return found;
 
@@ -3255,40 +4260,44 @@ TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app) {
         wchar_t cls[128]{};
         GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
 
-        // 1. Tauri / WRY tray_icon_app (如 Clash Verge -> #32768 原生 HMENU)
+        // 1. Tauri / WRY tray_icon_app (如 Clash Verge / Cockpit Tools 走 WM_RBUTTONUP，Oink 0.3.7 走 NOTIFYICON_VERSION_4 WM_CONTEXTMENU -> #32768 原生 HMENU)
         if (wcscmp(cls, L"tray_icon_app") == 0) {
-            found = {hwnd, pid, 0x1772, (app.notifyUid != 0) ? app.notifyUid : 2, true, false};
+            found = {hwnd, pid, 0x1772, TrayUid(app, 2), true, false, false, true};
             return true;
         }
         // 2. Electron / Chromium / OwlElectron (如 WorkBuddy / Antigravity / ChatGPT / Chrome)
         if (wcscmp(cls, L"Chrome_StatusTrayWindow") == 0) {
-            found = {hwnd, pid, WM_APP + 1 /*0x8001*/, (app.notifyUid != 0) ? app.notifyUid : 1, true, false};
+            if (tray_wake::IsIgnoredDummyTrayWindow(QueryTrayProcessImageNameLower(pid), cls)) {
+                return false;
+            }
+            found = {hwnd, pid, WM_APP + 1 /*0x8001*/, TrayUid(app, 1), true, false};
             return true;
         }
         if (wcsstr(cls, L"NotifyIconHostWindow") != nullptr) {
-            found = {hwnd, pid, WM_APP + 1 /*0x8001*/, (app.notifyUid != 0) ? app.notifyUid : 1, true, false};
+            found = {hwnd, pid, WM_APP + 1 /*0x8001*/, TrayUid(app, 1), true, false};
             return true;
         }
         // 3. 抖音托盘守护 (douyin_tray.exe, Cls="TRAY_CLASS")
+        // 真机实证（8.8.1）：WM_CONTEXTMENU 零响应；发送 (uid, WM_RBUTTONUP) 立即弹出 LynxContextMenu！
         if (wcscmp(cls, L"TRAY_CLASS") == 0) {
-            found = {hwnd, pid, 0x041B, (app.notifyUid != 0) ? app.notifyUid : 0x65, false, true};
+            found = {hwnd, pid, 0x041B, TrayUid(app, 0x65), false, false, true};
             return true;
         }
         // 4. 网易 UU 远程 (GameViewer.exe, Title="CA4BDE8A-7139-44FE-96B2-9CF79E381B20")
         if (_wcsicmp(title, L"CA4BDE8A-7139-44FE-96B2-9CF79E381B20") == 0) {
-            found = {hwnd, pid, 0x07E9, 1, false, false};
+            found = {hwnd, pid, 0x07E9, TrayUid(app, 1), false, false};
             return true;
         }
         // 5. 微信 4.2 / Qt5/Qt6 ("WxTrayIconMessageWindow" / "QTrayIconMessageWindow")
         if (wcscmp(title, L"WxTrayIconMessageWindow") == 0 ||
             wcsstr(cls, L"WxTrayIconMessageWindowClass") != nullptr) {
-            found = {hwnd, pid, 0x8385, 0, false, true};
+            found = {hwnd, pid, 0x8385, app.notifyUid, false, true};
             return true;
         }
         if (wcscmp(title, L"QTrayIconMessageWindow") == 0 ||
             wcsstr(title, L"TrayIconMessageWindow") != nullptr ||
             wcsstr(cls, L"QSystemTrayIconSys") != nullptr) {
-            found = {hwnd, pid, WM_APP + 101 /*0x8065*/, 0, false, true};
+            found = {hwnd, pid, WM_APP + 101 /*0x8065*/, app.notifyUid, false, true};
             return true;
         }
         // 6. H.NotifyIcon (如 v2rayN.exe, Cls="H.NotifyIcon_*")
@@ -3298,17 +4307,17 @@ TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app) {
         }
         // 7. Listary ("ListaryRustTrayHost") — 机器码实证 uCallbackMessage = 0x8055 (NOTIFYICON_VERSION_4, LOWORD(lParam)==0x7B)
         if (wcscmp(cls, L"ListaryRustTrayHost") == 0) {
-            found = {hwnd, pid, 0x8055, (app.notifyUid != 0) ? app.notifyUid : 1, true, true};
+            found = {hwnd, pid, 0x8055, TrayUid(app, 1), true, true};
             return true;
         }
         // 7B. Google Gemini ("Gemini.AppLauncher.MessageWindow") — 机器码实证 uCallbackMessage = WM_APP (0x8000), LOWORD(lParam)==0x205
         if (wcscmp(cls, L"Gemini.AppLauncher.MessageWindow") == 0) {
-            found = {hwnd, pid, WM_APP /*0x8000*/, (app.notifyUid != 0) ? app.notifyUid : 1, true, false};
+            found = {hwnd, pid, WM_APP /*0x8000*/, TrayUid(app, 1), true, false};
             return true;
         }
         // 7C. 噜噜伴伴 ("HwndWrapper[Mochi.Desktop;;...]") — IL 实证 uCallbackMessage = 0x042A (WM_USER+42), 挂在无 Owner 的根窗口上
         if (wcsncmp(cls, L"HwndWrapper[Mochi.Desktop", 25) == 0 && GetWindow(hwnd, GW_OWNER) == nullptr) {
-            found = {hwnd, pid, 0x042A /*WM_USER+42*/, (app.notifyUid != 0) ? app.notifyUid : 1, false, false};
+            found = {hwnd, pid, 0x042A /*WM_USER+42*/, TrayUid(app, 1), false, false};
             return true;
         }
         // 8. Everything ("EVERYTHING_TASKBAR_NOTIFICATION")
@@ -3317,40 +4326,17 @@ TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app) {
             return true;
         }
         // 9. .NET WinForms NotifyIcon ("WindowsForms10.Window.*") -> 微软官方固定常量 WM_USER + 1024 (0x0800)
-        if (wcsncmp(cls, L"WindowsForms10.", 15) == 0 && !IsWindowVisible(hwnd)) {
-            found = {hwnd, pid, WM_USER + 1024 /*0x0800*/, (app.notifyUid != 0) ? app.notifyUid : 1, false, true};
+        if (wcsncmp(cls, L"WindowsForms10.Window.", 22) == 0 && !IsWindowVisible(hwnd)) {
+            found = {hwnd, pid, WM_USER + 1024 /*0x0800*/, TrayUid(app, 1), false, false};
+            return true;
+        }
+        // 10. Wallpaper Engine ("WPTray" / "WallpaperEngine*") -> 标准托盘消息窗口
+        if (wcscmp(cls, L"WPTray") == 0 || wcsncmp(cls, L"WallpaperEngineTray", 19) == 0) {
+            found = {hwnd, pid, WM_USER + 1 /*0x0401*/, TrayUid(app, 1), true, false};
             return true;
         }
         return false;
     };
-
-    // 优先精准匹配该实例已绑定的 trayCallbackHwnd，确保微信/千牛多开右键绝不弹出其他实例的菜单！
-    if (app.trayCallbackHwnd && matchHwnd(app.trayCallbackHwnd)) {
-        return found;
-    }
-
-    HWND msgChild = nullptr;
-    while ((msgChild = FindWindowExW(HWND_MESSAGE, msgChild, nullptr, nullptr)) != nullptr) {
-        if (matchHwnd(msgChild)) return found;
-    }
-
-    struct EnumCtx {
-        const std::function<bool(HWND)>* fn = nullptr;
-        bool done = false;
-    };
-    std::function<bool(HWND)> fnWrap = matchHwnd;
-    EnumCtx ectx{&fnWrap, false};
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<EnumCtx*>(lp);
-            if ((*c->fn)(hwnd)) {
-                c->done = true;
-                return FALSE;
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ectx));
-    if (found.hwnd) return found;
 
     // UX-01 安全红线：严禁对未知协议的自定义托盘窗口（如网易云 orpheus_trayicon_window）或 app.mainHwnd
     // 盲猜并群发 WM_USER / WM_APP 消息（极易命中目标软件内部退出/销毁消息或空指针解引用导致第三方软件瞬间闪退！）
@@ -3364,736 +4350,27 @@ TrayRightClickTarget FindTrayRightClickTarget(const BackgroundTrayApp& app) {
         wchar_t cls[128]{};
         GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
         if (wcscmp(cls, L"WindowMessageSink") == 0 || wcsncmp(cls, L"WPFTaskbarIcon", 14) == 0) {
-            found = {hwnd, pid, WM_USER /*0x0400*/, (app.notifyUid != 0) ? app.notifyUid : 0, false, true};
+            found = {hwnd, pid, WM_USER /*0x0400*/, app.notifyUid, false, false};
             return true;
         }
         return false;
     };
-    msgChild = nullptr;
-    while ((msgChild = FindWindowExW(HWND_MESSAGE, msgChild, nullptr, nullptr)) != nullptr) {
-        if (matchKnownWpfSink(msgChild)) return found;
+    const auto selected = UniqueTrayCallback(app, familyPids, [&](HWND h) {
+        return matchHwnd(h) || matchKnownWpfSink(h);
+    }, blocked);
+    if (!selected) return {};
+    if ((found.usesContextMenuLParam && found.uid > 0xffffu) ||
+        !activation_policy::Same(selected, Launcher::CurrentWindowKey(found.hwnd))) {
+        if (blocked) *blocked = true;
+        return {};
     }
     return found;
 }
 
-// 仅枚举协议 100% 确证的多窗托盘宿主（如噜噜伴伴 Mochi.Desktop 的 HwndWrapper[Mochi.Desktop* -> 0x042A），
-// 严禁对未知隐藏窗口群发盲猜 WM_USER/WM_APP 消息！
-std::vector<TrayRightClickTarget> CollectExtraHiddenTrayTargets(const BackgroundTrayApp& app,
-                                                                const std::unordered_set<DWORD>& familyPids,
-                                                                HWND skipHwnd) {
-    std::vector<TrayRightClickTarget> extras;
-    if (familyPids.empty()) return extras;
-
-    auto considerHwnd = [&](HWND hwnd) {
-        if (!hwnd || hwnd == skipHwnd || !IsWindow(hwnd)) return;
-        if (extras.size() >= 6) return;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == 0 || familyPids.find(pid) == familyPids.end()) return;
-        wchar_t cls[128]{};
-        if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return;
-        if (wcsncmp(cls, L"HwndWrapper[Mochi.Desktop", 25) != 0) return;
-        for (const auto& ex : extras) {
-            if (ex.hwnd == hwnd) return;
-        }
-        extras.push_back({hwnd, pid, 0x042A /*WM_USER+42*/, (app.notifyUid != 0) ? app.notifyUid : 1, false, false});
-    };
-
-    struct ExtraCtx {
-        const std::function<void(HWND)>* fn = nullptr;
-    };
-    std::function<void(HWND)> fnWrap = considerHwnd;
-    ExtraCtx ectx{&fnWrap};
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            (*reinterpret_cast<ExtraCtx*>(lp)->fn)(hwnd);
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ectx));
-    return extras;
-}
-
 std::atomic<int> g_explorerTrayProxyDepth{0};
-
-struct ExplorerTrayProxyGuard {
-    struct StealthWindowSave {
-        HWND hwnd = nullptr;
-        LONG_PTR origExStyle = 0;
-        bool addedLayered = false;
-        COLORREF origCrKey = 0;
-        BYTE origAlpha = 255;
-        DWORD origFlags = 0;
-        bool hadOrigLwa = false;
-        bool hasClipRgn = false;
-    };
-
-    HWND shellTray = nullptr;
-    HWND win11Overflow = nullptr;
-    HWND classicOverflow = nullptr;
-    bool weShowedShellTray = false;
-    bool weOpenedOverflow = false;
-    bool active = false;
-    std::vector<StealthWindowSave> stealthSaves;
-
-    StealthWindowSave* FindOrCreateSave(HWND hwnd) {
-        if (!hwnd || !IsWindow(hwnd)) return nullptr;
-        for (auto& s : stealthSaves) {
-            if (s.hwnd == hwnd) return &s;
-        }
-        StealthWindowSave sv;
-        sv.hwnd = hwnd;
-        sv.origExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if ((sv.origExStyle & WS_EX_LAYERED) != 0) {
-            sv.hadOrigLwa = (GetLayeredWindowAttributes(hwnd, &sv.origCrKey, &sv.origAlpha, &sv.origFlags) != FALSE);
-        } else {
-            sv.addedLayered = true;
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, sv.origExStyle | WS_EX_LAYERED);
-        }
-        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-        stealthSaves.push_back(sv);
-        return &stealthSaves.back();
-    }
-
-    // 双重隐身护盾（兼容 Win10 经典任务栏 + Win11 22H2~25H2 DirectComposition XAML 任务栏/溢出框）：
-    // LWA_ALPHA=1 叠加内核 SetWindowRgn(0×0 空裁剪区)，DWM 将整个任务栏/溢出框 100% 裁剪隐形（零像素弹出），
-    // 同时不影响 GetWindowRect、工作区与 UIA 元素树枚举！
-    bool ApplyStealthEmptyClip(HWND hwnd) {
-        StealthWindowSave* sv = FindOrCreateSave(hwnd);
-        if (!sv) return false;
-        HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
-        if (!emptyRgn) return false;
-        if (SetWindowRgn(hwnd, emptyRgn, TRUE) != 0) {
-            sv->hasClipRgn = true;
-            return true;
-        }
-        DeleteObject(emptyRgn);
-        return false;
-    }
-
-    // 仅在真正发送鼠标右键的 ~35ms 窗口期内，在目标托盘图标中心开启一个 3×3 物理像素针孔（藏于光标尖端下、肉眼完全不可见），
-    // 既杜绝底部原任务栏或溢出框弹出，又让 WindowFromPoint 即使在 Chrome/VSCode 最大化遮挡时也能 100% 精准命中目标图标！
-    bool ApplyStealthPinholeAt(HWND hwnd, int screenX, int screenY) {
-        StealthWindowSave* sv = FindOrCreateSave(hwnd);
-        if (!sv) return false;
-        RECT winRc{};
-        if (!GetWindowRect(hwnd, &winRc)) return false;
-        const auto pin = tray_wake::ComputeTrayPinholeClipRect(winRc.left, winRc.top, winRc.right, winRc.bottom,
-                                                               screenX, screenY, 1);
-        if (!pin.valid) return false;
-        HRGN pinRgn = CreateRectRgn(pin.left, pin.top, pin.right, pin.bottom);
-        if (!pinRgn) return false;
-        if (SetWindowRgn(hwnd, pinRgn, TRUE) != 0) {
-            sv->hasClipRgn = true;
-            return true;
-        }
-        DeleteObject(pinRgn);
-        return false;
-    }
-
-    void ApplyStealthTransparency(HWND hwnd) {
-        (void)ApplyStealthEmptyClip(hwnd);
-    }
-
-    void RestoreStealthAttributes(bool keepClipIfStillVisible, std::vector<HWND>& outDeferredUnclip) {
-        for (auto it = stealthSaves.rbegin(); it != stealthSaves.rend(); ++it) {
-            if (!it->hwnd || !IsWindow(it->hwnd)) continue;
-            const bool stillVisible = (IsWindowVisible(it->hwnd) != FALSE);
-            if (it->hasClipRgn) {
-                if (keepClipIfStillVisible && stillVisible) {
-                    // 严禁在窗口仍可见时提前撤掉 0×0 裁剪区，防止底部原任务栏闪烁 1 帧！
-                    outDeferredUnclip.push_back(it->hwnd);
-                } else {
-                    SetWindowRgn(it->hwnd, nullptr, TRUE);
-                }
-            }
-            if (it->addedLayered) {
-                SetLayeredWindowAttributes(it->hwnd, 0, 255, LWA_ALPHA);
-                const LONG_PTR curEx = GetWindowLongPtrW(it->hwnd, GWL_EXSTYLE);
-                SetWindowLongPtrW(it->hwnd, GWL_EXSTYLE, curEx & ~WS_EX_LAYERED);
-            } else if (it->hadOrigLwa) {
-                SetLayeredWindowAttributes(it->hwnd, it->origCrKey, it->origAlpha, it->origFlags);
-            } else {
-                SetLayeredWindowAttributes(it->hwnd, 0, 255, LWA_ALPHA);
-            }
-        }
-        stealthSaves.clear();
-    }
-
-    void Acquire() {
-        if (!active) {
-            g_explorerTrayProxyDepth.fetch_add(1, std::memory_order_acq_rel);
-            active = true;
-        }
-    }
-
-    void Restore(HWND activePopup = nullptr) {
-        const bool shouldStayHidden = TaskbarController::IsGlobalTaskbarSuppressed();
-
-        // 1. 先把全部托管窗口收紧为 0×0 裁剪区再同步隐藏，彻底消除隐藏前后任何 1 帧闪烁！
-        for (const auto& s : stealthSaves) {
-            if (s.hwnd && IsWindow(s.hwnd) && s.hasClipRgn) {
-                if (HRGN r0 = CreateRectRgn(0, 0, 0, 0)) {
-                    if (SetWindowRgn(s.hwnd, r0, TRUE) == 0) DeleteObject(r0);
-                }
-            }
-        }
-
-        auto hideNow = [](HWND hw) {
-            if (!hw || !IsWindow(hw)) return;
-            ShowWindow(hw, SW_HIDE);
-            SetWindowPos(hw, HWND_BOTTOM, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
-            ShowWindowAsync(hw, SW_HIDE);
-        };
-
-        if (weOpenedOverflow) {
-            if (win11Overflow && IsWindow(win11Overflow)) hideNow(win11Overflow);
-            if (classicOverflow && IsWindow(classicOverflow)) hideNow(classicOverflow);
-            weOpenedOverflow = false;
-        }
-        if (weShowedShellTray && shellTray && IsWindow(shellTray)) {
-            hideNow(shellTray);
-            weShowedShellTray = false;
-        }
-
-        // 等待 Explorer 线程真正完成隐藏（最多 48ms）后再撤销 SetWindowRgn
-        if (shouldStayHidden) {
-            for (int i = 0; i < 12; ++i) {
-                const bool trayVis = (shellTray && IsWindow(shellTray) && IsWindowVisible(shellTray));
-                const bool ovVis = (win11Overflow && IsWindow(win11Overflow) && IsWindowVisible(win11Overflow));
-                if (!trayVis && !ovVis) break;
-                if (trayVis) ShowWindowAsync(shellTray, SW_HIDE);
-                if (ovVis) ShowWindowAsync(win11Overflow, SW_HIDE);
-                Sleep(4);
-            }
-        }
-
-        std::vector<HWND> deferredUnclip;
-        RestoreStealthAttributes(shouldStayHidden, deferredUnclip);
-
-        if (active) {
-            g_explorerTrayProxyDepth.fetch_sub(1, std::memory_order_acq_rel);
-            active = false;
-        }
-        if (shouldStayHidden) {
-            TaskbarController::SuppressTaskbarsIfHidden();
-            HWND ovWin11 = win11Overflow;
-            HWND ovClassic = classicOverflow;
-            // 防 Explorer 在右键菜单弹出/操作/关闭瞬间延时反扑弹回原任务栏：
-            // 轻量定时核验 + 盯防 activePopup 关闭瞬间补一次静默隐藏（绝不干扰用户正常操作，若用户切回显示任务栏自动跳过）
-            std::thread([deferredUnclip = std::move(deferredUnclip), activePopup, ovWin11, ovClassic]() {
-                for (int delayMs : {50, 110, 220, 420}) {
-                    Sleep(delayMs);
-                    if (!TaskbarController::IsGlobalTaskbarSuppressed()) break;
-                    TaskbarController::SuppressTaskbarsIfHidden();
-                    if (ovWin11 && IsWindow(ovWin11) && IsWindowVisible(ovWin11)) ShowWindowAsync(ovWin11, SW_HIDE);
-                    if (ovClassic && IsWindow(ovClassic) && IsWindowVisible(ovClassic)) {
-                        ShowWindowAsync(ovClassic, SW_HIDE);
-                    }
-                }
-                for (HWND hw : deferredUnclip) {
-                    if (!hw || !IsWindow(hw)) continue;
-                    if (TaskbarController::IsGlobalTaskbarSuppressed() && IsWindowVisible(hw)) {
-                        ShowWindowAsync(hw, SW_HIDE);
-                        Sleep(25);
-                    }
-                    SetWindowRgn(hw, nullptr, TRUE);
-                }
-                if (activePopup && TaskbarController::IsGlobalTaskbarSuppressed()) {
-                    for (int i = 0; i < 80; ++i) {
-                        if (!TaskbarController::IsGlobalTaskbarSuppressed()) break;
-                        if (!IsWindow(activePopup) || !IsWindowVisible(activePopup)) {
-                            TaskbarController::SuppressTaskbarsIfHidden();
-                            Sleep(80);
-                            TaskbarController::SuppressTaskbarsIfHidden();
-                            break;
-                        }
-                        Sleep(150);
-                    }
-                }
-            }).detach();
-        }
-    }
-
-    ~ExplorerTrayProxyGuard() { Restore(); }
-};
-
-// 第二级 100% 通用原生引擎：直接从 Windows 11 Shell_TrayWnd 根节点与溢出窗查找真实系统托盘按钮，
-// 由 explorer.exe 自己拿其内部保存的真实 (hWnd, uID, uCallbackMessage) 弹出 100% 原生 Windows 右键菜单！
-bool TryTriggerExplorerNativeTrayRightClick(const BackgroundTrayApp& app, int anchorX, int anchorY,
-                                            ExplorerTrayProxyGuard& outGuard) {
-    winrt::com_ptr<IUIAutomation> uia;
-    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(uia.put()))) ||
-        !uia) {
-        return false;
-    }
-
-    std::vector<std::wstring> needles;
-    auto addNeedle = [&](const std::wstring& raw) {
-        std::wstring low = AppResolver::NormalizeLower(raw);
-        while (!low.empty() && iswspace(low.front())) low.erase(low.begin());
-        while (!low.empty() && iswspace(low.back())) low.pop_back();
-        if (low.size() >= 2 && std::find(needles.begin(), needles.end(), low) == needles.end()) {
-            needles.push_back(std::move(low));
-        }
-    };
-    addNeedle(app.tooltip);
-    addNeedle(app.name);
-    if (!app.exePath.empty()) {
-        addNeedle(std::filesystem::path(app.exePath).stem().wstring());
-    }
-    // 针对带 "·" / "-" 分隔的品牌全称（如 "噜噜伴伴 · Lulu 3D"）及常见中英文可执行文件名建立双向匹配词表
-    for (const auto& base : {app.tooltip, app.name}) {
-        size_t pos = 0;
-        while (pos < base.size()) {
-            size_t next = base.find_first_of(L"·|-—/()（）", pos);
-            std::wstring seg = (next == std::wstring::npos) ? base.substr(pos) : base.substr(pos, next - pos);
-            addNeedle(seg);
-            if (next == std::wstring::npos) break;
-            pos = next + 1;
-        }
-    }
-    const std::wstring exeLow = AppResolver::NormalizeLower(app.exePath);
-    if (exeLow.find(L"mochi") != std::wstring::npos || app.name.find(L"噜噜") != std::wstring::npos) {
-        addNeedle(L"噜噜伴伴");
-        addNeedle(L"噜噜");
-        addNeedle(L"lulu");
-        addNeedle(L"mochi");
-    }
-    if (exeLow.find(L"lulufriend") != std::wstring::npos || app.name.find(L"水豚") != std::wstring::npos) {
-        addNeedle(L"水豚");
-        addNeedle(L"lulufriend");
-    }
-    if (exeLow.find(L"chatgpt") != std::wstring::npos || exeLow.find(L"owlelectron") != std::wstring::npos) {
-        addNeedle(L"chatgpt");
-    }
-    if (exeLow.find(L"intel") != std::wstring::npos || app.name.find(L"Intel") != std::wstring::npos ||
-        app.name.find(L"英特尔") != std::wstring::npos) {
-        addNeedle(L"intel");
-        addNeedle(L"英特尔");
-        addNeedle(L"graphics");
-        addNeedle(L"显卡");
-    }
-    if (exeLow.find(L"cloudmusic") != std::wstring::npos) {
-        addNeedle(L"网易云音乐");
-        addNeedle(L"网易云");
-    }
-    if (exeLow.find(L"baidunetdisk") != std::wstring::npos) {
-        addNeedle(L"百度网盘");
-    }
-    if (exeLow.find(L"nutstore") != std::wstring::npos) {
-        addNeedle(L"坚果云");
-        addNeedle(L"nutstore");
-    }
-    if (exeLow.find(L"douyin") != std::wstring::npos) {
-        addNeedle(L"抖音");
-    }
-    if (exeLow.find(L"listary") != std::wstring::npos) {
-        addNeedle(L"listary");
-    }
-    if (exeLow.find(L"nvidia") != std::wstring::npos || exeLow.find(L"nvtray") != std::wstring::npos) {
-        addNeedle(L"nvidia");
-    }
-    if (needles.empty()) return false;
-
-    auto matchButtonName = [&](const std::wstring& btnName) -> int {
-        const std::wstring low = AppResolver::NormalizeLower(btnName);
-        if (low.empty()) return 0;
-        // 排除任务栏左侧应用按钮与系统按钮（开始、搜索、任务视图、小组件、隐藏图标箭头、时间日期）
-        if (low.find(L"隐藏") != std::wstring::npos || low.find(L"hidden") != std::wstring::npos ||
-            low == L"开始" || low == L"start" || low == L"搜索" || low == L"search") {
-            return 0;
-        }
-        int best = 0;
-        for (const auto& nd : needles) {
-            if (low == nd) return 100;
-            if (low.find(nd) != std::wstring::npos || nd.find(low) != std::wstring::npos) {
-                best = std::max(best, static_cast<int>(50 + std::min<size_t>(nd.size(), 30)));
-            }
-        }
-        return best;
-    };
-
-    struct FoundTrayBtn {
-        winrt::com_ptr<IUIAutomationElement> el;
-        HWND containerHwnd = nullptr;
-        RECT rect{};
-        bool inOverflow = false;
-        int score = 0;
-    };
-
-    // 构造支持 Button | ListItem | MenuItem 的 UIA 条件（兼容 Win11 22H2~25H2 XAML 溢出与托盘按钮）
-    auto buildTrayItemCondition = [&]() -> winrt::com_ptr<IUIAutomationCondition> {
-        VARIANT v1{}, v2{}, v3{};
-        v1.vt = VT_I4; v1.lVal = UIA_ButtonControlTypeId;
-        v2.vt = VT_I4; v2.lVal = UIA_ListItemControlTypeId;
-        v3.vt = VT_I4; v3.lVal = UIA_MenuItemControlTypeId;
-        winrt::com_ptr<IUIAutomationCondition> c1, c2, c3, c12, c123;
-        uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v1, c1.put());
-        uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v2, c2.put());
-        uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v3, c3.put());
-        if (c1 && c2 && SUCCEEDED(uia->CreateOrCondition(c1.get(), c2.get(), c12.put())) && c12 && c3 &&
-            SUCCEEDED(uia->CreateOrCondition(c12.get(), c3.get(), c123.put())) && c123) {
-            return c123;
-        }
-        return c1;
-    };
-    winrt::com_ptr<IUIAutomationCondition> itemCond = buildTrayItemCondition();
-    if (!itemCond) return false;
-
-    auto collectSearchRoots = [](HWND rootHwnd) -> std::vector<HWND> {
-        std::vector<HWND> roots;
-        if (!rootHwnd || !IsWindow(rootHwnd)) return roots;
-        roots.push_back(rootHwnd);
-        EnumChildWindows(
-            rootHwnd,
-            [](HWND ch, LPARAM lp) -> BOOL {
-                wchar_t ccls[128]{};
-                if (GetClassNameW(ch, ccls, ARRAYSIZE(ccls))) {
-                    if (wcsstr(ccls, L"DesktopWindowContentBridge") != nullptr ||
-                        wcscmp(ccls, L"TrayNotifyWnd") == 0 ||
-                        wcscmp(ccls, L"SysPager") == 0 ||
-                        wcscmp(ccls, L"ToolbarWindow32") == 0) {
-                        reinterpret_cast<std::vector<HWND>*>(lp)->push_back(ch);
-                    }
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&roots));
-        return roots;
-    };
-
-    auto searchContainer = [&](HWND rootHwnd, bool inOverflow, FoundTrayBtn& best) {
-        for (HWND subRoot : collectSearchRoots(rootHwnd)) {
-            winrt::com_ptr<IUIAutomationElement> rootEl;
-            if (FAILED(uia->ElementFromHandle(subRoot, rootEl.put())) || !rootEl) continue;
-
-            winrt::com_ptr<IUIAutomationElementArray> arr;
-            if (FAILED(rootEl->FindAll(TreeScope_Descendants, itemCond.get(), arr.put())) || !arr) continue;
-
-            int count = 0;
-            arr->get_Length(&count);
-            for (int i = 0; i < count && i < 160; ++i) {
-                winrt::com_ptr<IUIAutomationElement> item;
-                if (FAILED(arr->GetElement(i, item.put())) || !item) continue;
-
-                BSTR bName = nullptr, bAid = nullptr;
-                std::wstring nameStr, aidStr;
-                if (SUCCEEDED(item->get_CurrentName(&bName)) && bName) {
-                    nameStr.assign(bName, SysStringLen(bName));
-                    SysFreeString(bName);
-                }
-                if (SUCCEEDED(item->get_CurrentAutomationId(&bAid)) && bAid) {
-                    aidStr.assign(bAid, SysStringLen(bAid));
-                    SysFreeString(bAid);
-                }
-                if (!inOverflow && !aidStr.empty() && aidStr.find(L"Appid:") == 0) {
-                    continue;  // 跳过任务栏应用固定图标，只认系统托盘图标！
-                }
-                const int sc = matchButtonName(nameStr);
-                if (sc > best.score) {
-                    RECT rc{};
-                    item->get_CurrentBoundingRectangle(&rc);
-                    best = {item, rootHwnd, rc, inOverflow, sc};
-                }
-            }
-        }
-    };
-
-    HWND shellTray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    HWND win11Overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-    HWND classicOverflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
-    outGuard.shellTray = shellTray;
-    outGuard.win11Overflow = win11Overflow;
-    outGuard.classicOverflow = classicOverflow;
-    const bool stealthMode = TaskbarController::IsGlobalTaskbarSuppressed();
-
-    auto preClipOverflowIfPresent = [&]() {
-        if (!stealthMode) return;
-        win11Overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-        classicOverflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
-        outGuard.win11Overflow = win11Overflow;
-        outGuard.classicOverflow = classicOverflow;
-        if (win11Overflow && IsWindow(win11Overflow)) {
-            outGuard.ApplyStealthEmptyClip(win11Overflow);
-        }
-        if (classicOverflow && IsWindow(classicOverflow)) {
-            outGuard.ApplyStealthEmptyClip(classicOverflow);
-        }
-    };
-
-    auto ensureShellTrayVisibleBriefly = [&]() -> bool {
-        if (!shellTray || !IsWindow(shellTray)) return false;
-        preClipOverflowIfPresent();
-        if (!IsWindowVisible(shellTray)) {
-            if (stealthMode) {
-                // 双重隐身硬门禁：只有 SetWindowRgn(0×0 空裁剪区) 成功才允许短暂置可见供 UIA 读取；
-                // 彻底杜绝 Win11 DirectComposition/XAML 原生任务栏在底部弹出！
-                if (!outGuard.ApplyStealthEmptyClip(shellTray)) {
-                    LOG(L"TryTriggerExplorerNativeTrayRightClick: SetWindowRgn failed on Shell_TrayWnd, aborting stealth show");
-                    return false;
-                }
-            }
-            SetWindowPos(shellTray, HWND_BOTTOM, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            outGuard.weShowedShellTray = true;
-            Sleep(45);
-        } else if (stealthMode) {
-            outGuard.ApplyStealthEmptyClip(shellTray);
-        }
-        return true;
-    };
-
-    auto invokeChevron = [&]() -> bool {
-        if (!ensureShellTrayVisibleBriefly()) return false;
-        if (!shellTray) return false;
-        preClipOverflowIfPresent();
-        for (HWND subRoot : collectSearchRoots(shellTray)) {
-            winrt::com_ptr<IUIAutomationElement> rootEl;
-            if (FAILED(uia->ElementFromHandle(subRoot, rootEl.put())) || !rootEl) continue;
-            winrt::com_ptr<IUIAutomationElementArray> arr;
-            if (FAILED(rootEl->FindAll(TreeScope_Descendants, itemCond.get(), arr.put())) || !arr) continue;
-            int cnt = 0;
-            arr->get_Length(&cnt);
-            for (int i = 0; i < cnt && i < 160; ++i) {
-                winrt::com_ptr<IUIAutomationElement> item;
-                if (FAILED(arr->GetElement(i, item.put())) || !item) continue;
-                BSTR bAid = nullptr, bNm = nullptr;
-                std::wstring aid, nm;
-                if (SUCCEEDED(item->get_CurrentAutomationId(&bAid)) && bAid) {
-                    aid.assign(bAid, SysStringLen(bAid));
-                    SysFreeString(bAid);
-                }
-                if (SUCCEEDED(item->get_CurrentName(&bNm)) && bNm) {
-                    nm.assign(bNm, SysStringLen(bNm));
-                    SysFreeString(bNm);
-                }
-                const bool isChevron =
-                    (aid == L"SystemTrayIcon" || aid == L"Chevron" ||
-                     aid.find(L"Overflow") != std::wstring::npos ||
-                     nm.find(L"隐藏的图标") != std::wstring::npos ||
-                     nm.find(L"Hidden Icons") != std::wstring::npos ||
-                     nm.find(L"Show Hidden") != std::wstring::npos ||
-                     nm.find(L"显示隐藏") != std::wstring::npos);
-                if (!isChevron) continue;
-
-                winrt::com_ptr<IUIAutomationInvokePattern> inv;
-                if (SUCCEEDED(item->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(inv.put()))) && inv) {
-                    if (SUCCEEDED(inv->Invoke())) return true;
-                }
-                winrt::com_ptr<IUIAutomationTogglePattern> tog;
-                if (SUCCEEDED(item->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(tog.put()))) && tog) {
-                    if (SUCCEEDED(tog->Toggle())) return true;
-                }
-                // 仅当 UIA Invoke/Toggle 均不可用时才使用极小 3×3 针孔点击溢出箭头，点击后立刻恢复 0×0 空裁剪区
-                RECT crc{};
-                if (SUCCEEDED(item->get_CurrentBoundingRectangle(&crc)) && crc.right > crc.left && crc.bottom > crc.top) {
-                    const int cx = (crc.left + crc.right) / 2;
-                    const int cy = (crc.top + crc.bottom) / 2;
-                    bool pinholeOk = true;
-                    if (stealthMode) {
-                        pinholeOk = outGuard.ApplyStealthPinholeAt(shellTray, cx, cy);
-                        if (pinholeOk) {
-                            SetWindowPos(shellTray, HWND_TOPMOST, 0, 0, 0, 0,
-                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                        }
-                    }
-                    bool clickedChevron = false;
-                    if (pinholeOk) {
-                        HWND hitTop = GetAncestor(WindowFromPoint(POINT{cx, cy}), GA_ROOT);
-                        if (hitTop == shellTray) {
-                            POINT prev{};
-                            GetCursorPos(&prev);
-                            SetCursorPos(cx, cy);
-                            Sleep(10);
-                            INPUT clk[2]{};
-                            clk[0].type = INPUT_MOUSE; clk[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-                            clk[1].type = INPUT_MOUSE; clk[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-                            SendInput(2, clk, sizeof(INPUT));
-                            Sleep(15);
-                            SetCursorPos(prev.x, prev.y);
-                            clickedChevron = true;
-                        }
-                    }
-                    if (stealthMode) {
-                        outGuard.ApplyStealthEmptyClip(shellTray);
-                        SetWindowPos(shellTray, HWND_BOTTOM, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                    if (clickedChevron) return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    // 1. 先确保底层 Shell_TrayWnd 处于 0×0 隐身可枚举态，从固定托盘区和溢出窗里找
-    if (!ensureShellTrayVisibleBriefly()) {
-        outGuard.Restore();
-        return false;
-    }
-    FoundTrayBtn found{};
-    searchContainer(shellTray, false, found);
-    searchContainer(win11Overflow, true, found);
-    searchContainer(classicOverflow, true, found);
-
-    // 2. 若未找到或坐标为空（说明图标藏在 Win11 未展开的溢出托盘中），静默展开溢出区并毫秒级施加 0×0 裁剪护盾后再扫！
-    const bool needOverflowExpand =
-        (!found.el || (found.inOverflow && (found.rect.right <= found.rect.left ||
-                                            !IsWindowVisible(found.containerHwnd))));
-    if (needOverflowExpand) {
-        if (!ensureShellTrayVisibleBriefly()) {
-            outGuard.Restore();
-            return false;
-        }
-        if (!found.el) {
-            searchContainer(shellTray, false, found);
-        }
-        if ((!found.el || found.inOverflow) && invokeChevron()) {
-            outGuard.weOpenedOverflow = true;
-            // 4ms 高频盯防新出现的溢出窗并第一时间施加 0×0 空裁剪区，彻底杜绝溢出浮窗闪现！
-            bool overflowClippedVisible = false;
-            for (int tick = 0; tick < 35; ++tick) {
-                win11Overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-                classicOverflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
-                outGuard.win11Overflow = win11Overflow;
-                outGuard.classicOverflow = classicOverflow;
-                if (stealthMode) {
-                    if (win11Overflow && IsWindow(win11Overflow)) {
-                        outGuard.ApplyStealthEmptyClip(win11Overflow);
-                    }
-                    if (classicOverflow && IsWindow(classicOverflow)) {
-                        outGuard.ApplyStealthEmptyClip(classicOverflow);
-                    }
-                }
-                const bool ovNowVis =
-                    (win11Overflow && IsWindow(win11Overflow) && IsWindowVisible(win11Overflow)) ||
-                    (classicOverflow && IsWindow(classicOverflow) && IsWindowVisible(classicOverflow));
-                if (ovNowVis && !overflowClippedVisible) {
-                    overflowClippedVisible = true;
-                    Sleep(48);  // 等待 XAML 溢出图标完成首帧布局即可，期间全程保持 0×0 裁剪隐形
-                    if (stealthMode) {
-                        if (win11Overflow && IsWindow(win11Overflow)) outGuard.ApplyStealthEmptyClip(win11Overflow);
-                        if (classicOverflow && IsWindow(classicOverflow)) outGuard.ApplyStealthEmptyClip(classicOverflow);
-                    }
-                    break;
-                }
-                Sleep(4);
-            }
-            FoundTrayBtn refreshed{};
-            searchContainer(win11Overflow, true, refreshed);
-            searchContainer(classicOverflow, true, refreshed);
-            if (refreshed.el && refreshed.rect.right > refreshed.rect.left) {
-                found = std::move(refreshed);
-            }
-        }
-    }
-
-    if (!found.el) {
-        auto dumpBtns = [&](HWND hw) -> std::wstring {
-            if (!hw || !IsWindow(hw)) return L"(none)";
-            winrt::com_ptr<IUIAutomationElement> r;
-            if (FAILED(uia->ElementFromHandle(hw, r.put())) || !r) return L"(err)";
-            winrt::com_ptr<IUIAutomationElementArray> a;
-            if (FAILED(r->FindAll(TreeScope_Descendants, itemCond.get(), a.put())) || !a) return L"(empty)";
-            int n = 0;
-            a->get_Length(&n);
-            std::wstring s;
-            for (int i = 0; i < n && i < 36; ++i) {
-                winrt::com_ptr<IUIAutomationElement> it;
-                if (FAILED(a->GetElement(i, it.put())) || !it) continue;
-                BSTR bn = nullptr;
-                if (SUCCEEDED(it->get_CurrentName(&bn)) && bn) {
-                    if (!s.empty()) s += L"|";
-                    s.append(bn, SysStringLen(bn));
-                    SysFreeString(bn);
-                }
-            }
-            return s.empty() ? L"(0)" : s;
-        };
-        LOG(L"TryTriggerExplorerNativeTrayRightClick: UIA not found app=%s tip=%s tray=[%s] overflow=[%s]",
-            app.name.c_str(), app.tooltip.c_str(), dumpBtns(shellTray).c_str(), dumpBtns(win11Overflow).c_str());
-        outGuard.Restore();
-        return false;
-    }
-
-    if (!found.inOverflow) {
-        if (!ensureShellTrayVisibleBriefly()) {
-            outGuard.Restore();
-            return false;
-        }
-        found.el->get_CurrentBoundingRectangle(&found.rect);
-    }
-
-    bool sentRightClick = false;
-    if (found.rect.right > found.rect.left && found.rect.bottom > found.rect.top) {
-        const int bx = (found.rect.left + found.rect.right) / 2;
-        const int by = (found.rect.top + found.rect.bottom) / 2;
-
-        // 核心突破：在隐藏任务栏模式下，仅在目标图标中心 (bx, by) 开启 3×3 像素隐形针孔并短暂置顶 40ms！
-        // 1) 整个底部任务栏与溢出框 99.9999% 被 DWM 彻底裁剪，肉眼零闪烁、零弹出（铁守 BUG 3）；
-        // 2) 即使用户正全屏/最大化运行 Chrome、VSCode 等软件，WindowFromPoint 也能 100% 穿透命中目标托盘图标而不穿点！
-        bool pinholeReady = true;
-        if (stealthMode && found.containerHwnd && IsWindow(found.containerHwnd)) {
-            if (shellTray && shellTray != found.containerHwnd) outGuard.ApplyStealthEmptyClip(shellTray);
-            if (win11Overflow && win11Overflow != found.containerHwnd) outGuard.ApplyStealthEmptyClip(win11Overflow);
-            if (classicOverflow && classicOverflow != found.containerHwnd) {
-                outGuard.ApplyStealthEmptyClip(classicOverflow);
-            }
-            pinholeReady = outGuard.ApplyStealthPinholeAt(found.containerHwnd, bx, by);
-            if (pinholeReady) {
-                SetWindowPos(found.containerHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
-
-        // UX-01 防穿点护栏：强校验目标坐标最上层窗口确属 Explorer 托盘容器本身，严禁误点用户窗口！
-        HWND topAtBtn = pinholeReady ? GetAncestor(WindowFromPoint(POINT{bx, by}), GA_ROOT) : nullptr;
-        const bool isOwnContainer =
-            (topAtBtn != nullptr) &&
-            (topAtBtn == found.containerHwnd || topAtBtn == shellTray || topAtBtn == win11Overflow ||
-             topAtBtn == classicOverflow);
-        if (isOwnContainer) {
-            POINT savedPt{anchorX, anchorY};
-            GetCursorPos(&savedPt);
-
-            SetCursorPos(bx, by);
-            Sleep(14);
-            INPUT in[2]{};
-            in[0].type = INPUT_MOUSE;
-            in[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-            in[1].type = INPUT_MOUSE;
-            in[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-            SendInput(2, in, sizeof(INPUT));
-            Sleep(32);
-            SetCursorPos(savedPt.x, savedPt.y);
-            sentRightClick = true;
-
-            LOG(L"TryTriggerExplorerNativeTrayRightClick: stealth-clicked Explorer UIA btn app=%s pos=(%d,%d) overflow=%d stealth=%d",
-                app.name.c_str(), bx, by, found.inOverflow ? 1 : 0, stealthMode ? 1 : 0);
-        } else {
-            LOG(L"TryTriggerExplorerNativeTrayRightClick: skipped SendInput because (%d,%d) is occluded by hwnd=0x%p pinhole=%d",
-                bx, by, topAtBtn, pinholeReady ? 1 : 0);
-        }
-
-        // 右键发出瞬间立刻将针孔重新封死为 0×0 并沉底，不给原任务栏任何露脸窗口！
-        if (stealthMode && found.containerHwnd && IsWindow(found.containerHwnd)) {
-            outGuard.ApplyStealthEmptyClip(found.containerHwnd);
-            SetWindowPos(found.containerHwnd, HWND_BOTTOM, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    } else if (SUCCEEDED(found.el->SetFocus()) && found.containerHwnd) {
-        PostMessageW(found.containerHwnd, WM_CONTEXTMENU,
-                     reinterpret_cast<WPARAM>(found.containerHwnd), MAKELPARAM(anchorX, anchorY));
-        sentRightClick = true;
-    }
-
-    if (!sentRightClick) {
-        outGuard.Restore();
-    }
-    return sentRightClick;
-}
+// One superseding request can wait for a cancelled provider without
+// producing an unbounded queue or racing an extra local menu.
+std::atomic<unsigned> g_nativeMenuWorkers{0};
 
 }  // namespace
 
@@ -4102,21 +4379,7 @@ namespace {
 std::atomic<uint64_t> g_lastUserTrayInteractionMs{0};
 
 void GrantForegroundPermissionToTarget(DWORD targetPid) {
-    HWND curFg = GetForegroundWindow();
-    const DWORD fgThread = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-    const DWORD myThread = GetCurrentThreadId();
-
-    bool attached = false;
-    if (fgThread != 0 && fgThread != myThread) {
-        attached = (AttachThreadInput(fgThread, myThread, TRUE) != FALSE);
-    }
-    AllowSetForegroundWindow(ASFW_ANY);
-    if (targetPid != 0) {
-        AllowSetForegroundWindow(targetPid);
-    }
-    if (attached) {
-        AttachThreadInput(fgThread, myThread, FALSE);
-    }
+    if (targetPid > 4) AllowSetForegroundWindow(targetPid);
 }
 
 }  // namespace
@@ -4136,40 +4399,45 @@ bool TrayBridge::IsWithinUserTrayClickSuppressionWindow(uint64_t windowMs) {
     return (now >= last) && (now - last <= windowMs);
 }
 
+namespace {
+// Protected alongside g_lastNativeTrayPopup by g_lastNativePopupPidsMutex.
+activation_policy::WindowKey g_lastNativeTrayOwner;
+
+bool NativeTrayOwnerCurrent(HWND popup, const activation_policy::WindowKey& expected) {
+    const HWND actual = GetWindow(popup, GW_OWNER);
+    if (!actual) return !expected;
+    return activation_policy::Same(expected, Launcher::CurrentWindowKey(actual));
+}
+}  // namespace
+
 void TrayBridge::DismissActiveNativeTrayPopup() {
-    if (HWND hMenu32 = FindWindowW(L"#32768", nullptr)) {
-        if (IsWindowVisible(hMenu32)) {
-            PostMessageW(hMenu32, WM_CANCELMODE, 0, 0);
-            PostMessageW(hMenu32, WM_KEYDOWN, VK_ESCAPE, 0);
-            PostMessageW(hMenu32, WM_CLOSE, 0, 0);
+    activation_policy::WindowKey old, parent;
+    {
+        std::lock_guard lock(g_lastNativePopupPidsMutex);
+        old = g_lastNativeTrayPopup;
+        parent = g_lastNativeTrayOwner;
+        g_lastNativeTrayPopup = {};
+        g_lastNativeTrayOwner = {};
+    }
+    // The first #32768 on the desktop may belong to another application.
+    // Never close an unrelated menu or every popup in a process family.
+    const HWND hwnd = reinterpret_cast<HWND>(old.hwnd);
+    if (!old || !IsWindowVisible(hwnd) ||
+        !activation_policy::Same(old, Launcher::CurrentWindowKey(hwnd))) return;
+    wchar_t cls[128]{};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return;
+    if ((wcscmp(cls, L"#32768") == 0 ||
+         wcscmp(cls, L"LynxContextMenu") == 0 ||
+         (wcsncmp(cls, L"Qt", 2) == 0 && wcsstr(cls, L"QWindowPopupSaveBits"))) &&
+        NativeTrayOwnerCurrent(hwnd, parent) &&
+        activation_policy::Same(old, Launcher::CurrentWindowKey(hwnd))) {
+        PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        // 实证原生 Win32 #32768 菜单会忽略 WM_CANCELMODE，需补发 VK_ESCAPE 才能真正关闭
+        if (wcscmp(cls, L"#32768") == 0) {
+            PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+            PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
         }
     }
-    // 需求 4 防线：仅关闭刚才通过托盘右键触发的所属 PID 弹窗，严禁无差别向桌面所有 Qt 应用（如 WPS）弹窗发 WM_CLOSE！
-    std::unordered_set<DWORD> allowedPids;
-    {
-        std::lock_guard<std::mutex> lk(g_lastNativePopupPidsMutex);
-        allowedPids = g_lastNativeTrayPopupPids;
-        g_lastNativeTrayPopupPids.clear();
-    }
-    if (allowedPids.empty()) return;
-
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            if (!IsWindowVisible(hwnd)) return TRUE;
-            const auto* pids = reinterpret_cast<const std::unordered_set<DWORD>*>(lp);
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == 0 || pids->count(pid) == 0) return TRUE;
-            wchar_t cls[128]{};
-            if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return TRUE;
-            if (wcsncmp(cls, L"Qt", 2) == 0 && wcsstr(cls, L"QWindowPopupSaveBits") != nullptr) {
-                PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
-                PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&allowedPids));
 }
 
 std::vector<ContextMenuItem> TrayBridge::CaptureNativeTrayMenu(const BackgroundTrayApp& app,
@@ -4177,55 +4445,105 @@ std::vector<ContextMenuItem> TrayBridge::CaptureNativeTrayMenu(const BackgroundT
     RecordUserTrayInteraction();
     outCallbackHwnd = nullptr;
     std::vector<ContextMenuItem> captured;
+    uint64_t generation = 0;
+    {
+        std::lock_guard lock(g_lastNativePopupPidsMutex);
+        generation = ++g_menuCaptureGeneration;
+        g_menuCommandOwner = {};
+        g_capturedMenuCommands.clear();
+    }
 
     const TrayRightClickTarget target = FindTrayRightClickTarget(app);
     if (!target.hwnd || !target.supportsWin32HMenu) return captured;
 
-    const bool isMultiSlot = app.isMultiInstanceAccount || (app.pinKey.find(L'#') != std::wstring::npos);
-    std::unordered_set<DWORD> familyPids =
-        (isMultiSlot && app.pid != 0) ? std::unordered_set<DWORD>{app.pid}
-                                      : CollectAppFamilyPids(app.exePath, app.pid, app.pids);
-    if (target.pid != 0) familyPids.insert(target.pid);
+    const auto callback = Launcher::CurrentWindowKey(target.hwnd);
+    if (!callback || callback.pid != target.pid || Launcher::IsElevatedWindow(target.hwnd) ||
+        !IsCurrentTrayWindow(target.hwnd, app)) return captured;
+    std::unordered_set<HWND> visibleMenus;
+    HWND current = nullptr;
+    while ((current = FindWindowExW(nullptr, current, L"#32768", nullptr)) != nullptr) {
+        if (IsWindowVisible(current)) visibleMenus.insert(current);
+    }
 
     DismissActiveNativeTrayPopup();
     if (app.isVirtualGameWindow) {
         return captured;
     }
+    const auto stillOwned = [&] {
+        return activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd));
+    };
+    if (!stillOwned()) return captured;
     GrantForegroundPermissionToTarget(target.pid);
-    PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONDOWN);
-    PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONUP);
+    if (!stillOwned() || !PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONDOWN) ||
+        !stillOwned() || !PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONUP))
+        return captured;
 
     HWND hPopup = nullptr;
-    for (int wait = 0; wait < 42; ++wait) {
-        Sleep(3);
-        HWND cand = nullptr;
-        while ((cand = FindWindowExW(nullptr, cand, L"#32768", nullptr)) != nullptr) {
-            if (!IsWindowVisible(cand)) continue;
-            DWORD popPid = 0;
-            GetWindowThreadProcessId(cand, &popPid);
-            if (popPid != 0 && familyPids.count(popPid) > 0) {
-                hPopup = cand;
-                // 第一时间移出屏幕并隐藏，杜绝原生白框菜单闪烁
-                SetWindowPos(hPopup, nullptr, -32000, -32000, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
-                break;
+    activation_policy::WindowKey menuProof;
+    auto scanPopup = [&](int maxWait) -> HWND {
+        for (int wait = 0; wait < maxWait; ++wait) {
+            Sleep(3);
+            HWND cand = nullptr;
+            while ((cand = FindWindowExW(nullptr, cand, L"#32768", nullptr)) != nullptr) {
+                if (!IsWindowVisible(cand)) continue;
+                DWORD popPid = 0;
+                GetWindowThreadProcessId(cand, &popPid);
+                if (popPid == target.pid && !visibleMenus.contains(cand) &&
+                    activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd))) {
+                    menuProof = Launcher::CurrentWindowKey(cand);
+                    if (!menuProof || menuProof.pid != callback.pid) continue;
+                    return cand;
+                }
             }
         }
-        if (hPopup) break;
+        return nullptr;
+    };
+    hPopup = scanPopup(42);
+    if (!hPopup && target.fallbackContextMenuV4 && target.uid <= 0xffffu && stillOwned()) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        GrantForegroundPermissionToTarget(target.pid);
+        if (stillOwned() &&
+            PostMessageW(target.hwnd, target.callbackMsg, MAKEWPARAM(pt.x, pt.y),
+                         MAKELPARAM(WM_CONTEXTMENU, static_cast<WORD>(target.uid)))) {
+            hPopup = scanPopup(42);
+        }
     }
 
     if (hPopup) {
+        const auto popupCurrent = [&] {
+            return stillOwned() && IsWindowVisible(hPopup) &&
+                   activation_policy::Same(menuProof, Launcher::CurrentWindowKey(hPopup));
+        };
         DWORD_PTR menuRes = 0;
-        if (SendMessageTimeoutW(hPopup, 0x01E1 /*MN_GETHMENU*/, 0, 0, SMTO_ABORTIFHUNG, 200, &menuRes) != 0 &&
-            menuRes != 0) {
-            HMENU hMenu = reinterpret_cast<HMENU>(menuRes);
-            ExtractWin32HMenuTree(hMenu, 0, captured);
+        if (popupCurrent() &&
+            SendMessageTimeoutW(hPopup, 0x01E1 /*MN_GETHMENU*/, 0, 0, SMTO_ABORTIFHUNG, 200, &menuRes) &&
+            menuRes && popupCurrent()) {
+            ExtractWin32HMenuTree(reinterpret_cast<HMENU>(menuRes), 0, captured);
         }
+        if (!popupCurrent()) return {};
         PostMessageW(hPopup, WM_CANCELMODE, 0, 0);
         PostMessageW(hPopup, WM_KEYDOWN, VK_ESCAPE, 0);
-        PostMessageW(target.hwnd, WM_CANCELMODE, 0, 0);
-        if (!captured.empty()) {
+        PostMessageW(hPopup, WM_KEYUP, VK_ESCAPE, 0);
+        if (!captured.empty() && stillOwned()) {
+            // Never map a disabled, stale or out-of-range item to another command.
+            std::unordered_set<int> allowed;
+            const auto collect = [&](auto&& self, const std::vector<ContextMenuItem>& items) -> void {
+                for (const auto& item : items) {
+                    if (!item.enabled || item.separator) continue;
+                    if (!item.children.empty()) self(self, item.children);
+                    else if (item.id > kNativeCmdIdBase && item.id <= kNativeCmdIdBase + 0xFFFF)
+                        allowed.insert(item.id);
+                }
+            };
+            collect(collect, captured);
+            std::lock_guard lock(g_lastNativePopupPidsMutex);
+            if (generation != g_menuCaptureGeneration) return {};
+            g_capturedMenuCommands = std::move(allowed);
+            g_menuCommandOwner = callback;
             outCallbackHwnd = target.hwnd;
+        } else {
+            captured.clear();
         }
     }
     return captured;
@@ -4233,361 +4551,823 @@ std::vector<ContextMenuItem> TrayBridge::CaptureNativeTrayMenu(const BackgroundT
 
 bool TrayBridge::InvokeNativeTrayMenuCommand(HWND callbackHwnd, int commandId) {
     RecordUserTrayInteraction();
-    if (!callbackHwnd || !IsWindow(callbackHwnd) || commandId < kNativeCmdIdBase) return false;
+    const auto callback = Launcher::CurrentWindowKey(callbackHwnd);
+    if (!callback || commandId <= kNativeCmdIdBase || commandId > kNativeCmdIdBase + 0xFFFF ||
+        Launcher::IsElevatedWindow(callbackHwnd)) return false;
+    {
+        std::lock_guard lock(g_lastNativePopupPidsMutex);
+        if (!activation_policy::Same(g_menuCommandOwner, callback) ||
+            !g_capturedMenuCommands.contains(commandId)) return false;
+        g_menuCommandOwner = {};
+        g_capturedMenuCommands.clear();
+    }
     const UINT rawId = static_cast<UINT>(commandId - kNativeCmdIdBase);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(callbackHwnd, &pid);
-    GrantForegroundPermissionToTarget(pid);
+    GrantForegroundPermissionToTarget(callback.pid);
+    if (!activation_policy::Same(callback, Launcher::CurrentWindowKey(callbackHwnd))) return false;
     return PostMessageW(callbackHwnd, WM_COMMAND /*0x0111*/, MAKEWPARAM(rawId, 0), 0) != FALSE;
 }
 
-bool TrayBridge::TriggerNativeTrayContextMenuAt(const BackgroundTrayApp& app, int screenX, int screenY) {
-    RecordUserTrayInteraction();
-    // 虚拟游戏窗口直达入口（如英雄联盟对局窗）本身无系统 NotifyIcon，直接交由 MacDock 安全兜底菜单，绝不触碰原任务栏！
-    if (app.isVirtualGameWindow) {
+std::function<void()> TrayBridge::RefreshSignal(HWND owner, UINT message, WPARAM payload,
+                                                  const std::shared_ptr<std::atomic<bool>>& lifetime) {
+    const auto proof = Launcher::CurrentWindowKey(owner);
+    return [owner, proof, message, payload, lifetime] {
+        if (lifetime && lifetime->load() && activation_policy::Same(proof, Launcher::CurrentWindowKey(owner)))
+            PostMessageW(owner, message, payload, 0);
+    };
+}
+
+void TrayBridge::TrayPress::Bind(bool context, int action, const BackgroundTrayApp* app) {
+    *this = {};
+    right = context;
+    part = action;
+    armed = action > 0;
+    if (!app) return;
+    appTarget = true;
+    pin = app->pinKey;
+    image = app->exePath;
+    pid = app->pid;
+    uid = app->notifyUid;
+    uidKnown = TrayHasUid(*app);
+    processBirth = app->processBirth;
+    callbackBirth = app->callbackBirth;
+    main = app->mainProof;
+    callback = app->callbackProof;
+    if ((!pid && image.empty()) || (app->mainHwnd && !main && !(action == 1 && callback)) ||
+        (app->trayCallbackHwnd && !callback)) armed = false;
+}
+
+bool TrayBridge::TrayPress::Matches(bool context, int action, const BackgroundTrayApp* app) const {
+    if (!armed || action != part || context != right || appTarget != (app != nullptr)) return false;
+    if (!app) return true;
+    const auto same = [](activation_policy::WindowKey expected, activation_policy::WindowKey fresh,
+                         HWND hwnd) {
+        if (!expected) return !fresh && !hwnd;
+        return activation_policy::Same(expected, fresh) &&
+               activation_policy::Same(expected, Launcher::CurrentWindowKey(hwnd));
+    };
+    if (pin != app->pinKey || image != app->exePath || pid != app->pid || uid != app->notifyUid ||
+        uidKnown != TrayHasUid(*app) || processBirth != app->processBirth ||
+        callbackBirth != app->callbackBirth) return false;
+    const bool callbackStable = same(callback, app->callbackProof, app->trayCallbackHwnd);
+    const bool mainStable = same(main, app->mainProof, app->mainHwnd);
+    if (callbackStable && mainStable) return true;
+    // A hidden application can tear down its main surface while the selected
+    // icon is still live. A close/pin request never gets this exception.
+    if (action != 1 || app->isVirtualGameWindow) return false;
+    if (mainStable && callback && app->callbackProof &&
+        processBirth && callbackBirth && uidKnown && !TrayAccountSlot(*app) &&
+        app->callbackProof.pid == callback.pid && callback.pid == pid &&
+        !Launcher::CurrentWindowKey(reinterpret_cast<HWND>(callback.hwnd)) &&
+        activation_policy::Same(app->callbackProof, Launcher::CurrentWindowKey(app->trayCallbackHwnd)) &&
+        TraySlotUnique(*app)) {
+        // The selected live process replaced its message window during a
+        // refresh. Never follow a reused HWND, changed UID, account or PID.
+        return true;
+    }
+    if (callback && callbackStable) {
+        if (!main) return !app->mainHwnd || (app->mainProof.pid == pid &&
+            activation_policy::Same(app->mainProof, Launcher::CurrentWindowKey(app->mainHwnd)));
+        return !Launcher::CurrentWindowKey(reinterpret_cast<HWND>(main.hwnd)) &&
+               (!app->mainHwnd || activation_policy::Same(main, app->mainProof) ||
+                (app->mainProof.pid == main.pid &&
+                 activation_policy::Same(app->mainProof, Launcher::CurrentWindowKey(app->mainHwnd))));
+    }
+    return false;
+}
+
+void TrayBridge::TrayClicks::CaptureDown() noexcept {
+    // A synchronous call (even same-thread SendMessage) can see the timestamp
+    // of a previous dispatch. Capture only pointer-origin input, before a
+    // redraw, a capture change or a nested message pump can replace its clock.
+    m_downAt = 0;
+    INPUT_MESSAGE_SOURCE source{};
+    if (InSendMessageEx(nullptr) != ISMEX_NOSEND || !GetCurrentInputMessageSource(&source) ||
+        (source.deviceType != IMDT_MOUSE && source.deviceType != IMDT_PEN && source.deviceType != IMDT_TOUCH) ||
+        (source.originId != IMO_HARDWARE && source.originId != IMO_SYSTEM)) return;
+    const auto stamp = static_cast<DWORD>(GetMessageTime());
+    const auto now = GetTickCount64();
+    const DWORD age = static_cast<DWORD>(now) - stamp; // also correct at low-word wrap
+    if (age < 0x80000000u && now >= age) m_downAt = now - age;
+}
+
+void TrayBridge::TrayClicks::ObserveDown(HWND owner, UINT_PTR timer, const TrayPress& next,
+                                          const BackgroundTrayApp* row) {
+    // A completed second tap on B already supersedes an undecided A. If
+    // B's release misses its row, that must not revive A's pending timer.
+    // Keep a completed/immediate action, an independent later click, and a
+    // same-row double-click intact. Never treat an unbound hit as a new slot.
+    if (!m_pending || !owner || !m_press.armed || !next.armed || !next.pid ||
+        next.right || next.part != 1 || !row || (!next.main && !next.callback) ||
+        (next.pid == m_press.pid && next.pin == m_press.pin)) return;
+    const bool comparable = m_downAt && m_started;
+    const auto first = comparable ? m_started : m_consumed;
+    const auto last = comparable ? m_downAt : GetTickCount64();
+    if (last < first || last - first > m_interval || !next.Matches(false, 1, row)) return;
+    const auto down = m_downAt;
+    Cancel(owner, timer);
+    m_downAt = down; // preserve B's input time, not A's intent or timer
+}
+
+void TrayBridge::TrayClicks::Cancel(HWND owner, UINT_PTR timer) noexcept {
+    ++m_epoch;
+    m_downAt = 0;
+    m_yielded = false;
+    m_expired = false;
+    if (owner && m_pending) KillTimer(owner, timer);
+    m_press.Cancel();
+    m_pending = false;
+}
+
+TrayBridge::TrayClicks::Result TrayBridge::TrayClicks::Press(
+    HWND owner, UINT_PTR timer, const BackgroundTrayApp& app, POINT point) {
+    const ULONGLONG now = GetTickCount64();
+    const auto at = m_downAt;
+    // A mixed pair without two comparable input clocks keeps the old
+    // processing-time rule. Do not turn a negative gap into a double.
+    const bool comparable = at && m_started;
+    const auto first = comparable ? m_started : m_consumed;
+    const auto last = comparable ? at : now;
+    const int tolX = std::max(4, GetSystemMetrics(SM_CXDOUBLECLK));
+    const int tolY = std::max(4, GetSystemMetrics(SM_CYDOUBLECLK));
+    const bool second = m_press.Matches(false, 1, &app) && last >= first && last - first <= m_interval &&
+        std::abs(static_cast<long long>(point.x) - m_point.x) <= tolX &&
+        std::abs(static_cast<long long>(point.y) - m_point.y) <= tolY;
+    const bool queued = m_pending;
+    const bool expired = at && now - at >= 3000;
+    const bool sameAction = second && expired == m_expired;
+    Cancel(owner, timer);
+    m_started = at;
+    if (sameAction) {
+        if (queued) {
+            return Launcher::TrayIntentCurrent(m_intent) ? Result::Double : Result::Ignore;
+        }
+        // 非双击协议（微信/抖音/Qt/Tauri 等）不再误吞 500ms 内第 2 次有意单击，仅拦截 <120ms 物理连击抖动
+        if (!expired && last >= first && (last - first) < 120) {
+            return Result::Ignore;
+        }
+    }
+
+    m_press.Bind(false, 1, &app);
+    if (!m_press.armed) return Result::Ignore;
+    m_point = point;
+    m_consumed = now;
+    m_interval = GetDoubleClickTime();
+    m_expired = expired;
+    if (expired) {
+        Launcher::ReportTrayStatus(Launcher::kTrayInputExpired);
+        return Result::Ignore;
+    }
+    const HWND cb = app.trayCallbackHwnd;
+    if (!cb || !activation_policy::Same(app.callbackProof, Launcher::CurrentWindowKey(cb)) ||
+        (app.mainHwnd && IsWindowVisible(app.mainHwnd)) || !m_interval) return Result::Single;
+    wchar_t cls[128]{}, title[128]{};
+    GetClassNameW(cb, cls, ARRAYSIZE(cls));
+    InternalGetWindowText(cb, title, ARRAYSIZE(title));
+    const auto spec = tray_wake::ClassifyTrayCallbackWindow(cls, title, IsWindowVisible(cb) != FALSE);
+    if (!spec.allowPhase2Fallback) return Result::Single;
+    // Defer just this user's single vs double decision, never sleep the UI or poll
+    // the application to guess whether another callback would be appropriate.
+    m_intent = Launcher::BeginIntent();
+    // The queue already consumed part of the physical double-click interval.
+    // Give an already queued second tap one turn, not a second full interval.
+    const auto due = (at ? at : now) + m_interval;
+    const UINT left = due > now ? static_cast<UINT>(due - now) : 1u;
+    m_dueAt = now + left;
+    m_pending = SetTimer(owner, timer, left, nullptr) != 0;
+    return m_pending ? Result::Pending : Result::Single;
+}
+
+bool TrayBridge::TrayClicks::Poll(HWND owner, UINT_PTR timer,
+                                 const std::vector<BackgroundTrayApp>& rows, BackgroundTrayApp& selected) {
+    if (!m_pending) return false;
+    const auto now = GetTickCount64();
+    if (now < m_dueAt) {
+        // A stale WM_TIMER may already be queued from a previous press.
+        const auto left = static_cast<UINT>(m_dueAt - now);
+        if (SetTimer(owner, timer, left, nullptr)) return false;
+        // Failed re-arm: consume this verified single once.
+    } else if (owner && m_started && !m_yielded) {
+        // WM_TIMER may have materialized before an already queued second tap.
+        // Yield only once and never consume, dispatch or peek another owner's
+        // input. The actual down/up path still checks capture and slot identity.
+        const auto epoch = m_epoch;
+        MSG next{};
+        const bool waiting = PeekMessageW(&next, owner, WM_LBUTTONDOWN, WM_LBUTTONDOWN,
+                                          PM_NOREMOVE | PM_NOYIELD | PM_QS_INPUT) != FALSE;
+        if (epoch != m_epoch || !m_pending) return false;
+        if (waiting && next.hwnd == owner && next.message == WM_LBUTTONDOWN) {
+            m_yielded = true;
+            if (SetTimer(owner, timer, 1, nullptr)) return false;
+        }
+    }
+    const auto press = std::move(m_press);
+    Cancel(owner, timer);
+    if (!owner || !IsWindowVisible(owner) || !Launcher::TrayIntentCurrent(m_intent)) return false;
+    const auto it = std::find_if(rows.begin(), rows.end(), [&](const auto& app) {
+        return press.Matches(false, 1, &app);
+    });
+    if (it == rows.end() || !TraySlotUnique(*it)) {
+        Launcher::ReportTrayStatus(Launcher::kTrayChanged);
         return false;
     }
-    const TrayRightClickTarget target = FindTrayRightClickTarget(app);
-    const std::unordered_set<DWORD> familyPids = CollectAppFamilyPids(app.exePath, app.pid, app.pids);
-    const DWORD selfPid = GetCurrentProcessId();
-
-    DismissActiveNativeTrayPopup();
-    if (app.isVirtualGameWindow) {
+    if (m_started && GetTickCount64() - m_started >= 3000) {
+        Launcher::ReportTrayStatus(Launcher::kTrayInputExpired);
         return false;
     }
+    selected = *it;
+    selected.trayInputAt = m_started;
+    return true;
+}
 
-    // 采集触发前全桌面所有已可见顶层窗口：
-    // 不仅识别同进程新弹窗，还能 100% 捕获跨守护进程（如 douyin_tray->douyin / Intel 服务->UI / Mochi 辅助窗 / Explorer 托管菜单）新弹出的真原生菜单！
-    std::unordered_set<HWND> preExistingAllVisible;
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            if (IsWindowVisible(hwnd)) {
-                reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(hwnd);
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&preExistingAllVisible));
+// The worker owns values only. It never receives a UI object or a callback
+// capturing one. A late completion is discarded instead of posted to an HWND.
+struct TrayBridge::NativeMenuRequest::Work {
+    enum class Phase { Checking, Issuing, Opened, Failed, Refused, Uncertain, Cancelled, AccessDenied, Changed };
+    std::atomic<Phase> phase{Phase::Checking};
+    std::atomic<bool> proxy{false};
+    HWND owner = nullptr;
+    activation_policy::WindowKey ownerKey;
+    activation_policy::Intent intent;
+    TrayPress row;
+    BackgroundTrayApp selection;
+    int screenX = 0, screenY = 0;
+    ULONGLONG started = 0;
+    uint64_t event = NextTrayEvent();
 
-    auto PumpIncomingSendMessagesSleep = [](DWORD ms) {
-        const ULONGLONG start = GetTickCount64();
-        while (true) {
-            const ULONGLONG elapsed = GetTickCount64() - start;
-            if (elapsed >= ms) break;
-            const DWORD rem = static_cast<DWORD>(ms - elapsed);
-            const DWORD waitRes = MsgWaitForMultipleObjectsEx(0, nullptr, rem, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
-            if (waitRes == WAIT_OBJECT_0) {
-                MSG dummy{};
-                PeekMessageW(&dummy, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-            } else {
-                break;
+    bool Expired() const { return GetTickCount64() - started >= 1800; }
+    bool OwnerCurrent() const {
+        return activation_policy::Same(ownerKey, Launcher::CurrentWindowKey(owner)) &&
+               IsWindowVisible(owner);
+    }
+    bool Current() const {
+        return phase.load() == Phase::Checking && !Expired() && OwnerCurrent() &&
+               Launcher::TrayIntentCurrent(intent) && row.Matches(true, 1, &selection);
+    }
+    bool Submit(const activation_policy::WindowKey& callback = {}) {
+        if (!Current()) return false;
+        auto expected = Phase::Checking;
+        const auto fresh = [this] { return phase.load() == Phase::Checking && !Expired(); };
+        if (!TraySnapshotCurrent(selection, !callback, callback, false, fresh)) {
+            phase.compare_exchange_strong(expected, Phase::Changed);
+            return false;
+        }
+        return phase.compare_exchange_strong(expected, Phase::Issuing);
+    }
+    bool Observing() const {
+        return phase.load() == Phase::Issuing && !Expired() && OwnerCurrent();
+    }
+    void ReleaseProxy() noexcept {
+        if (proxy.exchange(false)) --g_explorerTrayProxyDepth;
+    }
+    // Keep UI cancellation, row refresh and Poll independent of the log
+    // lock, disk latency and a worker writing this event's first record.
+    // Only anonymous scalar facts ever enter this bounded queue.
+    struct Receipt {
+        uint64_t event = 0, elapsed = 0;
+        Phase result = Phase::Cancelled;
+        unsigned source = 0;
+        bool pid = false, born = false, main = false, callback = false, uid = false, emitStart = false;
+    };
+    struct Receipts {
+        struct Slot {
+            std::atomic<unsigned> state{0}; // empty, producer-owned, published
+            Receipt value;
+        } slots[16];
+        std::atomic<bool> scheduled{false};
+        std::atomic<unsigned> deferred{0}, dropped{0}, failures{0};
+
+        void Write(const Receipt& r) noexcept {
+            try {
+                if (r.emitStart)
+                    LOG(L"Tray event=%llu source=%u action=3 cache(pid=%d born=%d main=%d callback=%d uid=%d)",
+                        r.event, r.source, r.pid, r.born, r.main, r.callback, r.uid);
+                LOG(L"Tray event=%llu action=menu terminal=%d ms=%llu trace_failures=%u deferred=%u dropped=%u",
+                    r.event, static_cast<int>(r.result), r.elapsed, failures.load(), deferred.load(), dropped.load());
+            } catch (...) {
+                // A diagnostic failure must neither abort a worker nor retry a user action.
+                ++failures;
             }
+        }
+        static void CALLBACK Drain(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+            auto& q = *static_cast<Receipts*>(context);
+            for (auto& slot : q.slots) {
+                if (slot.state.load() != 2) continue;
+                q.Write(slot.value);
+                slot.state.store(0);
+            }
+            q.scheduled.store(false);
+            q.Retry(); // cover arrivals behind the scan; no idle polling
+        }
+        void Retry() noexcept {
+            if (scheduled.load()) return;
+            for (auto& slot : slots) {
+                if (slot.state.load() != 2) continue;
+                if (scheduled.exchange(true)) return;
+                if (!TrySubmitThreadpoolCallback(Drain, this, nullptr)) {
+                    ++deferred; // retry only on later traffic
+                    scheduled.store(false);
+                }
+                return;
+            }
+        }
+        void Publish(const Receipt& r) noexcept {
+            for (auto& slot : slots) {
+                unsigned empty = 0;
+                if (!slot.state.compare_exchange_strong(empty, 1)) continue;
+                slot.value = r;
+                slot.state.store(2);
+                Retry();
+                return;
+            }
+            ++dropped;
+            Retry();
         }
     };
-
-    DWORD explorerPid = 0;
-    if (HWND shTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        GetWindowThreadProcessId(shTray, &explorerPid);
+    static Receipts& Sink() noexcept {
+        // Process-lifetime POD storage only; no UI pointer, Work, callback
+        // capture, handle, filename, caption or shutdown wait.
+        static constinit Receipts sink{};
+        return sink;
     }
-    bool allowExplorerPopup = false;
-
-    auto scanForNativePopup = [&](HWND& outPopup, bool& outIsQt) -> bool {
-        // UX-01 强 PID 校验：绝不抓取其他无关最大化窗口（如 VSCode/Chrome）的 #32768 或弹窗！
-        auto isAuthorizedPopupPid = [&](DWORD pid) -> bool {
-            if (pid == 0 || pid == selfPid) return false;
-            if (pid == target.pid || familyPids.find(pid) != familyPids.end()) return true;
-            if (allowExplorerPopup && explorerPid != 0 && pid == explorerPid) return true;
-            return false;
-        };
-
-        if (HWND cand32 = FindWindowW(L"#32768", nullptr); cand32 && IsWindowVisible(cand32)) {
-            DWORD p32 = 0;
-            GetWindowThreadProcessId(cand32, &p32);
-            if (isAuthorizedPopupPid(p32) &&
-                preExistingAllVisible.find(cand32) == preExistingAllVisible.end()) {
-                outPopup = cand32;
-                outIsQt = false;
-                return true;
-            }
+    enum class TraceState { New, Writing, Written, Closed };
+    std::atomic<TraceState> trace{TraceState::New};
+    Receipt receipt;
+    void Trace() noexcept {
+        Sink().Retry();
+        auto first = TraceState::New;
+        if (!trace.compare_exchange_strong(first, TraceState::Writing)) return;
+        try {
+            TraceTraySelection(event, selection, 3);
+        } catch (...) {
+            ++Sink().failures;
         }
+        if (trace.exchange(TraceState::Written) == TraceState::Closed)
+            Sink().Write(receipt); // UI handed off while source was being written
+    }
+    void Close(Phase result) noexcept {
+        phase.store(Phase::Cancelled);
+        ReleaseProxy();
+        // Only the UI consumes the pending reference. Publish fields before
+        // the state change so a racing writer can finish in source order.
+        receipt = {event, GetTickCount64() - started, result, static_cast<unsigned>(selection.origin),
+                   selection.pid != 0, selection.processBirth != 0, static_cast<bool>(selection.mainProof),
+                   static_cast<bool>(selection.callbackProof), TrayHasUid(selection)};
+        const auto old = trace.exchange(TraceState::Closed);
+        if (old == TraceState::Writing || old == TraceState::Closed) return;
+        receipt.emitStart = old == TraceState::New;
+        Sink().Publish(receipt);
+    }
+    bool Open();
+    static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+        std::unique_ptr<std::shared_ptr<Work>> hold(static_cast<std::shared_ptr<Work>*>(context));
+        auto& job = **hold;
+        bool opened = false;
+        try {
+            ScopedComInit init(COINIT_MULTITHREADED);
+            job.Trace();
+            if (job.Current()) opened = job.Open();
+        } catch (...) {
+            auto inFlight = Phase::Issuing;
+            job.phase.compare_exchange_strong(inFlight, Phase::Uncertain);
+        }
+        job.ReleaseProxy();
+        auto phaseNow = job.phase.load();
+        if (phaseNow == Phase::Checking || phaseNow == Phase::Issuing) {
+            const auto result = opened ? Phase::Opened :
+                (phaseNow == Phase::Issuing ? Phase::Uncertain : Phase::Failed);
+            job.phase.compare_exchange_strong(phaseNow, result);
+        }
+        --g_nativeMenuWorkers;
+    }
+};
 
-        struct FindPopupCtx {
-            const std::unordered_set<DWORD>* pids = nullptr;
-            const std::unordered_set<HWND>* preAll = nullptr;
-            DWORD targetPid = 0;
-            DWORD explorerPid = 0;
-            bool allowExplorer = false;
-            DWORD selfPid = 0;
-            HWND found = nullptr;
-            bool qt = false;
-        } pctx{&familyPids, &preExistingAllVisible, target.pid, explorerPid, allowExplorerPopup, selfPid, nullptr, false};
+void TrayBridge::NativeMenuRequest::Cancel() noexcept {
+    auto old = std::move(m_pending);
+    if (old) old->Close(Work::Phase::Cancelled);
+}
 
-        EnumWindows(
-            [](HWND hwnd, LPARAM lp) -> BOOL {
-                if (!IsWindowVisible(hwnd)) return TRUE;
-                auto* c = reinterpret_cast<FindPopupCtx*>(lp);
-                DWORD pid = 0;
-                GetWindowThreadProcessId(hwnd, &pid);
-                if (pid == 0 || pid == c->selfPid) return TRUE;
-                const bool inFamily = (pid == c->targetPid || c->pids->find(pid) != c->pids->end());
-                const bool inExplorer = (c->allowExplorer && c->explorerPid != 0 && pid == c->explorerPid);
-                if (!inFamily && !inExplorer) return TRUE;
+bool TrayBridge::NativeMenuRequest::ForSameTarget(const BackgroundTrayApp& app) const {
+    const auto work = m_pending;
+    if (!work || work->Expired() || !work->OwnerCurrent()) return false;
+    const auto state = work->phase.load();
+    return state != Work::Phase::Cancelled && work->row.Matches(true, 1, &app) &&
+           Launcher::TrayIntentCurrent(work->intent, work->selection.trayCallbackHwnd);
+}
 
-                wchar_t wcls[128]{};
-                if (!GetClassNameW(hwnd, wcls, ARRAYSIZE(wcls))) return TRUE;
-                if (wcsncmp(wcls, L"MacDock", 7) == 0 ||
-                    wcscmp(wcls, L"Shell_TrayWnd") == 0 ||
-                    wcscmp(wcls, L"Shell_SecondaryTrayWnd") == 0 ||
-                    wcscmp(wcls, L"NotifyIconOverflowWindow") == 0 ||
-                    wcscmp(wcls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-                    wcscmp(wcls, L"tooltips_class32") == 0 ||
-                    wcscmp(wcls, L"SysShadow") == 0 ||
-                    wcscmp(wcls, L"Progman") == 0 ||
-                    wcscmp(wcls, L"WorkerW") == 0) {
-                    return TRUE;
-                }
-                const bool isNewlyShown = (c->preAll && c->preAll->find(hwnd) == c->preAll->end());
-                if (wcscmp(wcls, L"#32768") == 0 && isNewlyShown) {
-                    c->found = hwnd;
-                    c->qt = false;
-                    return FALSE;
-                }
-
-                if ((inFamily || inExplorer) && isNewlyShown &&
-                    (wcsstr(wcls, L"Popup") != nullptr || wcsstr(wcls, L"Menu") != nullptr)) {
-                    RECT rc{};
-                    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 56 && (rc.bottom - rc.top) >= 24) {
-                        c->found = hwnd;
-                        c->qt = (wcsncmp(wcls, L"Qt", 2) == 0);
-                        return FALSE;
-                    }
-                }
-                if (isNewlyShown && inFamily) {
-                    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                    const bool popupLike =
-                        (style & WS_POPUP) != 0 || (exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) != 0 ||
-                        wcsstr(wcls, L"Popup") != nullptr || wcsstr(wcls, L"Menu") != nullptr ||
-                        wcsncmp(wcls, L"Chrome_WidgetWin_", 17) == 0 ||
-                        wcsncmp(wcls, L"HwndWrapper[", 12) == 0 ||
-                        wcsncmp(wcls, L"Avalonia", 8) == 0 ||
-                        wcsncmp(wcls, L"WinUIDesktop", 12) == 0 ||
-                        wcsstr(wcls, L"orpheus") != nullptr ||
-                        wcsstr(wcls, L"Xaml_WindowedPopupClass") != nullptr;
-                    if (popupLike) {
-                        RECT rc{};
-                        if (GetWindowRect(hwnd, &rc)) {
-                            const int w = rc.right - rc.left;
-                            const int h = rc.bottom - rc.top;
-                            if (w >= 56 && w <= 760 && h >= 24 && h <= 960) {
-                                c->found = hwnd;
-                                c->qt = true;
-                                return FALSE;
-                            }
-                        }
-                    }
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&pctx));
-
-        if (pctx.found) {
-            outPopup = pctx.found;
-            outIsQt = pctx.qt;
+bool TrayBridge::NativeMenuRequest::Start(HWND owner, const BackgroundTrayApp& app, int x, int y) {
+    if (m_pending && owner == m_pending->owner && ForSameTarget(app)) return true;
+    Cancel();
+    RecordUserTrayInteraction();
+    const auto intent = Launcher::BeginIntent();
+    if (app.isVirtualGameWindow || !owner) return false;
+    try {
+        auto work = std::make_shared<Work>();
+        work->owner = owner;
+        work->ownerKey = Launcher::CurrentWindowKey(owner);
+        work->selection = app;
+        work->row.Bind(true, 1, &app);
+        work->screenX = x;
+        work->screenY = y;
+        work->intent = intent;
+        work->started = GetTickCount64();
+        auto ticket = std::make_unique<std::shared_ptr<Work>>(work);
+        if (g_nativeMenuWorkers.fetch_add(1) >= 2) {
+            --g_nativeMenuWorkers;
+            return false; // 并发忙时直接回退本地安全兜底菜单，不再死拒报 kTrayActionDenied
+        }
+        if (TrySubmitThreadpoolCallback(Work::Run, ticket.get(), nullptr)) {
+            (void)ticket.release();
+            m_pending = std::move(work);
             return true;
         }
-        return false;
-    };
-
-    POINT curPt{};
-    if (!GetCursorPos(&curPt) || std::abs(curPt.x - screenX) > 48 || std::abs(curPt.y - screenY) > 56) {
-        curPt = {screenX, screenY};
+        --g_nativeMenuWorkers;
+        work->Close(Work::Phase::Failed);
+    } catch (...) {
+        // No request was queued. The caller can still use the local menu.
     }
-    const WPARAM wpPt = MAKEWPARAM(curPt.x, curPt.y);
+    return false;
+}
 
-    HWND hPopup = nullptr;
-    bool isQtPopup = false;
-    wchar_t cls[128]{};
+void TrayBridge::NativeMenuRequest::ObserveRows(const std::vector<BackgroundTrayApp>& rows) {
+    const auto work = m_pending;
+    if (!work) return;
+    if (!work->OwnerCurrent()) { Cancel(); return; }
+    const auto phase = work->phase.load();
+    // Refresh affects authority to submit or show a local fallback. Once
+    // actually sent, observe the addressed menu even if its row disappears.
+    if (phase != Work::Phase::Checking && phase != Work::Phase::Failed) return;
+    if (std::none_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return work->row.Matches(true, 1, &row);
+        })) {
+        auto old = phase;
+        if (work->phase.compare_exchange_strong(old, Work::Phase::Cancelled)) Cancel();
+    }
+}
 
-    auto focusTargetCallbackHwnd = [&](HWND cbHwnd, DWORD cbPid) {
-        GrantForegroundPermissionToTarget(cbPid);
-        HWND curFg = GetForegroundWindow();
-        const DWORD fgThread = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
-        const DWORD myThread = GetCurrentThreadId();
-        const bool attached =
-            (fgThread != 0 && fgThread != myThread) && (AttachThreadInput(fgThread, myThread, TRUE) != FALSE);
-        SetForegroundWindow(cbHwnd);
-        if (attached) AttachThreadInput(fgThread, myThread, FALSE);
-    };
-
-    // 阶段 1：已知托盘回调窗口零闪烁高速直连通道（微信 / WorkBuddy / ChatGPT / Clash / Listary / v2rayN / Everything 等亚毫秒秒开）
-    if (target.hwnd && IsWindow(target.hwnd)) {
-        GetClassNameW(target.hwnd, cls, ARRAYSIZE(cls));
-        focusTargetCallbackHwnd(target.hwnd, target.pid);
-
-        const bool isTauriTray = (wcscmp(cls, L"tray_icon_app") == 0);
-        const bool isElectronTray =
-            (wcsstr(cls, L"NotifyIconHostWindow") != nullptr || wcscmp(cls, L"Chrome_StatusTrayWindow") == 0);
-        const WPARAM tauriPrimaryId =
-            (app.notifyUid != 0) ? static_cast<WPARAM>(app.notifyUid) : static_cast<WPARAM>(2);
-
-        const bool isListaryTray = (wcscmp(cls, L"ListaryRustTrayHost") == 0);
-        const bool isMochiTray = (wcsncmp(cls, L"HwndWrapper[Mochi.Desktop", 25) == 0);
-
-        if (isListaryTray) {
-            PostMessageW(target.hwnd, target.callbackMsg /*0x8055*/, wpPt,
-                         MAKELPARAM(WM_CONTEXTMENU /*0x007B*/, static_cast<WORD>(target.uid)));
-        } else if (isMochiTray) {
-            PostMessageW(target.hwnd, target.callbackMsg /*0x042A*/, target.uid, WM_RBUTTONUP /*0x0205*/);
-        } else if (wcsncmp(cls, L"H.NotifyIcon_", 13) == 0) {
-            PostMessageW(target.hwnd, target.callbackMsg, wpPt,
-                         MAKELPARAM(WM_CONTEXTMENU /*0x007B*/, static_cast<WORD>(target.uid)));
-            PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONUP);
-        } else if (target.usesContextMenuLParam) {
-            PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONDOWN /*0x0204*/);
-            PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONUP /*0x0205*/);
-            PostMessageW(target.hwnd, target.callbackMsg, wpPt,
-                         MAKELPARAM(WM_CONTEXTMENU /*0x007B*/, static_cast<WORD>(target.uid)));
-        } else if (isTauriTray) {
-            PostMessageW(target.hwnd, target.callbackMsg, tauriPrimaryId, WM_RBUTTONDOWN);
-            PostMessageW(target.hwnd, target.callbackMsg, tauriPrimaryId, WM_RBUTTONUP);
+TrayBridge::NativeMenuRequest::Result TrayBridge::NativeMenuRequest::Poll(
+    const std::vector<BackgroundTrayApp>& visibleApps, BackgroundTrayApp& selected, int& x, int& y) {
+    ObserveRows(visibleApps);
+    const auto work = m_pending;
+    if (!work) return Result::Cancelled;
+    using Phase = Work::Phase;
+    auto phase = work->phase.load();
+    if (phase == Phase::Checking || phase == Phase::Issuing) {
+        if (!work->Expired()) return Result::Waiting;
+        // 仅在仍处于 Checking/Issuing 时CAS切换，防止竞态覆写刚刚落地的 Phase::Opened！
+        auto expected = phase;
+        if (!work->phase.compare_exchange_strong(expected, Phase::Cancelled)) {
+            phase = expected;
         } else {
-            PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONDOWN);
-            PostMessageW(target.hwnd, target.callbackMsg, target.uid, WM_RBUTTONUP);
-        }
-
-        std::vector<std::pair<UINT, WPARAM>> retryQueue;
-        if (isTauriTray) {
-            const WPARAM altId = (tauriPrimaryId == 2) ? 1 : 2;
-            retryQueue.push_back({target.callbackMsg, altId});
-            retryQueue.push_back({target.callbackMsg, 0});
-        } else if (isElectronTray) {
-            // 需求 4 收紧：取消短时间连喷 6 个 UID 轰炸 Electron 托盘事件循环，仅低频补试 1 个备选 UID
-            const WPARAM altUid = (target.uid == 1) ? WPARAM{0} : WPARAM{1};
-            retryQueue.push_back({target.callbackMsg, altUid});
-        }
-        // UX-01：严禁对未知协议窗口轮番盲猜发送 0x1772 / WM_USER / WM_APP+1 等私有消息！
-
-        size_t nextRetryIdx = 0;
-        for (int wait = 0; wait < 18; ++wait) {
-            PumpIncomingSendMessagesSleep(8);
-            if (scanForNativePopup(hPopup, isQtPopup)) break;
-            if (wait == 8 && nextRetryIdx < retryQueue.size()) {
-                const auto [rMsg, rUid] = retryQueue[nextRetryIdx++];
-                PostMessageW(target.hwnd, rMsg, rUid, WM_RBUTTONDOWN);
-                PostMessageW(target.hwnd, rMsg, rUid, WM_RBUTTONUP);
-            }
+            // 若已提交消息但超时未确认，记录为 Uncertain(5) 而非令人误解的 Issuing(1)
+            phase = (expected == Phase::Issuing) ? Phase::Uncertain : Phase::Cancelled;
         }
     }
-
-    // 阶段 1B：仅对协议 100% 确证的多窗应用（如 Mochi.Desktop 0x042A）执行精准补发，绝不对陌生隐藏窗盲喷！
-    if (!hPopup || !IsWindowVisible(hPopup)) {
-        const auto extraTargets = CollectExtraHiddenTrayTargets(app, familyPids, target.hwnd);
-        if (!extraTargets.empty()) {
-            for (const auto& ex : extraTargets) {
-                if (ex.callbackMsg != 0x042A) continue;
-                focusTargetCallbackHwnd(ex.hwnd, ex.pid);
-                PostMessageW(ex.hwnd, 0x042A, ex.uid, WM_RBUTTONUP /*0x0205*/);
-            }
-            for (int wait = 0; wait < 10; ++wait) {
-                PumpIncomingSendMessagesSleep(8);
-                if (scanForNativePopup(hPopup, isQtPopup)) break;
-            }
-        }
+    m_pending.reset();
+    work->Close(phase);
+    if (phase == Phase::Opened) return Result::Opened;
+    if (phase == Phase::Cancelled || !Launcher::TrayIntentCurrent(work->intent,
+            work->selection.trayCallbackHwnd)) return Result::Cancelled;
+    if (phase == Phase::Changed) {
+        Launcher::ReportTrayStatus(Launcher::kTrayChanged);
+        return Result::Cancelled;
     }
-
-    // 阶段 2（v4.0.0 铁律锁定）：Win11 DirectComposition 会无视 SetWindowRgn/LWA_ALPHA 强制弹出原生任务栏与 XAML 溢出框；
-    // 右击菜单栏或托盘图标时严禁进入 Explorer 原生任务栏代理通道，无法通过阶段 1 安全直连时直接回退 MacDock 液态玻璃托盘菜单！
-    bool triggeredViaExplorer = false;
-    ExplorerTrayProxyGuard explorerGuard{};
-    constexpr bool allowExplorerProxy = false;
-    if ((!hPopup || !IsWindowVisible(hPopup)) && allowExplorerProxy) {
-        explorerGuard.Acquire();
-        std::atomic<bool> workerDone{false};
-        bool workerClicked = false;
-        std::thread mtaWorker([&]() {
-            ScopedComInit comInit(COINIT_MULTITHREADED);
-            try {
-                workerClicked = TryTriggerExplorerNativeTrayRightClick(app, screenX, screenY, explorerGuard);
-            } catch (...) {
-                workerClicked = false;
-            }
-            workerDone.store(true, std::memory_order_release);
-        });
-        while (!workerDone.load(std::memory_order_acquire)) {
-            PumpIncomingSendMessagesSleep(8);
-        }
-        if (mtaWorker.joinable()) mtaWorker.join();
-
-        if (workerClicked) {
-            triggeredViaExplorer = true;
-            allowExplorerPopup = true;
-            for (int wait = 0; wait < 42; ++wait) {
-                PumpIncomingSendMessagesSleep(8);
-                if (scanForNativePopup(hPopup, isQtPopup)) break;
-            }
-        }
+    if (phase == Phase::Refused || phase == Phase::AccessDenied) {
+        Launcher::ReportTrayStatus(phase == Phase::AccessDenied ? Launcher::kTrayAccessDenied
+                                                               : Launcher::kTrayActionDenied);
+        return Result::Cancelled;
     }
+    if (phase == Phase::Issuing || phase == Phase::Uncertain) {
+        Launcher::ReportTrayStatus(Launcher::kTrayMenuUnconfirmed);
+        return Result::Cancelled;
+    }
+    selected = work->selection;
+    x = work->screenX;
+    y = work->screenY;
+    return Result::Fallback;
+}
 
-    if (!hPopup || !IsWindowVisible(hPopup)) {
-        explorerGuard.Restore();
-        LOG(L"TriggerNativeTrayContextMenuAt: no popup for app=%s target=0x%p cls=%s msg=0x%X explorerFallback=%d",
-            app.name.c_str(), target.hwnd, cls, target.callbackMsg, triggeredViaExplorer ? 1 : 0);
+bool TrayBridge::NativeMenuRequest::Work::Open() {
+    auto app = selection;
+    if (app.isVirtualGameWindow || !Current()) return false;
+    const auto refuse = [&](Phase why = Phase::Refused) {
+        auto old = Phase::Checking;
+        phase.compare_exchange_strong(old, why);
         return false;
+    };
+    const auto checked = CheckTraySelection(app);
+    if (checked == Launcher::kTrayAccessDenied || ElevatedTrayRecipient(app.mainHwnd, app.mainProof))
+        return refuse(Phase::AccessDenied);
+    if (checked != ERROR_SUCCESS) return refuse();
+    ForgetStaleWindows(app);
+    bool uncertain = false;
+    const auto family = LiveTrayFamily(app, uncertain);
+    if (family.empty() || !family.contains(app.pid) || !TrayCanProxy(app)) return refuse();
+    bool blocked = false;
+    const auto target = FindTrayRightClickTarget(app, &family, &blocked);
+    const auto callback = Launcher::CurrentWindowKey(target.hwnd);
+    LOG(L"Tray event=%llu intent=%llu action=menu callback=%d family=%zu unknown=%d blocked=%d",
+        event, intent.serial, target.hwnd != nullptr, family.size(), uncertain, blocked);
+    if (blocked || (target.hwnd && (!callback || !family.contains(callback.pid) || callback.pid != target.pid ||
+        Launcher::IsElevatedWindow(target.hwnd) || !IsCurrentTrayWindow(target.hwnd, app)))) return refuse();
+    if (!Current()) return false;
+    DismissActiveNativeTrayPopup();
+
+    // A pre-existing menu, a save prompt, a notification or another account's
+    // popup must not satisfy the request or be moved to our icon.
+    std::unordered_set<HWND> before;
+    if (!EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        if (IsWindowVisible(hwnd)) reinterpret_cast<std::unordered_set<HWND>*>(lp)->insert(hwnd);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&before))) return refuse();
+
+    const DWORD expectedPid = callback ? callback.pid : (app.callbackProof ? app.callbackProof.pid : app.pid);
+    // A known callback child can marshal a menu back to its primary.
+    // Require the exact pre-existing main owner, never just a family PID.
+    const bool delegated = callback && app.mainHwnd && app.mainProof &&
+        app.mainProof.pid == app.pid && app.pid != expectedPid && family.contains(app.pid) &&
+        activation_policy::Same(app.mainProof, Launcher::CurrentWindowKey(app.mainHwnd));
+    activation_policy::WindowKey popup, popupOwner;
+    const auto findMenu = [&]() -> activation_policy::WindowKey {
+        struct Scan {
+            const std::unordered_set<HWND>* before;
+            const std::unordered_set<DWORD>* familyPids;
+            DWORD pid;
+            int anchorX, anchorY;
+            activation_policy::WindowKey callback, main, match, parent;
+            int matchRank = -1;
+            int matchArea = 0;
+            bool allowPrimary;
+        } scan{&before, &family, expectedPid, screenX, screenY, callback, app.mainProof, {}, {}, -1, 0, delegated};
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto& ctx = *reinterpret_cast<Scan*>(lp);
+            if (ctx.before->contains(hwnd) || !IsWindowVisible(hwnd)) return TRUE;
+            const auto proof = Launcher::CurrentWindowKey(hwnd);
+            if (!proof) return TRUE;
+            const bool inPrimary = ctx.allowPrimary && proof.pid == ctx.main.pid;
+            const bool inFamily = ctx.familyPids && ctx.familyPids->contains(proof.pid);
+            if (proof.pid != ctx.pid && !inPrimary && !inFamily) return TRUE;
+            wchar_t cls[128]{};
+            if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return TRUE;
+            const bool isWin32Menu = (wcscmp(cls, L"#32768") == 0);
+            const bool isQtMenu = (wcsncmp(cls, L"Qt", 2) == 0 &&
+                                   (wcsstr(cls, L"QWindowPopupSaveBits") || wcsstr(cls, L"QMenu")));
+            const bool isLynxMenu = (wcscmp(cls, L"LynxContextMenu") == 0);
+            const bool isCustomMenuClass =
+                wcsstr(cls, L"FLUTTER") != nullptr || wcsncmp(cls, L"HwndWrapper[", 12) == 0 ||
+                wcsstr(cls, L"ToolStripDropDown") != nullptr || wcsstr(cls, L"DuiHost") != nullptr ||
+                wcsstr(cls, L"SOUI") != nullptr || wcsstr(cls, L"SkinUI") != nullptr ||
+                wcsstr(cls, L"Menu") != nullptr;
+            RECT rc{};
+            const bool hasRect = GetWindowRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top;
+            const int w = hasRect ? static_cast<int>(rc.right - rc.left) : 0;
+            const int h = hasRect ? static_cast<int>(rc.bottom - rc.top) : 0;
+            const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            const bool looksPopupMenu = isLynxMenu || isCustomMenuClass ||
+                (((style & WS_POPUP) != 0) && !(style & WS_CHILD) &&
+                 ((exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) &&
+                 w >= 60 && w <= 560 && h >= 30 && h <= 820);
+            if (!isWin32Menu && !isQtMenu && !looksPopupMenu) return TRUE;
+            if (!isWin32Menu && !isQtMenu && !isLynxMenu) {
+                wchar_t title[96]{};
+                InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
+                if (wcsstr(title, L"通知") || wcsstr(title, L"Notification") || wcsstr(title, L"Toast")) {
+                    return TRUE;
+                }
+                if (hasRect) {
+                    const int dx = std::max({0, static_cast<int>(rc.left) - ctx.anchorX,
+                                             ctx.anchorX - static_cast<int>(rc.right)});
+                    const int dy = std::max({0, static_cast<int>(rc.top) - ctx.anchorY,
+                                             ctx.anchorY - static_cast<int>(rc.bottom)});
+                    if (dx > 520 || dy > 520) return TRUE;
+                }
+            }
+            const HWND ownerHwnd = GetWindow(hwnd, GW_OWNER);
+            const auto parent = Launcher::CurrentWindowKey(ownerHwnd);
+            if (ownerHwnd && (!parent || (parent.pid != proof.pid &&
+                              (!ctx.familyPids || !ctx.familyPids->contains(parent.pid))))) {
+                return TRUE;
+            }
+            int rank = 1;
+            if (isWin32Menu || isQtMenu || isLynxMenu) {
+                rank = (proof.pid == ctx.pid && (!ctx.callback || proof.tid == ctx.callback.tid)) ? 4 :
+                       (activation_policy::Same(parent, ctx.callback) || activation_policy::Same(parent, ctx.main)) ? 3 : 2;
+            } else if (isCustomMenuClass) {
+                rank = 2;
+            }
+            const int area = w * h;
+            if (rank > ctx.matchRank || (rank == ctx.matchRank && area > ctx.matchArea)) {
+                ctx.match = proof;
+                ctx.parent = parent;
+                ctx.matchRank = rank;
+                ctx.matchArea = area;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&scan));
+        if (!scan.match) return {};
+        if (!popup) popupOwner = scan.parent;
+        return scan.match;
+    };
+
+    if (target.hwnd) {
+        if (!activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd)) ||
+            !IsCurrentTrayWindow(target.hwnd, app) || !TraySlotUnique(app) ||
+            Launcher::IsElevatedWindow(target.hwnd)) return refuse();
+        if (!Submit(callback)) return false;
+        GrantForegroundPermissionToTarget(target.pid);
+        bool anyPost = false;
+        const auto post = [&](WPARAM wp, LPARAM lp) {
+            auto reason = Phase::Refused;
+            if (Observing() && Launcher::TrayIntentCurrent(intent, target.hwnd) &&
+                activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd))) {
+                const auto fresh = [this] { return phase.load() == Phase::Issuing && !Expired(); };
+                if (!TraySnapshotCurrent(app, false, callback, false, fresh)) {
+                    reason = Phase::Changed;
+                } else {
+                    SetLastError(ERROR_SUCCESS);
+                    if (PostMessageW(target.hwnd, target.callbackMsg, wp, lp)) {
+                        anyPost = true;
+                        return true;
+                    }
+                    if (GetLastError() == ERROR_ACCESS_DENIED) reason = Phase::AccessDenied;
+                }
+            }
+            if (!anyPost) {
+                auto old = Phase::Issuing;
+                phase.compare_exchange_strong(old, reason);
+            }
+            return false;
+        };
+        // Exactly one terminal gesture. Version 4 uses the original screen
+        // coordinates and icon ID; legacy hosts get their down/up sequence.
+        if (target.usesContextMenuLParam) {
+            if (!post(MAKEWPARAM(screenX, screenY),
+                      MAKELPARAM(WM_CONTEXTMENU, static_cast<WORD>(target.uid)))) return false;
+        } else if (target.upOnly) {
+            if (!post(target.uid, WM_RBUTTONUP)) return false;
+        } else if (!post(target.uid, WM_RBUTTONDOWN) || !post(target.uid, WM_RBUTTONUP)) {
+            return false;
+        }
+    } else {
+        if (uncertain || !TraySlotUnique(app, true)) return false;
+        ++g_explorerTrayProxyDepth;
+        proxy.store(true);
+        if (!Current()) { ReleaseProxy(); return false; }
+        bool entered = false;
+        const auto submitProvider = [&] {
+            if (!TraySlotUnique(app, true) || !TrayCanProxy(app) ||
+                VerifyTrayPid(expectedPid, app.exePath) != TrayProcess::Match ||
+                (app.trayCallbackHwnd && (!activation_policy::Same(app.callbackProof,
+                    Launcher::CurrentWindowKey(app.trayCallbackHwnd)) ||
+                    Launcher::IsElevatedWindow(app.trayCallbackHwnd))) || !Submit()) return false;
+            entered = true;
+            return true;
+        };
+        const bool accepted = InvokeKnownTrayObject(app, true, [this] { return Current(); }, submitProvider);
+        LOG(L"Tray event=%llu action=menu provider=%d accepted=%d", event, entered, accepted);
+        if (!entered) return false;
+        // A late provider may return a failure after the menu is already up.
+        // Observe it, but never request a second display or an automatic close.
     }
 
-    if (isQtPopup) {
-        PumpIncomingSendMessagesSleep(16);
+    LOG(L"Tray event=%llu action=menu submitted=1", event);
+    auto address = [&] { return reinterpret_cast<HWND>(popup.hwnd); };
+    const ULONGLONG menuSubmittedAt = GetTickCount64();
+    bool triedContextV4 = false;
+    while (Observing()) {
+        if (callback && !activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd))) return false;
+        const auto candidate = findMenu();
+        if (candidate) {
+            // Stay bound to the first identified popup. A fresh unrelated HWND
+            // must never inherit a late relocation or dismissal.
+            if (popup && !activation_policy::Same(candidate, popup)) return false;
+            popup = candidate;
+            if (!NativeTrayOwnerCurrent(address(), popupOwner)) return false;
+            RECT r{};
+            if (IsWindowVisible(address()) && GetWindowRect(address(), &r) &&
+                r.right > r.left && r.bottom > r.top) break;
+        } else if (!popup && !triedContextV4 && target.hwnd && target.fallbackContextMenuV4 &&
+                   target.uid <= 0xffffu && GetTickCount64() - menuSubmittedAt >= 160) {
+            // 现代 Tauri/WRY tray-icon 应用（如 Oink 0.3.7）忽略 WM_RBUTTONUP，仅响应 NOTIFYICON_VERSION_4
+            // 格式的 WM_CONTEXTMENU；先发 RBtn 并在 160ms 无菜单时补发一次，避免影响 Clash Verge/Cockpit Tools。
+            triedContextV4 = true;
+            const auto fresh = [this] { return phase.load() == Phase::Issuing && !Expired(); };
+            if (Observing() && Launcher::TrayIntentCurrent(intent, target.hwnd) &&
+                activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd)) &&
+                TraySnapshotCurrent(app, false, callback, false, fresh)) {
+                GrantForegroundPermissionToTarget(target.pid);
+                if (PostMessageW(target.hwnd, target.callbackMsg, MAKEWPARAM(screenX, screenY),
+                                 MAKELPARAM(WM_CONTEXTMENU, static_cast<WORD>(target.uid)))) {
+                    LOG(L"Tray event=%llu action=menu fallback=context-v4", event);
+                }
+            }
+        }
+        Sleep(12); // Worker only. Both phases share the original 1800 ms deadline.
     }
+    const auto hPopup = address();
+    if (!popup || !Observing() || !IsCurrentTrayWindow(hPopup, app) || !TraySlotUnique(app) ||
+        !NativeTrayOwnerCurrent(hPopup, popupOwner) ||
+        !activation_policy::Same(popup, Launcher::CurrentWindowKey(hPopup))) return false;
+    if (popup.pid != expectedPid) {
+        if (!delegated || !activation_policy::Same(popupOwner, app.mainProof) ||
+            !IsCurrentTrayWindow(app.mainHwnd, app) || Launcher::IsElevatedWindow(app.mainHwnd) ||
+            Launcher::IsElevatedWindow(hPopup) || !Observing() ||
+            !activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd)) ||
+            !activation_policy::Same(popup, findMenu()) || !NativeTrayOwnerCurrent(hPopup, popupOwner))
+            return false;
+        LOG(L"Tray event=%llu confirmation=menu delegated=1", event);
+        return true; // Observed only: never move or later dismiss a delegated popup.
+    }
+    LOG(L"Tray event=%llu confirmation=menu", event);
+
+    // A visible, correctly owned menu and an authorized placement are separate
+    // facts. Neither a failed move nor a late readback may open a second menu.
+    const auto mayPosition = [&] {
+        return Observing() && (Launcher::TrayIntentCurrent(intent, hPopup) ||
+                (callback && Launcher::TrayIntentCurrent(intent, target.hwnd))) &&
+               (!callback || (callback.tid == popup.tid &&
+                activation_policy::Same(callback, Launcher::CurrentWindowKey(target.hwnd)))) &&
+               NativeTrayOwnerCurrent(hPopup, popupOwner) &&
+               activation_policy::Same(popup, Launcher::CurrentWindowKey(hPopup));
+    };
+    if (!mayPosition()) return true;
     {
-        std::lock_guard<std::mutex> lk(g_lastNativePopupPidsMutex);
-        g_lastNativeTrayPopupPids = familyPids;
-        DWORD popupPid = 0;
-        GetWindowThreadProcessId(hPopup, &popupPid);
-        if (popupPid != 0) g_lastNativeTrayPopupPids.insert(popupPid);
+        std::lock_guard lock(g_lastNativePopupPidsMutex);
+        if (!Observing()) return false;
+        g_lastNativeTrayPopup = popup;
+        g_lastNativeTrayOwner = popupOwner;
     }
-
-    // 将任意右下角弹出的原生右键菜单精准平移至顶部 Finder 栏被点击图标正下方 (screenX, screenY) 并置顶，随后静默恢复隐藏任务栏/溢出窗！
-    RECT rc{};
-    if (GetWindowRect(hPopup, &rc)) {
+    MONITORINFO mi{sizeof(mi)};
+    const POINT anchor{screenX, screenY};
+    if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi)) return true;
+    const auto& area = mi.rcWork;
+    const int l = area.left + 6, t = area.top + 6;
+    RECT sentFrom{};
+    unsigned attempts = 0;
+    bool transitioned = false;
+    // #32768 may briefly report a provisional rectangle, hide, then be laid out
+    // at the application's original anchor. Re-read the *actual* rectangle.
+    // An asynchronous TRUE alone is not confirmation. No blind retry if the
+    // original request is still pending, no escalation or alternative channel.
+    for (unsigned sample = 0; sample < 10; ++sample) {
+        if (sample) {
+            if (!mayPosition() || GetTickCount64() - started + 12 >= 1800) break;
+            Sleep(12);
+        }
+        if (!mayPosition()) break;
+        RECT rc{};
+        if (!IsWindowVisible(hPopup) || !GetWindowRect(hPopup, &rc) ||
+            rc.right <= rc.left || rc.bottom <= rc.top) {
+            transitioned = true;
+            continue;
+        }
         const int w = std::max(80, static_cast<int>(rc.right - rc.left));
         const int h = std::max(40, static_cast<int>(rc.bottom - rc.top));
-        HMONITOR mon = MonitorFromPoint(POINT{screenX, screenY}, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{sizeof(mi)};
-        int monLeft = 0, monTop = 0;
-        int monRight = GetSystemMetrics(SM_CXSCREEN);
-        int monBottom = GetSystemMetrics(SM_CYSCREEN);
-        if (GetMonitorInfoW(mon, &mi)) {
-            monLeft = mi.rcMonitor.left;
-            monTop = mi.rcMonitor.top;
-            monRight = mi.rcMonitor.right;
-            monBottom = mi.rcMonitor.bottom;
+        const int x = std::clamp(screenX - w / 3, l, std::max(l, static_cast<int>(area.right) - w - 6));
+        const int y = std::clamp(screenY, t, std::max(t, static_cast<int>(area.bottom) - h - 6));
+        const bool acceptable = rc.left >= area.left && rc.top >= area.top &&
+            rc.right <= area.right && rc.bottom <= area.bottom &&
+            std::abs(rc.top - y) <= 8 && std::abs(rc.left - x) <= 80;
+        if ((!attempts && acceptable) || (rc.left == x && rc.top == y)) {
+            if (mayPosition() && IsWindowVisible(hPopup)) {
+                LOG(L"Tray event=%llu placement=verified attempts=%u", event, attempts);
+            }
+            return true;
         }
-        const int targetX = std::clamp(screenX - w / 3, monLeft + 6, std::max(monLeft + 6, monRight - w - 6));
-        const int targetY = std::clamp(screenY, monTop + 24, std::max(monTop + 24, monBottom - h - 6));
-
-        if (triggeredViaExplorer || isQtPopup || rc.top < screenY || std::abs(rc.top - targetY) > 72 ||
-            std::abs(rc.left - targetX) > 160) {
-            SetWindowPos(hPopup, HWND_TOPMOST, targetX, targetY, 0, 0,
-                         SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        } else {
-            SetWindowPos(hPopup, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        const bool changed = rc.left != sentFrom.left || rc.top != sentFrom.top ||
+                             rc.right != sentFrom.right || rc.bottom != sentFrom.bottom;
+        if (attempts >= 2 || (attempts && !transitioned && !changed)) continue;
+        if (!TraySlotUnique(app) || !IsCurrentTrayWindow(hPopup, app) ||
+            Launcher::IsElevatedWindow(hPopup) || !mayPosition()) break;
+        if (!IsWindowVisible(hPopup)) {
+            transitioned = true;
+            continue;
         }
-        LOG(L"TriggerNativeTrayContextMenuAt: opened popup=0x%p isQt=%d viaExplorer=%d app=%s targetPos=(%d,%d)",
-            hPopup, isQtPopup ? 1 : 0, triggeredViaExplorer ? 1 : 0, app.name.c_str(), targetX, targetY);
+        // Recheck the exact owner, menu type and uniqueness at submission.
+        if (!activation_policy::Same(popup, findMenu()) || !mayPosition()) continue;
+        sentFrom = rc;
+        transitioned = false;
+        ++attempts;
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowPos(hPopup, nullptr, x, y, 0, 0,
+                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_SUCCESS) {
+                LOG(L"Tray event=%llu placement=refused reason=0x%08lX", event, error);
+                return true;
+            }
+            transitioned = !IsWindowVisible(hPopup);
+        }
     }
-
-    explorerGuard.Restore(hPopup);
-    if (hPopup && IsWindow(hPopup) && IsWindowVisible(hPopup)) {
-        SetWindowPos(hPopup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-
-    TaskbarController::SuppressTaskbarsIfHidden();
-    RecordUserTrayInteraction();
+    LOG(L"Tray event=%llu placement=unconfirmed attempts=%u", event, attempts);
     return true;
 }
 
 bool TrayBridge::SetSystemProxyEnabled(bool enable, const std::wstring& exePath) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     HKEY hInet = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
@@ -4598,6 +5378,9 @@ bool TrayBridge::SetSystemProxyEnabled(bool enable, const std::wstring& exePath)
     const DWORD val = enable ? 1 : 0;
     RegSetValueExW(hInet, L"ProxyEnable", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
 
+    if (!enable) {
+        RegDeleteValueW(hInet, L"AutoConfigURL");
+    }
     if (enable) {
         wchar_t curSrv[256]{};
         DWORD srvType = 0;
@@ -4626,4 +5409,6 @@ bool TrayBridge::SetSystemProxyEnabled(bool enable, const std::wstring& exePath)
     SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
                        reinterpret_cast<LPARAM>(L"Internet Settings"));
     return true;
+#endif
 }
+

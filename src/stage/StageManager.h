@@ -43,7 +43,9 @@ public:
     bool ActivateAppGroup(const std::wstring& appKey, bool addToStage = false, bool skipFlyAnim = false,
                           HWND preferredHwnd = nullptr);
     // Item 1：将左侧台前调度卡片拖入桌面后与当前前台应用合并同屏双窗并排显示（且不被自动最小化或右推）
-    void MergeAndSnapCardWithForeground(const std::wstring& cardAppKey, bool placeDraggedOnLeft);
+    void MergeAndSnapCardWithForeground(const std::wstring& cardAppKey, bool placeDraggedOnLeft,
+                                        activation_policy::WindowKey dragged,
+                                        activation_policy::WindowKey foreground);
     // 注册已被快捷分屏贴靠的窗口，豁免台前调度 176 DIP 左避让右推
     void RegisterSnappedWindowExempt(HWND hwnd);
     void CheckAutoHide();
@@ -64,16 +66,23 @@ private:
 
     struct GroupCard {
         std::wstring appKey;
+        std::vector<std::wstring> memberKeys;
         std::wstring appName;
         std::wstring exePath;
         std::wstring aumid;
         std::vector<HWND> hwnds;
+        activation_policy::WindowKey primary{};
         IconBitmap windowSnap;
         IconBitmap backWindowSnap;
         IconBitmap appIcon;
+        IconBitmap secondaryAppIcon;
         winrt::com_ptr<ID2D1Bitmap1> gpuWinBmp;
         winrt::com_ptr<ID2D1Bitmap1> gpuBackBmp;
         winrt::com_ptr<ID2D1Bitmap1> gpuIconBmp;
+        winrt::com_ptr<ID2D1Bitmap1> gpuSecIconBmp;
+        uint64_t winSnapRev = 0;
+        uint64_t backSnapRev = 0;
+        uint64_t iconEpoch = 0;
         float xDip = 0.0f;
         float targetYDip = 0.0f;
         float yDip = 0.0f;
@@ -99,6 +108,8 @@ private:
         D2D1_RECT_F inStartPx{};
         D2D1_RECT_F inEndPx{};
         std::vector<HWND> pendingRestoreHwnds;
+        std::vector<activation_policy::WindowKey> pendingKeys;
+        activation_policy::Intent intent;
         std::wstring pendingTargetKey;
         std::wstring launchingKey;
     };
@@ -110,15 +121,19 @@ private:
     LRESULT HandleStripMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleTriggerMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    bool IsForegroundCompanionOfActiveStage(const TrackedApp& fgApp) const;
+    void HandleDesktopBlankClickCheck();
     void CaptureLiveStageSnapshots();
     void RefreshExistingCardSnapshotsInPlace();
     void NudgeActiveStageWindowsAwayFromStrip();
     void SuppressDwmTransitionFor(HWND hwnd);
     void RestoreAllDwmTransitions();
+    void CommitPendingWindows();
     void FinishFlySwapAndCommit();
     void RebuildCards();
     void ApplyStageVisibility();
-    bool StartFlySwapTransition(const GroupCard& clickedCard, const TrackedApp& targetApp);
+    bool StartFlySwapTransition(const GroupCard& clickedCard, const TrackedApp& targetApp,
+                                HWND preferredHwnd = nullptr);
     void Redraw();
     void RedrawFlyOverlay();
     void UpdateStripPlacement();
@@ -177,6 +192,7 @@ private:
     HWND m_menuOverlayHwnd = nullptr;
     Spring m_menuDimOpacity{1.0f, 0.0f, 1.0f};     // 菜单栏下拉时柔和降至 0.42，视觉让位不抢焦
     uint64_t m_snapshotRev = 0;
+    uint64_t m_iconEpoch = 1;
     std::wstring m_lastCardsSig;
     int m_lastStripX = 0;
     int m_lastStripY = 0;
@@ -184,17 +200,24 @@ private:
     int m_lastStripH = 0;
     bool m_stripShownOnce = false;
     bool m_pointerOverStrip = false;
+    ULONGLONG m_stripLeaveGraceUntilMs = 0;
     int m_hoverIndex = -1;
+    int m_pressedCardIdx = -1;
+    bool m_wasDesktopShellFg = false;
+    bool m_desktopPrevLeftDown = false;
+    bool m_desktopArmedLeftClick = false;
 
     StageSelectionLogic m_logic;
     std::vector<TrackedApp> m_apps;
     std::vector<GroupCard> m_cards;
     std::unordered_map<std::wstring, CardAnimState> m_cardAnims;
+    std::unordered_map<std::wstring, ULONGLONG> m_cardAnimMissingSinceMs;
     FlySwapAnim m_fly;
     std::unordered_map<HWND, IconBitmap> m_liveWindowSnapshots;
+    std::unordered_map<HWND, uint64_t> m_liveWindowSnapshotRevs;
     std::unordered_map<std::wstring, IconBitmap> m_iconCache;
     std::unordered_set<HWND> m_minimizedByUs;
-    std::unordered_set<HWND> m_snappedBypassNudgeHwnds;
+    std::unordered_map<HWND,activation_policy::WindowKey> m_snappedBypassNudgeHwnds;
     std::unordered_map<HWND, ULONGLONG> m_recentlyMinimizedByStageMs;
     ULONGLONG m_lastCaptureMs = 0;
     ULONGLONG m_activationGraceUntilMs = 0;
@@ -206,5 +229,6 @@ private:
     bool m_draggingCard = false;
     int m_dragCardIdx = -1;
     std::wstring m_dragCardKey;
+    activation_policy::WindowKey m_dragCardOwner{}, m_dragForeground{};
     POINT m_dragStartPt{};
 };

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 // 零耦合灵动岛独立子进程控制器 (Sidecar 模式)：
@@ -8,7 +9,7 @@
 // - 关闭状态下 0 内存、0 CPU、0 钩子，开启状态下与 Dock / Finder 菜单栏完全进程隔离，互不干扰。
 class IslandProcessController {
 public:
-    IslandProcessController() = default;
+    IslandProcessController();
     ~IslandProcessController();
 
     IslandProcessController(const IslandProcessController&) = delete;
@@ -25,11 +26,13 @@ public:
 
     // 检测独立灵动岛小软件当前是否正在运行。
     bool IsRunning() const;
+    bool IsTransitioning() const;
+    bool RequestManualClose() const;
 
     // 解析内置 MacDockIsland.exe 的完整路径。
     static std::wstring ResolveExecutablePath();
 
 private:
-    HANDLE m_jobHandle = nullptr;
-    HANDLE m_procHandle = nullptr;
+    struct State;
+    std::shared_ptr<State> m_state;
 };

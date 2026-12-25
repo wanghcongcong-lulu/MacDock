@@ -7,6 +7,7 @@
 namespace {
 
 std::wstring g_cacheDir;
+thread_local const std::wstring* t_cacheDir = nullptr;
 
 uint64_t Fnv1a64(std::wstring_view s) {
     uint64_t h = 14695981039346656037ULL;
@@ -18,10 +19,32 @@ uint64_t Fnv1a64(std::wstring_view s) {
 }
 
 std::wstring CacheFilePath(const std::wstring& key) {
-    if (g_cacheDir.empty()) return {};
+    const auto& directory = t_cacheDir ? *t_cacheDir : g_cacheDir;
+    if (directory.empty()) return {};
     wchar_t hex[24]{};
     swprintf_s(hex, L"%016llx.png", static_cast<unsigned long long>(Fnv1a64(key)));
-    return g_cacheDir + L"\\" + hex;
+    return directory + L"\\" + hex;
+}
+
+void TouchFileMtimeIfStale(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    const uint64_t nowU64 = (static_cast<uint64_t>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+    const uint64_t mtimeU64 =
+        (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    // 节流刷新 mtime（仅落后超过 1 小时才写回）：零 SSD 写放大，同时实现真 LRU，避免最常用固定图标最早淘汰！
+    constexpr uint64_t kOneHour100ns = 3600ULL * 10000000ULL;
+    if (nowU64 > mtimeU64 && (nowU64 - mtimeU64) >= kOneHour100ns) {
+        HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            SetFileTime(h, nullptr, &nowFt, &nowFt);
+            CloseHandle(h);
+        }
+    }
 }
 
 void PruneIconCacheIfNeeded(const std::wstring& dir) {
@@ -67,6 +90,18 @@ void PruneIconCacheIfNeeded(const std::wstring& dir) {
 }
 
 }  // namespace
+
+std::wstring IconCache::CaptureDirectory() {
+    return t_cacheDir ? *t_cacheDir : g_cacheDir;
+}
+
+IconCache::ScopedDirectory::ScopedDirectory(const std::wstring& dir) : previous_(t_cacheDir) {
+    t_cacheDir = &dir;
+}
+
+IconCache::ScopedDirectory::~ScopedDirectory() {
+    t_cacheDir = previous_;
+}
 
 void IconCache::Init(const std::wstring& cacheDir) {
     g_cacheDir = cacheDir;
@@ -138,6 +173,7 @@ IconBitmap IconCache::Load(const std::wstring& cacheKey) {
     if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(bmp.bgra.size()), bmp.bgra.data()))) {
         return {};
     }
+    TouchFileMtimeIfStale(path);
     return bmp;
 }
 

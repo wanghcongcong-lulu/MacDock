@@ -1,6 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,6 +56,7 @@ public:
         std::function<void()> onOpenMusicPlayer;
         std::function<void()> onOpenEditControls;
         std::function<void()> onStatusChanged;
+        std::function<void(float level, bool muted)> onVolumeChanged;
     };
 
     ControlCenterWindow() = default;
@@ -62,9 +68,10 @@ public:
                     Callbacks callbacks);
 
     void ToggleMode(ControlPanelMode mode, HMONITOR monitor, float dpiScale, const Theme& theme,
-                    const State& state, int anchorScreenX = -1);
+                    const State& state, int anchorScreenX = -1, int anchorScreenY = -1,
+                    const std::wstring& barPosition = L"top");
     void Toggle(HMONITOR monitor, float dpiScale, const Theme& theme, const State& state) {
-        ToggleMode(ControlPanelMode::Main, monitor, dpiScale, theme, state, -1);
+        ToggleMode(ControlPanelMode::Main, monitor, dpiScale, theme, state, -1, -1, L"top");
     }
     void Hide();
     void ReleaseSurfaces();
@@ -132,11 +139,33 @@ private:
         RectF rc{};
     };
 
+    // A visible zone index is not an action identity: async refresh can
+    // repopulate that same rectangle between down and up.
+    struct InputBinding {
+        HitKind kind{};
+        int zone = -1, row = -1;
+        ControlPanelMode mode{};
+        HMONITOR monitor{};
+        int anchorX{}, anchorY{};
+        float dpi{}, scroll{}, x{}, y{}, w{}, h{};
+        bool right{}, enteringPwd{};
+        // Only the target and the state that changes this particular action.
+        std::wstring key, detail;
+        uint64_t id{};
+        int width{}, height{}, hz{}, currentW{}, currentH{}, currentHz{};
+        bool enabled{}, supported{}, connected{}, available{};
+        bool operator==(const InputBinding&) const = default;
+    };
+    std::optional<InputBinding> BindInput(int zone, bool right = false) const;
+    void CancelInput(bool release = true);
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void ConfigurePanelSizeAndPosition();
     void RefreshLiveValues();
+    void RefreshLiveValuesAsync(bool forceWifiRefresh = false);
+    void ClearWifiPasswordBuffer();
     void ClampListScroll();
     void SubmitWifiPassword();
     void RebuildZones();
@@ -178,9 +207,37 @@ private:
     ControlPanelMode m_mode = ControlPanelMode::Main;
     bool m_drilledFromMain = false;
     int m_anchorScreenX = -1;
+    int m_anchorScreenY = -1;
+    std::wstring m_barPosition = L"top";
     float m_panelW = 348.0f;
     float m_panelH = 492.0f;
 
+    struct AsyncLiveBundle {
+        ControlPanelMode mode = ControlPanelMode::Main;
+        bool hasNetUsage = false;
+        AppNetworkUsageSnapshot netUsage{};
+        std::unordered_map<std::wstring, IconBitmap> newIcons;
+        bool hasHardware = false;
+        WifiStateSnapshot wifi{};
+        uint64_t wifiRevision = 0;
+        DisplayStateSnapshot display{};
+        BatteryInfo battery{};
+        bool desktopIconsVisible = true;
+        std::vector<AudioOutputDevice> audioDevices;
+        bool valid = false;
+    };
+    struct AsyncRefreshState {
+        std::mutex mu;
+        std::atomic<bool> busy{false};
+        std::atomic<bool> shuttingDown{false};
+        AsyncLiveBundle pending{};
+    };
+    std::shared_ptr<AsyncRefreshState> m_asyncRefresh = std::make_shared<AsyncRefreshState>();
+
+    // UI-owned. An explicit request invalidates older Wi-Fi samples even if
+    // their message is already posted. Multiple busy requests share one read.
+    uint64_t m_wifiRevision = 0;
+    bool m_forceWifiPending = false;
     WifiStateSnapshot m_wifi{};
     BluetoothStateSnapshot m_bt{};
     HotspotStateSnapshot m_hotspot{};
@@ -203,6 +260,11 @@ private:
 
     std::vector<HitZone> m_zones;
     int m_hoverZone = -1;
+    int m_pressedZone = -1;
+    std::optional<InputBinding> m_press;
+    uint64_t m_pressEpoch = 0;
+    ULONGLONG m_lastHideTickMs = 0;
+    ControlPanelMode m_lastHideMode = ControlPanelMode::Main;
     HitKind m_dragSlider = HitKind::None;
     RectF m_activeBriTrack{};
     RectF m_activeVolTrack{};

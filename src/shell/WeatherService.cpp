@@ -1,4 +1,6 @@
 #include "pch.h"
+#include "app/Config.h"
+#include "core/FixtureBoundary.h"
 
 #include <cmath>
 #include <cwctype>
@@ -64,12 +66,14 @@ constexpr BuiltInCityEntry kBuiltInCities[] = {
     {L"温州", L"wenzhou wz", L"浙江", 28.0006, 120.6721},
     {L"嘉兴", L"jiaxing", L"浙江", 30.7539, 120.7585},
     {L"绍兴", L"shaoxing", L"浙江", 30.0024, 120.5820},
-    {L"金华", L"jinhua yiwu 义乌", L"浙江", 29.0789, 119.6474},
+    {L"金华", L"jinhua", L"浙江", 29.0789, 119.6474},
+    {L"义乌", L"yiwu", L"浙江", 29.3067, 120.0750},
     {L"台州", L"taizhou", L"浙江", 28.6564, 121.4208},
     {L"湖州", L"huzhou", L"浙江", 30.8943, 120.0868},
     {L"舟山", L"zhoushan", L"浙江", 29.9853, 122.2072},
     {L"南京", L"nanjing nj", L"江苏", 32.0603, 118.7969},
-    {L"苏州", L"suzhou kunshan 昆山", L"江苏", 31.2989, 120.5853},
+    {L"苏州", L"suzhou", L"江苏", 31.2989, 120.5853},
+    {L"昆山", L"kunshan", L"江苏", 31.3856, 120.9807},
     {L"无锡", L"wuxi wx", L"江苏", 31.4912, 120.3119},
     {L"常州", L"changzhou", L"江苏", 31.8112, 119.9741},
     {L"南通", L"nantong", L"江苏", 31.9802, 120.8943},
@@ -172,9 +176,9 @@ std::wstring NormalizeCityToken(const std::wstring& raw) {
     for (wchar_t ch : s) {
         low.push_back(static_cast<wchar_t>(towlower(ch)));
     }
-    if (low.size() >= 2 && (low.back() == L'市' || low.back() == L'区' || low.back() == L'县')) {
-        // 保留两字地名如"沙市"或常见区县前先存原值，这里去掉行政后缀以统一匹配
-        if (low.size() >= 3) low.pop_back();
+    // 仅去除「市」后缀，严禁裁掉「区/县」（防止「朝阳区」误漂成辽宁「朝阳市」）
+    if (low.size() >= 3 && low.back() == L'市') {
+        low.pop_back();
     }
     return low;
 }
@@ -242,8 +246,15 @@ std::wstring FirstArrayObjValue(const JsonObject& o, std::wstring_view arrKey, s
 std::string HttpGetBody(const wchar_t* host, const std::wstring& path, bool https = true,
                         DWORD connTimeoutMs = 4200, DWORD recvTimeoutMs = 5500,
                         bool directNoProxy = false) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     const DWORD accessType = directNoProxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    HINTERNET hSession = WinHttpOpen(L"MacDock/4.0.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen((std::wstring(L"MacDock/") + kMacDockVersionStr).c_str(), accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return {};
     WinHttpSetTimeouts(hSession, connTimeoutMs, connTimeoutMs, connTimeoutMs, recvTimeoutMs);
     HINTERNET hConn = WinHttpConnect(
@@ -283,6 +294,7 @@ std::string HttpGetBody(const wchar_t* host, const std::wstring& path, bool http
     WinHttpCloseHandle(hConn);
     WinHttpCloseHandle(hSession);
     return body;
+#endif
 }
 
 std::wstring FromGbkOrUtf8(const std::string& bytes) {
@@ -358,9 +370,9 @@ bool GeocodeCityName(const std::wstring& cityQuery, GeoLoc& out, const std::wstr
         return true;
     }
 
-    // 2) Open-Meteo Geocoding 多候选 (count=8) + 省份/中国区交叉评分筛选，根治同名镇异地漂移
+    // 2) Open-Meteo Geocoding 多候选 (count=8) + 省份/中国区交叉评分筛选，保留区县名防异地漂移
     std::wstring q = cleanQuery;
-    if (q.size() >= 3 && (q.back() == L'市' || q.back() == L'区' || q.back() == L'县')) {
+    if (q.size() >= 3 && q.back() == L'市') {
         q.pop_back();
     }
     const std::wstring path = L"/v1/search?name=" + UrlEncode(q) + L"&count=8&language=zh&format=json";
@@ -442,8 +454,9 @@ bool TryWindowsSystemGeolocation(GeoLoc& out) {
         out.valid = true;
         out.lat = pt.Latitude;
         out.lon = pt.Longitude;
-        // 优先匹配附近中文城市名（距离 <= 1.2°），再尝试反向地理编码精确到小城市
-        std::wstring revCity = ReverseGeocodeCityName(out.lat, out.lon);
+        // 优先 0ms 匹配本地内置高精度城市表（~35km 内直出），未命中再走海外反查接口，彻底消除 5.8s 首开阻塞！
+        std::wstring revCity = FindNearestBuiltInCityName(out.lat, out.lon, 0.14);
+        if (revCity.empty()) revCity = ReverseGeocodeCityName(out.lat, out.lon);
         if (revCity.empty()) revCity = FindNearestBuiltInCityName(out.lat, out.lon, 2.0);
         out.city = revCity.empty() ? L"当前位置" : revCity;
         return true;
@@ -465,10 +478,10 @@ GeoLoc ResolveAutoLocation() {
         return loc;
     }
 
-    // 源 1：百度企服国内高精度区县 IP 定位（UTF-8 JSON，强制直连 NO_PROXY）
-    {
+    // 源 1：百度企服国内高精度区县 IP 定位（HTTPS + 尊重用户系统代理，代理失败再直连回退）
+    for (bool direct : {false, true}) {
         const std::string raw =
-            HttpGetBody(L"qifu-api.baidubce.com", L"/ip/local/geo/v1/district", true, 2800, 3500, true);
+            HttpGetBody(L"qifu-api.baidubce.com", L"/ip/local/geo/v1/district", true, 2800, 3500, direct);
         if (!raw.empty()) {
             JsonObject obj{nullptr};
             if (JsonObject::TryParse(Str::FromUtf8(raw), obj) && obj && obj.HasKey(L"data") &&
@@ -501,9 +514,9 @@ GeoLoc ResolveAutoLocation() {
         }
     }
 
-    // 源 2：太平洋网络国内直连 IP 定位（强制 NO_PROXY，省+市联合校验防同名异地）
-    {
-        const std::string raw = HttpGetBody(L"whois.pconline.com.cn", L"/ipJson.jsp?json=true", true, 3000, 3600, true);
+    // 源 2：太平洋网络国内 IP 定位（HTTPS + 尊重系统代理，省+市联合校验防同名异地）
+    for (bool direct : {false, true}) {
+        const std::string raw = HttpGetBody(L"whois.pconline.com.cn", L"/ipJson.jsp?json=true", true, 3000, 3600, direct);
         if (!raw.empty()) {
             std::wstring wraw = FromGbkOrUtf8(raw);
             // 防偶发 JSONP 包裹
@@ -528,33 +541,7 @@ GeoLoc ResolveAutoLocation() {
         }
     }
 
-    // 源 3：ip-api.com（同时返回中文城市名 + 经纬度，先直连后自动代理）
-    for (bool direct : {true, false}) {
-        const std::string raw = HttpGetBody(L"ip-api.com", L"/json/?lang=zh-CN&fields=status,city,regionName,lat,lon",
-                                            false, 3200, 4000, direct);
-        if (raw.empty()) continue;
-        JsonObject obj{nullptr};
-        if (JsonObject::TryParse(Str::FromUtf8(raw), obj) && obj && ReadJsonStr(obj, L"status") == L"success") {
-            bool okLat = false, okLon = false;
-            const double lat = ReadJsonNum(obj, L"lat", 0.0, &okLat);
-            const double lon = ReadJsonNum(obj, L"lon", 0.0, &okLon);
-            if (okLat && okLon) {
-                loc.valid = true;
-                loc.lat = lat;
-                loc.lon = lon;
-                std::wstring c = StripAdminSuffix(ReadJsonStr(obj, L"city"));
-                if (c.empty()) c = StripAdminSuffix(ReadJsonStr(obj, L"regionName", L"本地天气"));
-                WeatherCityMatch builtIn;
-                if (WeatherService::LookupBuiltInCity(c, builtIn)) {
-                    c = builtIn.displayName;
-                }
-                loc.city = c;
-                return loc;
-            }
-        }
-    }
-
-    // 源 4：ipwho.is 兜底
+    // 源 3：ipwho.is（全链路 HTTPS，彻底移除明文 http://ip-api.com）
     {
         const std::string raw = HttpGetBody(L"ipwho.is", L"/", true, 3500, 4200, false);
         if (!raw.empty()) {
@@ -568,6 +555,29 @@ GeoLoc ResolveAutoLocation() {
                     loc.lat = lat;
                     loc.lon = lon;
                     std::wstring c = ReadJsonStr(obj, L"city", L"本地天气");
+                    WeatherCityMatch builtIn;
+                    if (WeatherService::LookupBuiltInCity(c, builtIn)) c = builtIn.displayName;
+                    loc.city = c;
+                    return loc;
+                }
+            }
+        }
+    }
+
+    // 源 4：GeoJS HTTPS 兜底
+    {
+        const std::string raw = HttpGetBody(L"get.geojs.io", L"/v1/ip/geo.json", true, 3500, 4200, false);
+        if (!raw.empty()) {
+            JsonObject obj{nullptr};
+            if (JsonObject::TryParse(Str::FromUtf8(raw), obj) && obj) {
+                bool okLat = false, okLon = false;
+                const double lat = ReadJsonNum(obj, L"latitude", 0.0, &okLat);
+                const double lon = ReadJsonNum(obj, L"longitude", 0.0, &okLon);
+                if (okLat && okLon) {
+                    loc.valid = true;
+                    loc.lat = lat;
+                    loc.lon = lon;
+                    std::wstring c = StripAdminSuffix(ReadJsonStr(obj, L"city", L"本地天气"));
                     WeatherCityMatch builtIn;
                     if (WeatherService::LookupBuiltInCity(c, builtIn)) c = builtIn.displayName;
                     loc.city = c;
@@ -736,6 +746,20 @@ int ClassifyWttrCode(int code) {
     return 1;                   // 多云/阴
 }
 
+int ParseWttrHour24(const std::wstring& localObsDateTime) {
+    // 示例: "2026-12-09 03:15 PM" 或 "2026-12-09 15:15"
+    const size_t sp = localObsDateTime.find(L' ');
+    if (sp == std::wstring::npos || sp + 1 >= localObsDateTime.size()) return -1;
+    int hr = _wtoi(localObsDateTime.c_str() + sp + 1);
+    const bool isPm = (localObsDateTime.find(L"PM") != std::wstring::npos ||
+                       localObsDateTime.find(L"pm") != std::wstring::npos);
+    const bool isAm = (localObsDateTime.find(L"AM") != std::wstring::npos ||
+                       localObsDateTime.find(L"am") != std::wstring::npos);
+    if (isPm && hr < 12) hr += 12;
+    else if (isAm && hr == 12) hr = 0;
+    return (hr >= 0 && hr <= 23) ? hr : -1;
+}
+
 bool FetchWttrFallback(const std::wstring& cityQuery, const std::wstring& displayCity, WeatherSnapshot& parsed) {
     const std::wstring path = L"/" + (cityQuery.empty() ? L"" : UrlEncode(cityQuery)) + L"?format=j1&lang=zh-cn";
     const std::string raw = HttpGetBody(L"wttr.in", path, true, 4500, 6000, false);
@@ -743,7 +767,8 @@ bool FetchWttrFallback(const std::wstring& cityQuery, const std::wstring& displa
 
     SYSTEMTIME lt{};
     GetLocalTime(&lt);
-    parsed.isDay = (lt.wHour >= 6 && lt.wHour < 19);
+    int targetHour = static_cast<int>(lt.wHour);
+    parsed.isDay = (targetHour >= 6 && targetHour < 19);
 
     JsonObject root{nullptr};
     if (!JsonObject::TryParse(Str::FromUtf8(raw), root) || !root) return false;
@@ -762,6 +787,11 @@ bool FetchWttrFallback(const std::wstring& cityQuery, const std::wstring& displa
             std::wstring desc = FirstArrayObjValue(cc, L"lang_zh-cn", L"value");
             if (desc.empty()) desc = FirstArrayObjValue(cc, L"weatherDesc", L"value");
             if (!desc.empty()) parsed.condition = desc;
+            const int obsHr = ParseWttrHour24(ReadJsonStr(cc, L"localObsDateTime"));
+            if (obsHr >= 0) {
+                targetHour = obsHr;
+                parsed.isDay = (obsHr >= 6 && obsHr < 19);
+            }
             parsed.loaded = true;
         }
     }
@@ -785,6 +815,30 @@ bool FetchWttrFallback(const std::wstring& cityQuery, const std::wstring& displa
             parsed.tempHighC = hi;
             parsed.tempLowC = lo;
             parsed.highLow = L"最高 " + hi + L"° 最低 " + lo + L"°";
+
+            // 解析逐时槽位（补齐 wttr.in 兜底时的未来预报条，按目标城市本地时间判定昼夜）
+            if (day0.HasKey(L"hourly") && day0.Lookup(L"hourly").ValueType() == JsonValueType::Array) {
+                const auto hArr = day0.Lookup(L"hourly").GetArray();
+                parsed.hourly.clear();
+                WeatherHourlySlot nowSlot;
+                nowSlot.hourLabel = L"现在";
+                nowSlot.tempC = parsed.tempC;
+                nowSlot.iconKind = parsed.iconKind;
+                nowSlot.isDay = parsed.isDay;
+                parsed.hourly.push_back(std::move(nowSlot));
+                for (uint32_t hiIdx = 0; hiIdx < hArr.Size() && parsed.hourly.size() < 5; ++hiIdx) {
+                    if (hArr.GetAt(hiIdx).ValueType() != JsonValueType::Object) continue;
+                    const auto ho = hArr.GetAt(hiIdx).GetObject();
+                    const int slotHr = _wtoi(ReadJsonStr(ho, L"time", L"0").c_str()) / 100;
+                    if (slotHr <= targetHour) continue;
+                    WeatherHourlySlot sl;
+                    sl.hourLabel = std::to_wstring(slotHr) + L"时";
+                    sl.tempC = ReadJsonStr(ho, L"tempC", parsed.tempC);
+                    sl.iconKind = ClassifyWttrCode(_wtoi(ReadJsonStr(ho, L"weatherCode", L"116").c_str()));
+                    sl.isDay = (slotHr >= 6 && slotHr < 19);
+                    parsed.hourly.push_back(std::move(sl));
+                }
+            }
         }
     }
     return parsed.loaded;
@@ -896,22 +950,14 @@ void WeatherService::RequestRefresh(const std::wstring& city, bool force) {
         if (!force && sameCity && (freshEnough || backoffFail)) return;
 
         m_state->snap.loading = true;
-        if (m_state->fetching.load()) {
-            // 需求 11 并发修复：正在请求期间切换城市绝不静默丢弃，写入排队槽待当前拉取结束无缝续查！
+        // 严格在持锁区间原子检查并占领 fetching，彻底消灭并发切城时的 Lost Wakeup！
+        if (m_state->fetching.load(std::memory_order_acquire)) {
             m_state->hasPending = true;
             m_state->pendingCity = cleanCity;
             m_state->pendingForce = force || !sameCity;
             return;
         }
-    }
-
-    bool exp = false;
-    if (!m_state->fetching.compare_exchange_strong(exp, true)) {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        m_state->hasPending = true;
-        m_state->pendingCity = cleanCity;
-        m_state->pendingForce = true;
-        return;
+        m_state->fetching.store(true, std::memory_order_release);
     }
 
     auto state = m_state;
@@ -936,13 +982,15 @@ void WeatherService::RequestRefresh(const std::wstring& city, bool force) {
                     runNext = true;
                 } else {
                     state->snap.loading = false;
-                    state->fetching.store(false);
+                    state->fetching.store(false, std::memory_order_release);
                 }
             }
             if (!runNext) break;
         }
         if (state->shuttingDown.load()) {
-            state->fetching.store(false);
+            std::lock_guard<std::mutex> lk(state->mutex);
+            state->snap.loading = false;
+            state->fetching.store(false, std::memory_order_release);
         }
     }).detach();
 }
@@ -971,19 +1019,26 @@ void WeatherService::FetchWorker(const std::shared_ptr<SharedState>& state, std:
 
     if (state->shuttingDown.load()) return;
     std::lock_guard<std::mutex> lock(state->mutex);
+    const bool citySwitched = (city != state->lastCity);
     state->lastCity = city;
     state->lastFetch = std::chrono::steady_clock::now();
     if (ok && parsed.loaded) {
         parsed.isAutoLocation = city.empty();
         state->snap = std::move(parsed);
     } else {
-        state->snap.loading = false;
-        if (!city.empty()) {
-            state->snap.city = city;
-            state->snap.isAutoLocation = false;
-        }
-        if (!state->snap.loaded) {
-            state->snap.condition = L"离线（点击刷新）";
+        if (citySwitched) {
+            // 切换新城市拉取失败时彻底清空上一城旧温度/逐时数据，杜绝张冠李戴且进入 12s 快速重试而非 25 分钟锁死
+            state->snap = WeatherSnapshot{};
+            state->snap.loaded = false;
+            state->snap.loading = false;
+            state->snap.isAutoLocation = city.empty();
+            state->snap.city = city.empty() ? L"定位中…" : city;
+            state->snap.condition = L"获取失败（点击重试）";
+        } else {
+            state->snap.loading = false;
+            if (!state->snap.loaded) {
+                state->snap.condition = L"离线（点击刷新）";
+            }
         }
     }
 }

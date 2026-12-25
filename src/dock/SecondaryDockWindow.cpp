@@ -2,7 +2,10 @@
 
 #include "core/MathUtil.h"
 #include "dock/SecondaryDockWindow.h"
+#include "dock/DockDisplayLogic.h"
+#include "shell/ActivationClick.h"
 #include "shell/FullscreenDetector.h"
+#include "shell/WorkAreaLogic.h"
 #include "shell/TaskbarController.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
@@ -94,14 +97,39 @@ SecondaryDockWindow::~SecondaryDockWindow() {
 
 void SecondaryDockWindow::Shutdown() {
     UnregisterSecondaryAppBar();
+    ++m_appBarEpoch;
+    m_appBarRegistered = false;
+    m_appBarExplorer = {};
+    m_appBarOwner = nullptr;
+    m_recoverDuplicate = false;
+    m_lastAppBarRect = {};
+    m_lastAppBarCallbackMs = 0;
+    m_pendingAppBarUpdate = false;
     m_appBarFullscreenPaused = false;
     if (m_dropTarget) {
+        m_dropTarget->Detach();
         if (m_inputHwnd) RevokeDragDrop(m_inputHwnd);
         m_dropTarget->Release();
         m_dropTarget = nullptr;
     }
     m_extDropActive = false;
     m_extDropStaleSec = 0.0f;
+    m_inputSuspended = false;
+    m_displayAvailable = false;
+    m_resumeDisplayPending = false;
+    m_settingGeometry = false;
+    m_pointerInside = m_trackingLeave = m_wasInsideIcons = false;
+    m_occludedHide = m_fullscreenActive = m_externalPreviewVisible = false;
+    m_tempTaskbarVisible = m_screenshotPassThrough = false;
+    m_screenshotOverlayHwnd = nullptr;
+    m_pressedIndex = -1;
+    m_pressedId = m_middlePressedId = m_rightPressedId = 0;
+    m_rightDown = false;
+    m_pendingDrop = {};
+    m_revealState = {};
+    m_lastInputInsertAfter = nullptr;
+    m_lastInputRectPx = {};
+    m_lastReportedHoverToken = -1;
     m_slots.clear();
     m_target = nullptr;
     m_root = nullptr;
@@ -169,6 +197,8 @@ void SecondaryDockWindow::Initialize(HINSTANCE hInst, CompositionHost& comp, Gra
         if (!IsSecIntegrityHigherThanExplorer()) {
             DropCallbacks cbs;
             cbs.onDragOver = [this](POINT pt, const std::vector<std::wstring>&) -> DWORD {
+                m_pendingDrop = {};
+                if (!AllowsHoverPopup()) return DROPEFFECT_NONE;
                 m_pointerDipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
                 m_pointerDipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
                 m_pointerInside = true;
@@ -176,40 +206,29 @@ void SecondaryDockWindow::Initialize(HINSTANCE hInst, CompositionHost& comp, Gra
                 m_extDropStaleSec = 0.0f;
                 m_revealState.revealActive = true;
                 m_revealState.hideCooldownSec = 0.0f;
+                m_pendingDrop = QueryFileTarget(pt);
+                const DWORD effect = m_pendingDrop.effect;
                 if (m_callbacks.onWake) m_callbacks.onWake();
-                return DROPEFFECT_COPY;
+                return effect;
             };
             cbs.onDragLeave = [this]() {
+                m_pendingDrop = {};
                 m_extDropActive = false;
                 m_extDropStaleSec = 0.0f;
                 m_pointerInside = false;
                 if (m_callbacks.onWake) m_callbacks.onWake();
             };
-            cbs.onDrop = [this](POINT pt, const std::vector<std::wstring>& paths) {
+            cbs.onCopy = [this](POINT pt, const std::vector<std::wstring>& paths) {
                 m_extDropActive = false;
                 m_extDropStaleSec = 0.0f;
                 m_pointerInside = false;
-                const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
-                const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
-                int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-                if (hit < 0 && !m_layout.items.empty()) {
-                    const bool vert = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
-                    float bestDist = std::max(34.0f, m_config.iconSize * 0.72f);
-                    for (size_t i = 0; i < m_layout.items.size() && i < m_slots.size(); ++i) {
-                        if (m_slots[i].kind == DockSlotKind::Separator) continue;
-                        const auto& lay = m_layout.items[i];
-                        const float dAxis = vert ? std::fabs(dipY - lay.centerY) : std::fabs(dipX - lay.centerX);
-                        const float dCross = vert ? std::fabs(dipX - lay.centerX) : std::fabs(dipY - lay.centerY);
-                        if (dAxis < bestDist && dCross <= std::max(lay.width, lay.height) * 0.95f + 22.0f) {
-                            bestDist = dAxis;
-                            hit = static_cast<int>(i);
-                        }
-                    }
-                }
-                if (m_callbacks.onFilesDropped) {
-                    m_callbacks.onFilesDropped(pt, paths, hit, m_monitor);
-                }
-                if (m_callbacks.onWake) m_callbacks.onWake();
+                return DispatchFileDrop(pt, paths, DROPEFFECT_COPY);
+            };
+            cbs.onMove = [this](POINT pt, const std::vector<std::wstring>& paths) {
+                m_extDropActive = false;
+                m_extDropStaleSec = 0.0f;
+                m_pointerInside = false;
+                return DispatchFileDrop(pt, paths, DROPEFFECT_MOVE);
             };
             m_dropTarget = new DockDropTarget(std::move(cbs));
             if (FAILED(RegisterDragDrop(m_inputHwnd, m_dropTarget))) {
@@ -243,27 +262,87 @@ void SecondaryDockWindow::Initialize(HINSTANCE hInst, CompositionHost& comp, Gra
     m_dockStage.Children().InsertAtTop(m_itemsLayer);
 
     UpdateMonitorGeometry();
-    m_effects.Initialize(*m_comp, m_dpiScale, m_theme);
+    const Theme effSecTheme =
+        m_theme.ResolveDockStyle(m_config.dockTheme, m_config.dockTintStyle, m_config.glassOpacity);
+    m_effects.Initialize(*m_comp, m_dpiScale, effSecTheme);
     m_effects.SetIndicatorStyle(m_config.indicatorStyle);
     RebuildPlate();
     m_tooltip.Initialize(*m_comp, *m_gfx, m_plate.HostBackdrop(), m_plate.BackdropSupported());
     m_root.Children().InsertAtTop(m_tooltip.Root());
-    ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
-    if (m_inputHwnd) ShowWindow(m_inputHwnd, SW_SHOWNOACTIVATE);
+    // Wait for SyncSlots to present a complete layout and a matching input rectangle.
     RegisterSecondaryAppBar();
+}
+
+void SecondaryDockWindow::CancelHoverAndPress() {
+    ++m_inputEpoch;
+    m_inputSurface.passive = {};
+    m_pressedIndex = -1;
+    m_pressedId = 0;
+    m_middlePressedId = m_rightPressedId = 0;
+    m_rightDown = false;
+    CancelFileDrag();
+    m_pressStaleSec = 0.0f;
+    if (m_inputHwnd && GetCapture() == m_inputHwnd) ReleaseCapture();
+    m_pointerInside = m_trackingLeave = m_wasInsideIcons = false;
+    m_revealState = {};
+    m_externalPreviewVisible = false;
+    if (m_lastReportedHoverToken != -1 && m_callbacks.onHoverSlotChanged) {
+        m_callbacks.onHoverSlotChanged(m_monitor, -1, 0, 0, 0, m_dpiScale);
+    }
+    m_lastReportedHoverToken = -1;
+    m_tooltip.HideImmediately();
+}
+
+void SecondaryDockWindow::CancelFileDrag() {
+    // Abort the negotiation itself, not just the visuals. A late DragOver/Drop
+    // from before a screen transition must not acquire a different target.
+    if (m_dropTarget) m_dropTarget->CancelDragSession();
+    m_pendingDrop = {};
+    if (m_extDropActive) {
+        m_extDropActive = false;
+        m_extDropStaleSec = 0.0f;
+        m_pointerInside = false;
+        m_forceLayoutPass = true;
+    }
+}
+
+void SecondaryDockWindow::SuspendDisplay(bool detached) {
+    // A failed move can leave a transparent input HWND on the old monitor.
+    // Geometry recovery and showing the pair are separate: WM_DPICHANGED may
+    // arrive first, or a screen capture may need to defer the actual show.
+    const bool wasAvailable = m_displayAvailable;
+    m_displayAvailable = false;
+    m_resumeDisplayPending = true;
+    if (wasAvailable) {
+        CancelHoverAndPress();
+        m_lastInputRectPx = {};
+        m_lastInputInsertAfter = nullptr;
+        if (m_inputHwnd) ShowWindow(m_inputHwnd, SW_HIDE);
+        if (m_renderHwnd) ShowWindow(m_renderHwnd, SW_HIDE);
+        if (m_callbacks.onWake) m_callbacks.onWake();
+    }
+    if (detached && m_appBarRegistered) UnregisterSecondaryAppBar();
 }
 
 void SecondaryDockWindow::UpdateMonitorGeometry() {
     if (!m_monitor || !m_renderHwnd) return;
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(m_monitor, &mi)) return;
+    if (!GetMonitorInfoW(m_monitor, &mi) || IsRectEmpty(&mi.rcMonitor)) {
+        SuspendDisplay(true);
+        return;
+    }
 
     UINT dpiX = 96, dpiY = 96;
     if (FAILED(GetDpiForMonitor(m_monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) || dpiX == 0) {
-        dpiX = 96;
+        dpiX = static_cast<UINT>(std::lround(96.0f * m_dpiScale));
     }
-    m_dpiScale = static_cast<float>(dpiX) / 96.0f;
+    const RECT previous{m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx};
+    const float nextScale = static_cast<float>(dpiX) / 96.0f;
+    if (m_displayAvailable && (nextScale != m_dpiScale || !EqualRect(&previous, &mi.rcMonitor))) {
+        CancelHoverAndPress();
+    }
+    m_dpiScale = nextScale;
 
     m_monLeftPx = mi.rcMonitor.left;
     m_monTopPx = mi.rcMonitor.top;
@@ -304,9 +383,21 @@ void SecondaryDockWindow::UpdateMonitorGeometry() {
 
     m_containerDipW = static_cast<float>(m_winWidthPx) / m_dpiScale;
     m_containerDipH = static_cast<float>(m_winHeightPx) / m_dpiScale;
-    SetWindowPos(m_renderHwnd, HWND_TOPMOST, m_winLeftPx, m_winTopPx, m_winWidthPx, m_winHeightPx,
-                 SWP_NOACTIVATE);
-    m_lastInputRectPx = {};
+    RECT current{};
+    const RECT desired{m_winLeftPx, m_winTopPx, m_winLeftPx + m_winWidthPx, m_winTopPx + m_winHeightPx};
+    if (!GetWindowRect(m_renderHwnd, &current) || !EqualRect(&current, &desired)) {
+        // Moving a per-monitor-aware HWND can synchronously deliver WM_DPICHANGED.
+        m_settingGeometry = true;
+        const BOOL moved = SetWindowPos(m_renderHwnd, nullptr, m_winLeftPx, m_winTopPx,
+                                        m_winWidthPx, m_winHeightPx, SWP_NOACTIVATE | SWP_NOZORDER);
+        m_settingGeometry = false;
+        if (!moved) {
+            SuspendDisplay(false);
+            return;
+        }
+        m_lastInputRectPx = {};
+    }
+    m_displayAvailable = true;
     m_forceLayoutPass = true;
     // 立即计算并提交首帧布局与副屏输入窗位置，确保即使主消息循环处于低功耗休眠态，副屏程序坞与点击热区也 100% 即刻可见可点！
     if (!m_slots.empty() && m_containerDipW > 32.0f && m_containerDipH > 32.0f) {
@@ -327,7 +418,7 @@ void SecondaryDockWindow::UpdateMonitorGeometry() {
 }
 
 void SecondaryDockWindow::RebuildPlate() {
-    if (!m_comp || !m_gfx) return;
+    if (!m_comp || !m_gfx || !m_displayAvailable) return;
     const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
     PlateMetrics pm;
     pm.vertical = DockLayout::IsVertical(ori);
@@ -342,7 +433,9 @@ void SecondaryDockWindow::RebuildPlate() {
     pm.tintStyle = m_config.dockTintStyle;
     pm.stylePreset = m_config.dockTheme;
     m_plate.Rebuild(pm, m_theme.WithGlassOpacity(m_config.glassOpacity));
-    m_effects.RebuildResources(m_dpiScale, m_theme);
+    const Theme effSecTheme =
+        m_theme.ResolveDockStyle(m_config.dockTheme, m_config.dockTintStyle, m_config.glassOpacity);
+    m_effects.RebuildResources(m_dpiScale, effSecTheme);
     m_effects.SetIndicatorStyle(m_config.indicatorStyle);
     m_tooltip.RebuildResources(m_dpiScale, m_theme, m_plate.HostBackdrop(), m_plate.BackdropSupported());
     m_forceLayoutPass = true;
@@ -377,35 +470,96 @@ void SecondaryDockWindow::UpdateConfigAndTheme(const DockConfig& config, const T
         }
     }
     RegisterSecondaryAppBar();
+    // Item 18：配置变更（如开启/关闭自动隐藏、智能避让、最大化隐藏）后立即重算副屏遮挡与隐藏状态并唤醒帧钟
+    CheckOcclusion(false, m_tempTaskbarVisible,
+                   m_monitor ? workarea_logic::FindActiveScreenshotOverlayWindow(m_monitor) : nullptr);
+    if (m_callbacks.onWake) m_callbacks.onWake();
 }
 
 void SecondaryDockWindow::RegisterSecondaryAppBar() {
-    if (!m_renderHwnd || !m_monitor || m_inAppBarUpdate) return;
+    if (m_inAppBarUpdate) {
+        m_pendingAppBarUpdate = true;
+        return;
+    }
+    if (!m_renderHwnd || !m_monitor || !m_displayAvailable) return;
     const bool effDockHideMax = dock_hide_logic::EffectiveDockHideOnMaximized(
         m_config.hideOnMaximized, m_config.dockHideOnMaximized);
     const bool wantReserve =
         ((m_config.taskbarMode == L"appbar") || m_config.dockReserveWorkArea) && !m_config.alwaysAutoHide &&
-        !effDockHideMax && !m_fullscreenActive && !m_appBarFullscreenPaused;
+        !m_config.smartHide && !effDockHideMax;
     if (!wantReserve) {
         UnregisterSecondaryAppBar();
         return;
     }
+    // A display mode change while gaming must not remove/re-add the AppBar
+    // and cause maximized windows or desktop icons to shuffle.
+    m_pendingAppBarUpdate = true;
+    if (m_fullscreenActive || m_appBarFullscreenPaused) return;
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(m_monitor, &mi)) return;
+    // LOCAL-315: Explorer owns registrations. A restart can be dispatched
+    // inside any SHAppBarMessage; never commit the previous shell's result.
+    const auto shell = AppBarExplorer::Current();
+    if (!shell.Ready()) return;
+    if ((m_appBarRegistered || m_recoverDuplicate) &&
+        (m_appBarExplorer != shell || m_appBarOwner != m_renderHwnd)) {
+        m_appBarRegistered = false;
+        m_appBarExplorer = {};
+        m_appBarOwner = nullptr;
+        m_recoverDuplicate = false;
+        m_lastAppBarRect = {};
+    }
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(m_monitor, &mi) || IsRectEmpty(&mi.rcMonitor)) return;
 
     m_inAppBarUpdate = true;
+    m_pendingAppBarUpdate = false;
+    struct FinishUpdate {
+        bool& active;
+        bool& retry;
+        bool completed = false;
+        ~FinishUpdate() { active = false; if (!completed) retry = true; }
+    } update{m_inAppBarUpdate, m_pendingAppBarUpdate};
+    const auto epoch = m_appBarEpoch;
+    const HWND owner = m_renderHwnd;
+    const auto ready = [&] {
+        return epoch == m_appBarEpoch && owner == m_renderHwnd && !m_pendingAppBarUpdate &&
+               m_displayAvailable && !m_fullscreenActive && !m_appBarFullscreenPaused && shell.Ready();
+    };
     APPBARDATA abd{};
     abd.cbSize = sizeof(abd);
     abd.hWnd = m_renderHwnd;
     abd.uCallbackMessage = kSecAppBarMsg;
     if (!m_appBarRegistered) {
+        if (!ready()) return;
         if (!SHAppBarMessage(ABM_NEW, &abd)) {
-            m_inAppBarUpdate = false;
+            // A late TaskbarCreated can invalidate a just-established registration.
+            // Never assume NEW failed because of duplication. A single cleanup
+            // attempt requires proof of our own prior NEW in this same shell.
+            if (m_recoverDuplicate && m_appBarOwner == owner && m_appBarExplorer == shell && ready()) {
+                m_recoverDuplicate = false;
+                APPBARDATA stale{};
+                stale.cbSize = sizeof(stale);
+                stale.hWnd = owner;
+                if (!SHAppBarMessage(ABM_REMOVE, &stale) || !ready()) return;
+                m_appBarOwner = nullptr;
+                m_appBarExplorer = {};
+            }
+            return;  // normal idle check retries NEW
+        }
+        if (owner != m_renderHwnd) return;
+        if (epoch != m_appBarEpoch) {
+            // A delayed TaskbarCreated can reenter the very first successful
+            // NEW. Keep only its receipt: on the next pass both HWND and
+            // Explorer identity must still match before duplicate repair.
+            m_recoverDuplicate = true;
+            m_appBarExplorer = shell;
+            m_appBarOwner = owner;
             return;
         }
+        m_recoverDuplicate = false;
         m_appBarRegistered = true;
+        m_appBarExplorer = shell;
+        m_appBarOwner = owner;
     }
 
     const int reservePx = static_cast<int>(
@@ -427,33 +581,63 @@ void SecondaryDockWindow::RegisterSecondaryAppBar() {
         rc.left = rc.right - reservePx;
     }
     abd.rc = rc;
-    if (!EqualRect(&abd.rc, &m_lastAppBarRect)) {
-        SHAppBarMessage(ABM_QUERYPOS, &abd);
-        if (abd.uEdge == ABE_BOTTOM) abd.rc.top = abd.rc.bottom - reservePx;
-        else if (abd.uEdge == ABE_TOP) abd.rc.bottom = abd.rc.top + reservePx;
-        else if (abd.uEdge == ABE_LEFT) abd.rc.right = abd.rc.left + reservePx;
-        else abd.rc.left = abd.rc.right - reservePx;
-        SHAppBarMessage(ABM_SETPOS, &abd);
-        m_lastAppBarRect = abd.rc;
+    if (!ready() || !SHAppBarMessage(ABM_QUERYPOS, &abd) || !ready()) return;
+    if (abd.uEdge == ABE_BOTTOM) abd.rc.top = abd.rc.bottom - reservePx;
+    else if (abd.uEdge == ABE_TOP) abd.rc.bottom = abd.rc.top + reservePx;
+    else if (abd.uEdge == ABE_LEFT) abd.rc.right = abd.rc.left + reservePx;
+    else abd.rc.left = abd.rc.right - reservePx;
+    // Compare like with like: the Shell can offset the proposed edge around another AppBar.
+    const RECT adjusted = abd.rc;
+    if (!EqualRect(&adjusted, &m_lastAppBarRect)) {
+        if (!SHAppBarMessage(ABM_SETPOS, &abd) || !ready()) return;
+        m_lastAppBarRect = adjusted;
         TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
     }
-    m_inAppBarUpdate = false;
+    update.completed = true;
 }
 
 void SecondaryDockWindow::UnregisterSecondaryAppBar() {
-    if (!m_appBarRegistered || !m_renderHwnd) return;
-    APPBARDATA abd{};
-    abd.cbSize = sizeof(abd);
-    abd.hWnd = m_renderHwnd;
-    SHAppBarMessage(ABM_REMOVE, &abd);
+    if (m_inAppBarUpdate) {
+        m_pendingAppBarUpdate = true;
+        return;
+    }
+    m_pendingAppBarUpdate = false;
+    if ((!m_appBarRegistered && !m_recoverDuplicate) || !m_renderHwnd) return;
+    const auto shell = AppBarExplorer::Current();
+    if (!shell.Ready()) {
+        // Keep an unacknowledged removal retryable for the next normal occlusion check.
+        m_pendingAppBarUpdate = true;
+        return;
+    }
+
+    m_inAppBarUpdate = true;
+    struct Reset { bool& active; ~Reset() { active = false; } } reset{m_inAppBarUpdate};
+    const bool owned = (m_appBarExplorer == shell && m_appBarOwner == m_renderHwnd);
+    if (owned) {
+        const auto epoch = m_appBarEpoch;
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = m_renderHwnd;
+        if (!SHAppBarMessage(ABM_REMOVE, &abd) || epoch != m_appBarEpoch || m_appBarOwner != m_renderHwnd) {
+            m_pendingAppBarUpdate = true;
+            return;
+        }
+    }
     m_appBarRegistered = false;
+    m_appBarExplorer = {};
+    m_appBarOwner = nullptr;
+    m_recoverDuplicate = false;
     m_lastAppBarRect = {};
+    if (owned && m_monitor && m_displayAvailable && shell.Ready()) {
+        TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+    }
 }
 
 void SecondaryDockWindow::SyncSlots(const std::vector<SecondaryDockSlotView>& slots) {
     if (!m_comp || !m_itemsLayer || !m_reflectionsLayer) return;
     auto compositor = m_comp->GetCompositor();
 
+    const bool firstLayout = m_slots.empty() && !slots.empty();
     const bool countChanged = (m_slots.size() != slots.size());
     bool kindMismatch = countChanged;
     if (!kindMismatch) {
@@ -503,9 +687,21 @@ void SecondaryDockWindow::SyncSlots(const std::vector<SecondaryDockSlotView>& sl
         }
     }
 
+    if (slots.empty()) {
+        // A disappearing last item must clear the hover and old hit area even without another Step.
+        m_layout = {};
+        CancelHoverAndPress();
+        m_lastInputRectPx = {};
+        if (m_inputHwnd && IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
+        if (m_renderHwnd && IsWindowVisible(m_renderHwnd)) ShowWindow(m_renderHwnd, SW_HIDE);
+        return;
+    }
+
     for (size_t i = 0; i < slots.size(); ++i) {
         auto& dst = m_slots[i];
         const auto& src = slots[i];
+        dst.sourceToken = src.sourceToken;
+        dst.activationId = src.activationId;
         dst.name = src.name;
         dst.running = src.running;
         dst.needsAttention = src.needsAttention;
@@ -549,12 +745,50 @@ void SecondaryDockWindow::SyncSlots(const std::vector<SecondaryDockSlotView>& sl
         m_layout = DockLayout::Compute(m_stepInputs, m_containerDipW, m_containerDipH, m_config);
         ApplyLayout(m_layout);
         SyncInputBounds(m_layout);
+        if (firstLayout && m_displayAvailable && !m_resumeDisplayPending && m_renderHwnd) {
+            ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
+        }
     }
-    if (m_callbacks.onWake) m_callbacks.onWake();
+    if (m_renderHwnd && m_callbacks.onWake) m_callbacks.onWake();
 }
 
-void SecondaryDockWindow::CheckOcclusion(bool globalGameMode) {
-    if (!m_monitor) return;
+void SecondaryDockWindow::CheckOcclusion(bool globalGameMode, bool tempTaskbarVisible, HWND screenshotOverlay) {
+    if (!m_monitor || m_slots.empty()) return;
+    MONITORINFO live{};
+    live.cbSize = sizeof(live);
+    if (!GetMonitorInfoW(m_monitor, &live) || IsRectEmpty(&live.rcMonitor)) {
+        SuspendDisplay(true);
+        return;
+    }
+    const RECT oldMonitor{m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx};
+    UINT liveDpiX = 0, liveDpiY = 0;
+    const bool dpiChanged = SUCCEEDED(GetDpiForMonitor(m_monitor, MDT_EFFECTIVE_DPI, &liveDpiX, &liveDpiY)) &&
+                            liveDpiX > 0 && std::fabs(static_cast<float>(liveDpiX) / 96.0f - m_dpiScale) > 0.01f;
+    const bool restored = !m_displayAvailable;
+    if (restored || dpiChanged || !EqualRect(&oldMonitor, &live.rcMonitor)) {
+        UpdateMonitorGeometry();
+        if (!m_displayAvailable) return;
+        RebuildPlate();
+        if (m_appBarRegistered) RegisterSecondaryAppBar();
+    }
+    const bool screenshotNow = screenshotOverlay && IsWindow(screenshotOverlay);
+    const HWND overlay = screenshotNow ? screenshotOverlay : nullptr;
+    if (tempTaskbarVisible != m_tempTaskbarVisible || overlay != m_screenshotOverlayHwnd) {
+        m_tempTaskbarVisible = tempTaskbarVisible;
+        m_screenshotPassThrough = screenshotNow;
+        m_screenshotOverlayHwnd = overlay;
+        if (screenshotNow) CancelHoverAndPress();
+        SyncInputBounds(m_layout);
+        if (m_callbacks.onWake) m_callbacks.onWake();
+    } else if (tempTaskbarVisible) {
+        // Also refresh clipping if Explorer moved/recreated the tray without changing the mode.
+        SyncInputBounds(m_layout);
+    }
+    if (screenshotNow) {
+        dock_display::RepairDockLayer(m_renderHwnd, overlay, true);
+        dock_display::RepairDockLayer(m_inputHwnd, overlay, true);
+        return;
+    }
     const int plateThick =
         static_cast<int>(std::ceil((m_config.iconSize + m_config.paddingY * 2.0f) * m_dpiScale));
     const int margin = static_cast<int>(std::ceil(m_config.bottomMargin * m_dpiScale));
@@ -593,93 +827,143 @@ void SecondaryDockWindow::CheckOcclusion(bool globalGameMode) {
         m_config.hideOnMaximized, m_config.dockHideOnMaximized);
     const OcclusionState st =
         FullscreenDetector::Detect(m_monitor, dockRect, m_config.smartHide, effDockHideMax);
-    const bool effFull = st.fullscreen || (globalGameMode && st.gameMode);
-    // Item 4：仅在全屏游戏模式下禁用副屏 Dock 边缘唤出；普通全屏应用仍允许底边唤出切换应用或退出全屏
-    const bool suppressEdge = (globalGameMode && st.gameMode);
+    const bool effFull = st.fullscreen || ((m_config.gameModeAutoDetect || globalGameMode) && st.gameMode);
+    // The primary monitor alone cannot tell us whether a game owns this display.
+    const bool suppressEdge = (m_config.gameModeAutoDetect || globalGameMode) && st.gameMode;
     const bool wantHide = dock_hide_logic::ShouldHideDockForState(
         m_config.alwaysAutoHide, m_config.hideOnFullscreen, effDockHideMax, m_config.smartHide,
-        globalGameMode, effFull, st.hasMaximized, st.occluded);
+        suppressEdge, effFull, st.hasMaximized, st.occluded);
 
-    if (suppressEdge != m_fullscreenActive) {
+    if (suppressEdge != m_fullscreenActive || restored || m_resumeDisplayPending) {
+        m_resumeDisplayPending = false;
         m_fullscreenActive = suppressEdge;
+        m_lastInputRectPx = {};
         if (m_fullscreenActive) {
-            // UX-03：进出全屏/游戏模式仅隐藏副屏输入与渲染窗，严禁注销/重建副屏 AppBar 触发桌面图标重排！
-            m_revealState = {};
-            m_pointerInside = false;
-            if (m_inputHwnd) ShowWindow(m_inputHwnd, SW_HIDE);
-        } else {
-            if (m_inputHwnd) {
-                SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                m_lastInputRectPx = {};
-                m_forceLayoutPass = true;
-            }
-            if (m_callbacks.onWake) m_callbacks.onWake();
+            CancelHoverAndPress();
+            if (m_inputHwnd && IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
         }
+        m_forceLayoutPass = true;
+        if (m_callbacks.onWake) m_callbacks.onWake();
+    }
+    // A failed input move must be retryable even while the renderer is idle.
+    const RECT render{m_winLeftPx, m_winTopPx, m_winLeftPx + m_winWidthPx, m_winTopPx + m_winHeightPx};
+    if (m_inputHwnd && !m_fullscreenActive && !m_inputSuspended &&
+        (!m_inputSurface.Healthy(m_inputHwnd, m_lastInputRectPx, m_screenshotPassThrough || m_inputSurface.shape.collapsed) ||
+         !dock_display::MatchesPlacement(m_renderHwnd, render))) {
+        SyncInputBounds(m_layout);
     }
     const bool wantReserveBase =
         ((m_config.taskbarMode == L"appbar") || m_config.dockReserveWorkArea) && !m_config.alwaysAutoHide &&
-        !effDockHideMax;
-    if (!effFull && !m_appBarRegistered && wantReserveBase && !m_fullscreenActive) {
-        m_appBarFullscreenPaused = false;
+        !m_config.smartHide && !effDockHideMax;
+    const bool resumeBar = m_appBarFullscreenPaused && !effFull;
+    m_appBarFullscreenPaused = effFull;
+    if (!effFull && wantReserveBase &&
+        (resumeBar || !m_appBarRegistered || m_pendingAppBarUpdate || m_appBarOwner != m_renderHwnd ||
+         m_appBarExplorer != AppBarExplorer::Current())) {
         RegisterSecondaryAppBar();
+    } else if (!wantReserveBase && (m_appBarRegistered || m_pendingAppBarUpdate)) {
+        UnregisterSecondaryAppBar();
     }
     if (m_fullscreenActive) {
         m_revealState = {};
         m_pointerInside = false;
     }
+
+    const dock_hide_logic::DockScreenMetrics sm{
+        ori, m_dpiScale, m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx, m_winLeftPx, m_winTopPx};
+    POINT curPt{};
+    const bool hasCur = (GetCursorPos(&curPt) != FALSE);
+
+    // Item 18 核心修复 ①：帧钟休眠期间若鼠标跨屏移走漏发 WM_MOUSELEAVE，先在 220ms 巡检清理残留 m_pointerInside！
+    if (m_pointerInside && hasCur) {
+        const float cDipX = static_cast<float>(curPt.x - m_winLeftPx) / m_dpiScale;
+        const float cDipY = static_cast<float>(curPt.y - m_winTopPx) / m_dpiScale;
+        const bool inHoverZone =
+            (m_layout.interactiveRight > m_layout.interactiveLeft) &&
+            cDipX >= m_layout.interactiveLeft - 20.0f && cDipX <= m_layout.interactiveRight + 20.0f &&
+            cDipY >= m_layout.interactiveTop - 20.0f && cDipY <= m_layout.interactiveBottom + 20.0f;
+        const bool atEdge = dock_hide_logic::IsPointAtDockWakeEdge(curPt, sm);
+        if ((!dock_display::Contains(live.rcMonitor, curPt) || (!inHoverZone && !atEdge)) &&
+            (!m_inputHwnd || GetCapture() != m_inputHwnd)) {
+            m_pointerInside = false;
+            m_trackingLeave = false;
+            m_revealState.revealPending = false;
+            m_revealState.revealHoldSec = 0.0f;
+            if (m_callbacks.onWake) m_callbacks.onWake();
+        }
+    }
+
     // 副屏隐藏态 GetCursorPos 触边唤醒兜底（免受任何 Z-Order / 透明输入窗丢失影响）
-    if (wantHide && !m_fullscreenActive && !m_revealState.revealActive && m_hideProgress.value > 0.50f) {
-        POINT curPt{};
-        if (GetCursorPos(&curPt)) {
-            const dock_hide_logic::DockScreenMetrics sm{
-                ori, m_dpiScale, m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx, m_winLeftPx, m_winTopPx};
-            if (dock_hide_logic::IsPointAtDockWakeEdge(curPt, sm)) {
-                m_pointerDipX = static_cast<float>(curPt.x - m_winLeftPx) / m_dpiScale;
-                m_pointerDipY = static_cast<float>(curPt.y - m_winTopPx) / m_dpiScale;
-                m_pointerInside = true;
-                m_revealState.revealPending = true;
-                if (m_renderHwnd) {
-                    SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                }
-                if (m_inputHwnd) {
-                    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                }
-                if (m_callbacks.onWake) m_callbacks.onWake();
-            }
-        }
+    bool edgeRaised = false;
+    if (wantHide && !m_fullscreenActive && !m_tempTaskbarVisible && !m_revealState.revealActive &&
+        m_hideProgress.value > 0.50f && hasCur && dock_hide_logic::IsPointAtDockWakeEdge(curPt, sm)) {
+        m_pointerDipX = static_cast<float>(curPt.x - m_winLeftPx) / m_dpiScale;
+        m_pointerDipY = static_cast<float>(curPt.y - m_winTopPx) / m_dpiScale;
+        m_pointerInside = true;
+        edgeRaised = !m_revealState.revealPending;
+        m_revealState.revealPending = true;
+        if (m_callbacks.onWake) m_callbacks.onWake();
     }
-    // 副屏 Z 序自愈：防止 Windows 副屏原生任务栏 (Shell_SecondaryTrayWnd) 在焦点切换后压到副屏程序坞上方导致看不见或点不到！
-    if (!m_fullscreenActive && m_renderHwnd && m_hideProgress.value < 0.95f) {
-        bool buriedBySecondaryTray = false;
-        for (HWND prev = GetWindow(m_renderHwnd, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
-            if (!IsWindowVisible(prev)) continue;
-            wchar_t cls[64]{};
-            if (GetClassNameW(prev, cls, ARRAYSIZE(cls)) > 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-                buriedBySecondaryTray = true;
-                break;
-            }
-        }
-        if (buriedBySecondaryTray || !IsWindowVisible(m_renderHwnd)) {
-            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if (m_inputHwnd) {
-                SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-        }
+
+    // #516: repair only a real local inversion, not every unrelated tray refresh.
+    if (!m_fullscreenActive && !m_inputSuspended && m_renderHwnd && !IsRectEmpty(&m_lastInputRectPx) &&
+        (edgeRaised || m_hideProgress.value < 0.95f)) {
+        const HWND tray = dock_display::TrayOnDockMonitor(m_monitor);
+        dock_display::RepairDockLayer(m_renderHwnd, tray, m_tempTaskbarVisible, edgeRaised);
+        dock_display::RepairDockLayer(m_inputHwnd, tray, m_tempTaskbarVisible, edgeRaised);
+        if (!dock_display::PairedZ(m_inputHwnd, m_renderHwnd)) SyncInputBounds(m_layout);
     }
+
+    const bool inComfortNow =
+        m_pointerInside || (hasCur && dock_hide_logic::IsPointInDockComfortZone(curPt, m_layout, sm));
+
     if (wantHide != m_occludedHide) {
         m_occludedHide = wantHide;
-        if (!wantHide) m_revealState = {};
+        if (!wantHide) {
+            m_revealState = {};
+        } else if (!inComfortNow) {
+            m_pointerInside = false;
+            m_revealState = {};
+        }
+        if (m_callbacks.onWake) m_callbacks.onWake();
+    } else if (m_occludedHide && !m_extDropActive &&
+               (m_revealState.revealActive || m_hideProgress.value < 0.98f) && !inComfortNow) {
+        // Item 18 核心修复 ②：副屏隐藏态自愈唤醒——当鼠标离开外接显示器舒适区但副屏 Dock 仍未收起时，主动唤醒帧钟执行平滑隐藏！
         if (m_callbacks.onWake) m_callbacks.onWake();
     }
 }
 
-bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
-    if (!m_renderHwnd || m_slots.empty()) return false;
+void SecondaryDockWindow::PollEdgeReveal() {
+    if (!AllowsHoverPopup() || m_tempTaskbarVisible) return;
+    if (!m_occludedHide) return;
+    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
+    const dock_hide_logic::DockScreenMetrics sm{
+        ori, m_dpiScale, m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx, m_winLeftPx, m_winTopPx};
+    POINT curPt{};
+    if (!GetCursorPos(&curPt)) return;
+
+    if (NeedsEdgePoll()) {
+        if (dock_hide_logic::IsPointAtDockWakeEdge(curPt, sm)) {
+            if (!m_revealState.revealPending && !IsRectEmpty(&m_lastInputRectPx)) {
+                dock_display::RepairDockLayer(m_renderHwnd, nullptr, false, true);
+                dock_display::RepairDockLayer(m_inputHwnd, nullptr, false, true);
+            }
+            m_pointerDipX = static_cast<float>(curPt.x - m_winLeftPx) / m_dpiScale;
+            m_pointerDipY = static_cast<float>(curPt.y - m_winTopPx) / m_dpiScale;
+            m_pointerInside = true;
+            m_revealState.revealPending = true;
+            if (m_callbacks.onWake) m_callbacks.onWake();
+        }
+    } else if (m_revealState.revealActive || m_hideProgress.value < 0.98f) {
+        if (!m_pointerInside && !dock_hide_logic::IsPointInDockComfortZone(curPt, m_layout, sm) &&
+            !m_extDropActive) {
+            if (m_callbacks.onWake) m_callbacks.onWake();
+        }
+    }
+}
+
+bool SecondaryDockWindow::Step(float dt, bool blockingPopup) {
+    if (m_inputSuspended || !m_renderHwnd || !m_displayAvailable || m_slots.empty()) return false;
     bool anim = false;
 
     const int primaryVk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
@@ -690,6 +974,7 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
         // 严禁在首帧用瞬时 GetAsyncKeyState 抢先清零 m_pressedIndex 吞掉队列中的 WM_LBUTTONUP！
         if (!hasCapture && m_pressStaleSec >= 0.25f) {
             m_pressedIndex = -1;
+            m_pressedId = 0;
             m_pressStaleSec = 0.0f;
             m_forceLayoutPass = true;
         }
@@ -702,12 +987,7 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
                                   ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
         if (!anyMouseDown) {
             m_extDropStaleSec += dt;
-            if (m_extDropStaleSec >= 0.30f) {
-                m_extDropActive = false;
-                m_pointerInside = false;
-                m_extDropStaleSec = 0.0f;
-                m_forceLayoutPass = true;
-            }
+            if (m_extDropStaleSec >= 0.30f) CancelFileDrag();
         } else {
             m_extDropStaleSec = 0.0f;
         }
@@ -723,6 +1003,14 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
     // 副屏实时光标离场兜底：彻底防止 WM_MOUSELEAVE 漏发导致副屏 Dock 图标持续保持放大态
     POINT liveCurPt{};
     const bool hasLiveCur = (GetCursorPos(&liveCurPt) != FALSE);
+    // A hidden future icon is not a continuation of an edge contact.
+    // Cancel if the cursor moved inward before the configured dwell elapsed.
+    if (m_revealState.revealPending && m_inputSurface.shape.collapsed &&
+        (!hasLiveCur || !dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, sm))) {
+        m_revealState.revealPending = false;
+        m_revealState.revealHoldSec = 0.0f;
+        m_pointerInside = false;
+    }
     if (hasLiveCur && m_pointerInside) {
         const float liveDipX = static_cast<float>(liveCurPt.x - m_winLeftPx) / m_dpiScale;
         const float liveDipY = static_cast<float>(liveCurPt.y - m_winTopPx) / m_dpiScale;
@@ -735,9 +1023,10 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
             liveDipX >= m_layout.interactiveLeft - 20.0f && liveDipX <= m_layout.interactiveRight + 20.0f &&
             liveDipY >= m_layout.interactiveTop - 20.0f && liveDipY <= m_layout.interactiveBottom + 20.0f;
         const bool atWakeEdge =
-            m_occludedHide && m_revealState.revealPending &&
+            m_occludedHide && (m_revealState.revealPending || m_revealState.revealActive) &&
             dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, sm);
-        if (!inInputHwnd && !inHoverZone && !atWakeEdge) {
+        const RECT monitorBounds{m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx};
+        if (!dock_display::Contains(monitorBounds, liveCurPt) || (!inInputHwnd && !inHoverZone && !atWakeEdge)) {
             m_pointerInside = false;
             m_trackingLeave = false;
             m_revealState.revealPending = false;
@@ -750,17 +1039,21 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
     }
 
     bool inComfort = m_pointerInside;
-    if (m_occludedHide && (m_revealState.revealActive || m_hideProgress.value < 0.85f) && hasLiveCur) {
-        if (dock_hide_logic::IsPointInDockComfortZone(liveCurPt, m_layout, sm)) {
+    if (m_occludedHide && hasLiveCur &&
+        (m_revealState.revealActive || (!m_inputSurface.shape.collapsed && m_hideProgress.value < 0.85f))) {
+        if (dock_hide_logic::IsPointInDockComfortZone(liveCurPt, m_layout, sm) ||
+            (m_revealState.revealActive && dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, sm))) {
             inComfort = true;
         }
     }
 
+    const bool popupLock = !m_fullscreenActive && (blockingPopup || m_externalPreviewVisible);
     anim |= dock_hide_logic::StepDockRevealTimers(
         m_revealState, dt, m_occludedHide, std::max(0.0f, m_config.hideRevealDelayMs * 0.001f),
-        inComfort, anyPopupVisible, m_hideProgress.value);
+        inComfort, popupLock, m_hideProgress.value);
 
-    const bool keepVisible = !m_occludedHide || m_revealState.revealActive || anyPopupVisible || m_extDropActive;
+    const bool keepVisible = !m_fullscreenActive &&
+                             (!m_occludedHide || m_revealState.revealActive || popupLock || m_extDropActive);
     m_hideProgress.target = keepVisible ? 0.0f : 1.0f;
     anim |= m_hideProgress.Step(dt, SpringParams::FromResponse(0.24f, 0.90f), 0.002f);
 
@@ -782,13 +1075,17 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
         m_stepCenters = DockLayout::ComputeRestCenters(m_stepKinds, m_config, m_stepCustomWidths);
     }
 
-    const bool dockVisibleForHover = m_hideProgress.value < 0.25f;
+    const bool dockVisibleForHover = AllowsHoverPopup() && m_hideProgress.value < 0.25f;
+    const float topInnerPad = (ori == DockOrientation::Bottom) ? 4.0f : 10.0f;
+    const float botInnerPad = (ori == DockOrientation::Top) ? 4.0f : 10.0f;
+    const float leftInnerPad = (ori == DockOrientation::Right) ? 4.0f : 10.0f;
+    const float rightInnerPad = (ori == DockOrientation::Left) ? 4.0f : 10.0f;
     const bool insideIcons =
-        dockVisibleForHover && !anyPopupVisible && m_pointerInside &&
-        m_pointerDipY >= m_layout.interactiveTop - 16.0f &&
-        m_pointerDipY <= m_layout.interactiveBottom + 16.0f &&
-        m_pointerDipX >= m_layout.interactiveLeft - 16.0f &&
-        m_pointerDipX <= m_layout.interactiveRight + 16.0f;
+        dockVisibleForHover && !blockingPopup && m_pointerInside &&
+        m_pointerDipY >= m_layout.interactiveTop - topInnerPad &&
+        m_pointerDipY <= m_layout.interactiveBottom + botInnerPad &&
+        m_pointerDipX >= m_layout.interactiveLeft - leftInnerPad &&
+        m_pointerDipX <= m_layout.interactiveRight + rightInnerPad;
 
     const float pointerAxis = (vertical ? m_pointerDipY : m_pointerDipX) - halfAxis;
     auto targets = DockLayout::ComputeTargetScales(m_stepKinds, m_stepCenters, pointerAxis, insideIcons, m_config);
@@ -822,17 +1119,43 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
     if (anim || m_forceLayoutPass || insideIcons || m_wasInsideIcons || m_layout.items.size() != n) {
         m_layout = DockLayout::Compute(m_stepInputs, m_containerDipW, m_containerDipH, m_config);
         ApplyLayout(m_layout);
-        SyncInputBounds(m_layout);
+        // Item 1 致命时序修复：先更新 m_forceLayoutPass 再同步输入窗，杜绝膨胀热区永久滞留
         m_forceLayoutPass = anim;
         m_wasInsideIcons = insideIcons;
+        SyncInputBounds(m_layout);
+        if (!m_renderHwnd || !m_displayAvailable) return false;
     }
 
     int hoverIdx = -1;
-    if (insideIcons) hoverIdx = DockLayout::HitTest(m_layout, m_pointerDipX, m_pointerDipY);
+    if (insideIcons && !m_extDropActive) hoverIdx = DockLayout::HitTest(m_layout, m_pointerDipX, m_pointerDipY);
+
+    // Item 8(a): 上报副屏 Dock 图标悬停状态与屏幕锚点，驱动共享 DockPreviewWindow 在副屏显示实时窗口预览！
+    const int hoverToken =
+        (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_slots.size()) ? m_slots[hoverIdx].sourceToken : -1;
+    if (m_callbacks.onHoverSlotChanged) {
+        if (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_layout.items.size()) {
+            const int sideMode = (ori == DockOrientation::Top) ? 1
+                               : (ori == DockOrientation::Left) ? 2
+                               : (ori == DockOrientation::Right) ? 3 : 0;
+            const auto& lay = m_layout.items[hoverIdx];
+            const float axDip = (ori == DockOrientation::Left) ? (lay.x + lay.width)
+                              : (ori == DockOrientation::Right) ? lay.x : lay.centerX;
+            const float ayDip = (ori == DockOrientation::Top) ? (lay.y + lay.height)
+                              : (ori == DockOrientation::Bottom) ? lay.y : lay.centerY;
+            const int anchorX = m_winLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
+            const int anchorY = m_winTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+            m_lastReportedHoverToken = hoverToken;
+            m_callbacks.onHoverSlotChanged(m_monitor, hoverToken, anchorX, anchorY, sideMode, m_dpiScale);
+        } else if (m_lastReportedHoverToken != -1) {
+            m_lastReportedHoverToken = -1;
+            m_callbacks.onHoverSlotChanged(m_monitor, -1, 0, 0, 0, m_dpiScale);
+        }
+    }
+
     const bool isMusicHover =
         (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_slots.size() && m_slots[hoverIdx].kind == DockSlotKind::Music);
     const bool isTopDock = (ori == DockOrientation::Top);
-    if (m_config.enableTooltip && hoverIdx >= 0 && !isMusicHover &&
+    if (m_config.enableTooltip && !m_externalPreviewVisible && hoverIdx >= 0 && !isMusicHover &&
         static_cast<size_t>(hoverIdx) < m_slots.size() && static_cast<size_t>(hoverIdx) < m_layout.items.size()) {
         const auto& lay = m_layout.items[hoverIdx];
         const float anchorDipY = isTopDock ? (lay.y + lay.height) : lay.y;
@@ -846,16 +1169,56 @@ bool SecondaryDockWindow::Step(float dt, bool anyPopupVisible) {
     return anim;
 }
 
+void SecondaryDockWindow::SetExternalPreviewVisible(bool vis) {
+    if (m_externalPreviewVisible != vis) {
+        m_externalPreviewVisible = vis;
+        if (vis) {
+            m_tooltip.HideImmediately();
+        }
+    }
+}
+
+bool SecondaryDockWindow::IsPointInInteractiveZone(POINT screenPt) const {
+    if (!AllowsClick()) return false;
+    if (!dock_display::Contains({m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx}, screenPt)) return false;
+    if (m_layout.interactiveRight <= m_layout.interactiveLeft) return false;
+    const float dipX = static_cast<float>(screenPt.x - m_winLeftPx) / m_dpiScale;
+    const float dipY = static_cast<float>(screenPt.y - m_winTopPx) / m_dpiScale;
+    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
+    return dipX >= m_layout.interactiveLeft - ((ori == DockOrientation::Right) ? 4.0f : 10.0f) &&
+           dipX <= m_layout.interactiveRight + ((ori == DockOrientation::Left) ? 4.0f : 10.0f) &&
+           dipY >= m_layout.interactiveTop - ((ori == DockOrientation::Bottom) ? 4.0f : 10.0f) &&
+           dipY <= m_layout.interactiveBottom + ((ori == DockOrientation::Top) ? 4.0f : 10.0f);
+}
+
+bool SecondaryDockWindow::GetSlotScreenCenterByToken(int sourceToken, int& outX, int& outY) const {
+    if (sourceToken == -1) return false;
+    for (size_t i = 0; i < m_slots.size() && i < m_layout.items.size(); ++i) {
+        if (m_slots[i].sourceToken == sourceToken) {
+            outX = m_winLeftPx + static_cast<int>(std::lround(m_layout.items[i].centerX * m_dpiScale));
+            outY = m_winTopPx + static_cast<int>(std::lround(m_layout.items[i].centerY * m_dpiScale));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SecondaryDockWindow::GetPlateScreenCenter(int& outX, int& outY) const {
+    if (!m_renderHwnd || m_layout.plateWidth <= 0.0f) return false;
+    outX = m_winLeftPx + static_cast<int>(std::lround((m_layout.plateX + m_layout.plateWidth * 0.5f) * m_dpiScale));
+    outY = m_winTopPx + static_cast<int>(std::lround((m_layout.plateY + m_layout.plateHeight * 0.5f) * m_dpiScale));
+    return true;
+}
+
 void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
-    m_dockStage.IsVisible(m_hideProgress.value < 0.995f);
-    m_plate.Root().IsVisible(m_config.dockTheme != L"minimal_float");
     const float hideDistPx =
         (m_config.iconSize + m_config.paddingY * 2.0f + m_config.bottomMargin + 22.0f) * m_dpiScale;
-    const float hideVal = m_hideProgress.value * hideDistPx;
-    if (layout.orientation == DockOrientation::Bottom) m_dockStage.Offset({0.0f, hideVal, 0.0f});
-    else if (layout.orientation == DockOrientation::Top) m_dockStage.Offset({0.0f, -hideVal, 0.0f});
-    else if (layout.orientation == DockOrientation::Left) m_dockStage.Offset({-hideVal, 0.0f, 0.0f});
-    else m_dockStage.Offset({hideVal, 0.0f, 0.0f});
+    const auto stage = dock_display::StageMotion::For(
+        layout.orientation, hideDistPx, m_hideProgress.value, m_fullscreenActive);
+    m_inputSurface.stage = stage;
+    m_dockStage.IsVisible(stage.visible);
+    m_plate.Root().IsVisible(m_config.dockTheme != L"minimal_float");
+    m_dockStage.Offset({stage.x, stage.y, 0.0f});
 
     const float pxLeft = std::round(layout.plateX * m_dpiScale);
     const float pxTop = std::round(layout.plateY * m_dpiScale);
@@ -872,6 +1235,13 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
         m_reflectionClipGeo.CornerRadius({clipRad, clipRad});
     }
 
+    const bool alignPixels =
+        m_hideProgress.value == 0.0f && !m_extDropActive &&
+        std::all_of(m_slots.begin(), m_slots.end(), [](const auto& slot) {
+            return slot.kind == DockSlotKind::Separator ||
+                   (slot.scale.value == 1.0f && slot.scale.IsSettled(0.0f));
+        });
+    m_inputSurface.aligned = alignPixels;
     const float indHalfWPx = 0.5f * m_effects.IndicatorWidthDip() * m_dpiScale;
     const float indHalfHPx = 0.5f * m_effects.IndicatorHeightDip() * m_dpiScale;
     const float badgeSzPx = m_effects.AttentionBadgeSizeDip() * m_dpiScale;
@@ -882,12 +1252,12 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
     for (size_t i = 0; i < m_slots.size() && i < layout.items.size(); ++i) {
         auto& s = m_slots[i];
         const auto& l = layout.items[i];
-        const float iconWPx = std::max(1.0f, l.width * m_dpiScale);
-        const float iconHPx = std::max(1.0f, l.height * m_dpiScale);
-        s.visual.Offset({l.x * m_dpiScale, l.y * m_dpiScale, 0.0f});
-        s.visual.Size({iconWPx, iconHPx});
+        const auto icon = dock_display::PlaceSprite(s.visual, l.x * m_dpiScale, l.y * m_dpiScale,
+                                                    l.width * m_dpiScale, l.height * m_dpiScale, alignPixels);
         if (s.kind == DockSlotKind::Separator) {
-            s.visual.Opacity(1.0f);
+            const float opacity = std::min(1.0f, std::min(l.width, l.height) * m_dpiScale /
+                                                      std::min(icon.w, icon.h));
+            s.visual.Opacity(opacity);
             continue;
         }
         s.visual.Opacity(s.pressDim.value);
@@ -898,12 +1268,12 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
         if (s.reflectionVisual) {
             if (showRefl && !isWideMusic && l.height > 4.0f) {
                 constexpr float kReflScaleY = 0.44f;
-                const float iconBottomPx = (l.y + l.height) * m_dpiScale;
+                const float iconBottomPx = alignPixels ? icon.y + icon.h : (l.y + l.height) * m_dpiScale;
                 s.reflectionVisual.IsVisible(true);
-                s.reflectionVisual.Size({iconWPx, iconHPx});
+                s.reflectionVisual.Size({icon.w, icon.h});
                 s.reflectionVisual.Scale({1.0f, -kReflScaleY, 1.0f});
                 s.reflectionVisual.Offset(
-                    {l.x * m_dpiScale, iconBottomPx + 1.5f * m_dpiScale + iconHPx * kReflScaleY, 0.0f});
+                    {icon.x, iconBottomPx + 1.5f * m_dpiScale + icon.h * kReflScaleY, 0.0f});
                 s.reflectionVisual.Opacity(mathx::Clamp(0.28f * s.pressDim.value, 0.0f, 0.45f));
             } else {
                 s.reflectionVisual.IsVisible(false);
@@ -912,10 +1282,10 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
         const bool showInd = !indHidden && !isWideMusic && (s.indicatorOpacity.value > 0.01f);
         s.indicatorVisual.IsVisible(showInd);
         if (showInd) {
-            s.indicatorVisual.Size({indHalfWPx * 2.0f, indHalfHPx * 2.0f});
             s.indicatorVisual.Opacity(mathx::Clamp(s.indicatorOpacity.value, 0.0f, 1.0f));
-            s.indicatorVisual.Offset(
-                {l.indicatorX * m_dpiScale - indHalfWPx, l.indicatorY * m_dpiScale - indHalfHPx, 0.0f});
+            dock_display::PlaceSprite(s.indicatorVisual, l.indicatorX * m_dpiScale - indHalfWPx,
+                                      l.indicatorY * m_dpiScale - indHalfHPx, indHalfWPx * 2.0f,
+                                      indHalfHPx * 2.0f, alignPixels);
         }
         if (s.badgeVisual) {
             const bool showBadge = (s.badgeOpacity.value > 0.01f);
@@ -926,16 +1296,17 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
                         mathx::Clamp(l.height / std::max(24.0f, m_config.iconSize), 0.78f, 1.42f);
                     const float bwPx = s.badgeWidthDip * magRatio * m_dpiScale;
                     const float bhPx = s.badgeHeightDip * magRatio * m_dpiScale;
-                    s.badgeVisual.Size({bwPx, bhPx});
                     s.badgeVisual.Opacity(mathx::Clamp(s.badgeOpacity.value, 0.0f, 1.0f));
                     const float rightEdgePx = (l.x + l.width) * m_dpiScale + bhPx * 0.16f;
                     const float topEdgePx = l.y * m_dpiScale - bhPx * 0.15f;
-                    s.badgeVisual.Offset({rightEdgePx - bwPx, topEdgePx, 0.0f});
+                    dock_display::PlaceSprite(s.badgeVisual, rightEdgePx - bwPx, topEdgePx,
+                                              bwPx, bhPx, alignPixels);
                 } else {
-                    s.badgeVisual.Size({badgeSzPx, badgeSzPx});
                     s.badgeVisual.Opacity(mathx::Clamp(s.badgeOpacity.value, 0.0f, 1.0f));
-                    s.badgeVisual.Offset({(l.x + l.width) * m_dpiScale - badgeSzPx * 0.68f,
-                                          l.y * m_dpiScale - badgeSzPx * 0.22f, 0.0f});
+                    dock_display::PlaceSprite(s.badgeVisual,
+                                              (l.x + l.width) * m_dpiScale - badgeSzPx * 0.68f,
+                                              l.y * m_dpiScale - badgeSzPx * 0.22f,
+                                              badgeSzPx, badgeSzPx, alignPixels);
                 }
             }
         }
@@ -944,44 +1315,54 @@ void SecondaryDockWindow::ApplyLayout(const DockLayoutResult& layout) {
 
 void SecondaryDockWindow::SyncInputBounds(const DockLayoutResult& layout) {
     if (!m_inputHwnd) return;
+    const RECT render{m_winLeftPx, m_winTopPx, m_winLeftPx + m_winWidthPx, m_winTopPx + m_winHeightPx};
     const dock_hide_logic::DockScreenMetrics sm{layout.orientation, m_dpiScale, m_monLeftPx, m_monTopPx,
-                                                m_monRightPx,       m_monBottomPx, m_winLeftPx, m_winTopPx};
-    const bool collapsed = (m_hideProgress.value > 0.80f && !m_revealState.revealActive);
-    RECT rc = dock_hide_logic::ComputeDockInputBoundsPx(layout, sm, collapsed);
-    const bool activeHoverOrPress = (m_pressedIndex >= 0) || m_pointerInside || m_forceLayoutPass;
-    if (!collapsed && activeHoverOrPress) {
-        const LONG hystPx = std::max<LONG>(24, static_cast<LONG>(std::lround(28.0f * m_dpiScale)));
-        const LONG perpPadPx = std::max<LONG>(6, static_cast<LONG>(std::lround(8.0f * m_dpiScale)));
-        const bool wasStrip =
-            (m_lastInputRectPx.right <= m_lastInputRectPx.left) ||
-            ((m_lastInputRectPx.bottom - m_lastInputRectPx.top) <= std::max<LONG>(16, hystPx / 2)) ||
-            ((m_lastInputRectPx.right - m_lastInputRectPx.left) <= std::max<LONG>(16, hystPx / 2));
-        if (!wasStrip && rc.left >= m_lastInputRectPx.left && rc.top >= m_lastInputRectPx.top &&
-            rc.right <= m_lastInputRectPx.right && rc.bottom <= m_lastInputRectPx.bottom) {
-            return;
-        }
-        if (layout.orientation == DockOrientation::Bottom) {
-            rc.left = std::max(sm.monLeftPx, rc.left - hystPx);
-            rc.right = std::min(sm.monRightPx, rc.right + hystPx);
-            rc.top = std::max(sm.monTopPx, rc.top - perpPadPx);
-        } else if (layout.orientation == DockOrientation::Top) {
-            rc.left = std::max(sm.monLeftPx, rc.left - hystPx);
-            rc.right = std::min(sm.monRightPx, rc.right + hystPx);
-            rc.bottom = std::min(sm.monBottomPx, rc.bottom + perpPadPx);
-        } else if (layout.orientation == DockOrientation::Left) {
-            rc.top = std::max(sm.monTopPx, rc.top - hystPx);
-            rc.bottom = std::min(sm.monBottomPx, rc.bottom + hystPx);
-            rc.right = std::min(sm.monRightPx, rc.right + perpPadPx);
-        } else {
-            rc.top = std::max(sm.monTopPx, rc.top - hystPx);
-            rc.bottom = std::min(sm.monBottomPx, rc.bottom + hystPx);
-            rc.left = std::max(sm.monLeftPx, rc.left - perpPadPx);
+                                                m_monRightPx, m_monBottomPx, m_winLeftPx, m_winTopPx};
+    auto next = dock_display::ShapeForStage(layout, sm, render, m_inputSurface.stage, m_inputSurface.aligned,
+                                            m_pressedIndex >= 0 || m_pointerInside);
+    const bool suppressed = !m_displayAvailable || m_fullscreenActive || m_inputSuspended || m_resumeDisplayPending || m_slots.empty();
+    const HWND overlay = !suppressed && m_screenshotPassThrough && m_screenshotOverlayHwnd &&
+                         IsWindow(m_screenshotOverlayHwnd) ? m_screenshotOverlayHwnd : nullptr;
+    const HWND tray = !suppressed && !overlay && m_tempTaskbarVisible
+                          ? dock_display::TrayOnDockMonitor(m_monitor) : nullptr;
+    const HWND after = overlay ? overlay : (tray ? tray : HWND_TOPMOST);
+    RECT trayRect{};
+    if (tray && GetWindowRect(tray, &trayRect) &&
+        !workarea_logic::ClipDockInputRectAgainstNativeTaskbar(next.bounds, trayRect)) {
+        next = {};
+        next.bounds = dock_hide_logic::ComputeDockInputBoundsPx(layout, sm, true);
+    }
+    // Hide/through states reject button messages. Retire the press and
+    // release capture first, or a late UP can stick or reach a future layout.
+    if ((suppressed || next.collapsed || m_screenshotPassThrough) &&
+        (m_pressedId || m_middlePressedId || m_rightPressedId || m_rightDown || GetCapture() == m_inputHwnd)) {
+        const auto sequence = m_inputSurface.sequence;
+        CancelHoverAndPress();
+        if (!m_inputHwnd || sequence != m_inputSurface.sequence) return;
+    }
+    if (suppressed) {
+        ++m_inputSurface.sequence;
+        m_inputSurface.shape = {};
+        m_lastInputRectPx = {};
+        if (IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
+        return;
+    }
+    const bool through = m_screenshotPassThrough || next.collapsed;
+    const bool wasUsable = !IsRectEmpty(&m_lastInputRectPx) || GetCapture() == m_inputHwnd;
+    const auto epoch = m_inputEpoch;
+    const auto current = [&] {
+        return epoch == m_inputEpoch && m_displayAvailable && !m_fullscreenActive && !m_inputSuspended && !m_resumeDisplayPending;
+    };
+    if (!m_inputSurface.Seat(m_inputHwnd, m_renderHwnd, after, render, std::move(next), through,
+                             m_lastInputRectPx, m_lastInputInsertAfter, current)) {
+        if (wasUsable) CancelHoverAndPress();
+        // Do not leave a visible, unprotected icon or a stale transparent
+        // blocker. The existing patrol retries only the affected pair.
+        if (IsRectEmpty(&m_lastInputRectPx)) {
+            if (IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
+            if (m_renderHwnd && IsWindowVisible(m_renderHwnd)) ShowWindow(m_renderHwnd, SW_HIDE);
         }
     }
-    if (EqualRect(&rc, &m_lastInputRectPx)) return;
-    m_lastInputRectPx = rc;
-    SetWindowPos(m_inputHwnd, HWND_TOPMOST, rc.left, rc.top, std::max<LONG>(1, rc.right - rc.left),
-                 std::max<LONG>(1, rc.bottom - rc.top), SWP_NOACTIVATE | SWP_NOSENDCHANGING);
 }
 
 LRESULT CALLBACK SecondaryDockWindow::RenderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -994,6 +1375,34 @@ LRESULT CALLBACK SecondaryDockWindow::RenderWndProc(HWND hwnd, UINT msg, WPARAM 
         return HTTRANSPARENT;
     }
     auto* self = reinterpret_cast<SecondaryDockWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    static const UINT kTaskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    if (self && kTaskbarCreatedMsg != 0 && msg == kTaskbarCreatedMsg) {
+        ++self->m_appBarEpoch;
+        const auto shell = AppBarExplorer::Current();
+        self->m_recoverDuplicate = (self->m_appBarRegistered || self->m_recoverDuplicate) &&
+                                   self->m_appBarOwner && self->m_appBarOwner == self->m_renderHwnd &&
+                                   shell.hwnd && self->m_appBarExplorer == shell;
+        self->m_appBarRegistered = false;
+        if (!self->m_recoverDuplicate) {
+            self->m_appBarOwner = nullptr;
+            self->m_appBarExplorer = {};
+        }
+        self->m_pendingAppBarUpdate = true;
+        self->m_lastAppBarRect = {};
+        self->m_lastAppBarCallbackMs = 0;
+        self->RegisterSecondaryAppBar();
+        return 0;
+    }
+    if (self && msg == WM_DPICHANGED) {
+        if (!self->m_renderHwnd || self->m_settingGeometry) return 0;
+        self->UpdateMonitorGeometry();
+        self->RebuildPlate();
+        if (self->m_appBarRegistered) {
+            self->m_lastAppBarRect = {};
+            self->RegisterSecondaryAppBar();
+        }
+        return 0;
+    }
     if (self && msg == kSecAppBarMsg && wParam == ABN_POSCHANGED) {
         const ULONGLONG now = GetTickCount64();
         if (!self->m_inAppBarUpdate && (now - self->m_lastAppBarCallbackMs >= 350ULL)) {
@@ -1016,41 +1425,60 @@ LRESULT CALLBACK SecondaryDockWindow::InputWndProc(HWND hwnd, UINT msg, WPARAM w
                 : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+SecondaryDockWindow::FileTarget SecondaryDockWindow::QueryFileTarget(POINT pt) const {
+    if (!AllowsClick() ||
+        !dock_display::Contains({m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx}, pt)) return {};
+    const float x = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
+    const float y = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
+    // An insertion in the empty space is not a drop onto the closest icon.
+    const int hit = activation_click::ExactHit(m_layout, x, y);
+    const FileTarget background{-1, 0, DROPEFFECT_COPY};
+    if (hit < 0) return background;
+    const auto slot = static_cast<size_t>(hit);
+    if (slot >= m_slots.size() || slot >= m_layout.items.size()) return {};
+    const auto& drawn = m_layout.items[slot];
+    const auto& item = m_slots[slot];
+    if (!item.activationId || item.sourceToken == -1 || item.kind != drawn.kind) return {};
+    if (item.kind == DockSlotKind::Trash) {
+        if (m_hideProgress.value != 0.0f) return {};
+        // Require both the animated and settled hit boxes for a destructive drop.
+        const auto px = dock_display::SpritePixels(drawn.x * m_dpiScale, drawn.y * m_dpiScale,
+                                                   drawn.width * m_dpiScale, drawn.height * m_dpiScale, true);
+        if (!px.Contains(static_cast<float>(pt.x - m_winLeftPx),
+                         static_cast<float>(pt.y - m_winTopPx))) return {};
+        return {item.sourceToken, item.activationId, DROPEFFECT_MOVE};
+    }
+    return {item.sourceToken, item.activationId, DROPEFFECT_COPY};
+}
+
+bool SecondaryDockWindow::DispatchFileDrop(POINT pt, const std::vector<std::wstring>& paths, DWORD advertised) {
+    const FileTarget actual = QueryFileTarget(pt);
+    // Classic WM_DROPFILES has no pre-negotiated OLE effect.
+    const bool accepted = actual.effect != DROPEFFECT_NONE &&
+                          (advertised == DROPEFFECT_NONE || (actual.effect == advertised && actual == m_pendingDrop));
+    m_pendingDrop = {};
+    const auto onDrop = m_callbacks.onFilesDropped;
+    const HMONITOR monitor = m_monitor;
+    if (m_callbacks.onWake) m_callbacks.onWake();
+    if (accepted && onDrop && !paths.empty()) {
+        return onDrop(pt, paths, actual.token, actual.id, monitor);  // can synchronously rebuild the mirror
+    }
+    return false;
+}
+
 LRESULT SecondaryDockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_NCHITTEST: {
-            if (!m_extDropActive && m_pressedIndex < 0) {
-                if (m_hideProgress.value > 0.72f && !m_revealState.revealActive) {
-                    return HTTRANSPARENT;
-                }
-                const int sx = GET_X_LPARAM(lParam);
-                const int sy = GET_Y_LPARAM(lParam);
-                const float dipX = static_cast<float>(sx - m_winLeftPx) / m_dpiScale;
-                const float dipY = static_cast<float>(sy - m_winTopPx) / m_dpiScale;
-                if (m_layout.interactiveRight > m_layout.interactiveLeft &&
-                    m_layout.interactiveBottom > m_layout.interactiveTop) {
-                    const float pad = 8.0f;
-                    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
-                    const float minX = (ori == DockOrientation::Left) ? 0.0f : (m_layout.interactiveLeft - pad);
-                    const float maxX =
-                        (ori == DockOrientation::Right) ? m_containerDipW : (m_layout.interactiveRight + pad);
-                    const float minY = (ori == DockOrientation::Top) ? 0.0f : (m_layout.interactiveTop - pad);
-                    const float maxY =
-                        (ori == DockOrientation::Bottom) ? m_containerDipH : (m_layout.interactiveBottom + pad);
-                    if (dipX < minX || dipX > maxX || dipY < minY || dipY > maxY) {
-                        return HTTRANSPARENT;
-                    }
-                }
-            }
-            return HTCLIENT;
+            if (!AllowsClick()) return HTTRANSPARENT;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            return m_inputSurface.shape.ContainsPoint(pt) ? HTCLIENT : HTTRANSPARENT;
         }
         case WM_DROPFILES: {
             HDROP hDrop = reinterpret_cast<HDROP>(wParam);
             POINT pt{};
-            if (DragQueryPoint(hDrop, &pt)) {
-                ClientToScreen(hwnd, &pt);
-            } else {
-                GetCursorPos(&pt);
+            if (!AllowsClick() || !DragQueryPoint(hDrop, &pt) || !ClientToScreen(hwnd, &pt)) {
+                DragFinish(hDrop);
+                return 0;
             }
             const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
             std::vector<std::wstring> paths;
@@ -1065,24 +1493,25 @@ LRESULT SecondaryDockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wPar
                 }
             }
             DragFinish(hDrop);
-            if (!paths.empty() && m_callbacks.onFilesDropped) {
-                const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
-                const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
-                const int hitIdx = DockLayout::HitTest(m_layout, dipX, dipY);
-                m_callbacks.onFilesDropped(pt, paths, hitIdx, m_monitor);
-            }
+            DispatchFileDrop(pt, paths, DROPEFFECT_NONE);
             return 0;
         }
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_MOUSEMOVE: {
+            if (!AllowsClick()) return 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
+            if (m_inputSurface.passive.id && (!mapped || !m_inputSurface.passive.Near(pt, m_dpiScale))) {
+                m_inputSurface.passive = {};
+                m_pressedId = 0;
+                m_pressedIndex = -1;
+            }
+            if (!mapped) return 0;
             if (!m_trackingLeave) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-                TrackMouseEvent(&tme);
-                m_trackingLeave = true;
+                m_trackingLeave = TrackMouseEvent(&tme) != FALSE;
             }
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
             m_pointerDipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
             m_pointerDipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
             m_pointerInside = true;
@@ -1093,60 +1522,105 @@ LRESULT SecondaryDockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wPar
             return 0;
         }
         case WM_MOUSELEAVE:
+            m_inputSurface.passive = {};
             m_trackingLeave = false;
             m_revealState.revealPending = false;
             m_revealState.revealHoldSec = 0.0f;
             m_pointerInside = false;
-            if (GetCapture() != hwnd) m_pressedIndex = -1;
+            if (GetCapture() != hwnd) {
+                m_pressedIndex = -1;
+                m_pressedId = m_middlePressedId = m_rightPressedId = 0;
+                m_rightDown = false;
+            }
             if (m_callbacks.onWake) m_callbacks.onWake();
             return 0;
         case WM_LBUTTONDOWN: {
-            SetCapture(hwnd);
-            const DWORD msgPos = GetMessagePos();
-            POINT pt{GET_X_LPARAM(msgPos), GET_Y_LPARAM(msgPos)};
+            m_inputSurface.passive = {};
+            if (m_rightDown) return 0;
+            const auto inputEpoch = m_inputEpoch;
+            m_middlePressedId = 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (!AllowsClick() || !ClientToScreen(hwnd, &pt)) {
+                m_pressedIndex = -1;
+                m_pressedId = 0;
+                return 0;
+            }
             const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
             const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
+            const int hit = m_inputSurface.Hit(m_layout, m_dpiScale, dipX, dipY);
+            const uint64_t id = hit >= 0 && static_cast<size_t>(hit) < m_slots.size()
+                                    ? m_slots[hit].activationId : 0;
+            if (GetCapture() && GetCapture() != hwnd) return 0;
+            const auto proof = dock_display::PassivePress::Observe(id, inputEpoch, hit, pt);
+            // Arm before SetCapture: a synchronous capture-change callback may
+            // cancel that very press. Never write it back after notification.
+            m_pressedIndex = id ? hit : -1;
+            m_pressedId = id;
+            m_pressStaleSec = 0.0f;
+            SetCapture(hwnd);
+            if (inputEpoch != m_inputEpoch) return 0;
+            const HWND captureOwner = GetCapture();
+            if (!AllowsClick() || (captureOwner && captureOwner != hwnd)) {
+                m_pressedIndex = -1;
+                m_pressedId = 0;
+                return 0;
+            }
+            if (id && m_pressedId != id) return 0;
+            if (!captureOwner && !m_inputSurface.ArmPassive(hwnd, m_renderHwnd, m_layout, m_dpiScale,
+                                                             proof, dipX, dipY, m_trackingLeave)) {
+                m_pressedIndex = -1;
+                m_pressedId = 0;
+                return 0;
+            }
             m_pointerDipX = dipX;
             m_pointerDipY = dipY;
             m_pointerInside = true;
-            m_pressedIndex = DockLayout::HitTest(m_layout, dipX, dipY);
-            m_pressStaleSec = 0.0f;
             if (m_callbacks.onWake) m_callbacks.onWake();
             return 0;
         }
         case WM_LBUTTONUP: {
-            const int pressed = m_pressedIndex;
+            const auto inputEpoch = m_inputEpoch;
+            if (m_middlePressedId || m_rightDown) return 0;
+            const auto passive = m_inputSurface.passive;
+            m_inputSurface.passive = {};
+            const int index = m_pressedIndex;
+            const uint64_t pressed = index >= 0 ? m_pressedId : 0;
             m_pressedIndex = -1;
+            m_pressedId = 0;
             m_pressStaleSec = 0.0f;
-            if (GetCapture() == hwnd) ReleaseCapture();
-            const DWORD msgPos = GetMessagePos();
-            POINT pt{GET_X_LPARAM(msgPos), GET_Y_LPARAM(msgPos)};
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
             const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
             const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
-            const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-            int targetIdx = -1;
-            if (pressed >= 0 && pressed == hit) {
-                targetIdx = hit;
-            } else if (pressed >= 0 && static_cast<size_t>(pressed) < m_layout.items.size()) {
-                const auto& pl = m_layout.items[pressed];
-                if (dipX >= pl.x - 10.0f && dipX <= pl.x + pl.width + 10.0f &&
-                    dipY >= pl.y - 12.0f && dipY <= pl.y + pl.height + 24.0f) {
-                    targetIdx = pressed;
-                }
-            } else if (hit >= 0 && pressed < 0) {
-                targetIdx = hit;
+            const HWND captureOwner = GetCapture();
+            if (captureOwner && captureOwner != hwnd) return 0;
+            if (captureOwner == hwnd) ReleaseCapture();
+            if (passive.id) {
+                if (captureOwner || !mapped || !passive.Fresh(pressed, inputEpoch, index, pt, m_dpiScale) ||
+                    !m_inputSurface.ExactPoint(hwnd, m_renderHwnd, m_layout, m_dpiScale, pt, dipX, dipY, index)) return 0;
+            } else if (captureOwner != hwnd) {
+                return 0;
             }
+            const HWND remainingCapture = GetCapture();
+            if (inputEpoch != m_inputEpoch || (remainingCapture && remainingCapture != hwnd)) return 0;
+            const int targetIdx = m_inputSurface.Release(
+                m_layout, m_dpiScale, mapped && AllowsClick() ? pressed : 0, dipX, dipY, [this](int i) -> uint64_t {
+                    return i >= 0 && static_cast<size_t>(i) < m_slots.size() ? m_slots[i].activationId : 0;
+                });
+            const auto onClick = m_callbacks.onLeftClick;
+            const HMONITOR clickMonitor = m_monitor;
+            int token = -1, cx = 0, ay = 0;
             if (targetIdx >= 0 && static_cast<size_t>(targetIdx) < m_layout.items.size() &&
-                m_callbacks.onLeftClick) {
+                static_cast<size_t>(targetIdx) < m_slots.size() && onClick) {
                 const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
                 const auto& l = m_layout.items[targetIdx];
                 const float axDip = (ori == DockOrientation::Left) ? (l.x + l.width)
                                   : (ori == DockOrientation::Right) ? l.x : l.centerX;
                 const float ayDip = (ori == DockOrientation::Top) ? (l.y + l.height)
                                   : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
-                const int cx = m_winLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
-                const int ay = m_winTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
-                m_callbacks.onLeftClick(static_cast<size_t>(targetIdx), cx, ay, m_monitor);
+                cx = m_winLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
+                ay = m_winTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+                token = m_slots[targetIdx].sourceToken;
             }
             POINT curPt{};
             if (GetCursorPos(&curPt)) {
@@ -1162,12 +1636,27 @@ LRESULT SecondaryDockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wPar
             }
             m_trackingLeave = false;
             if (m_callbacks.onWake) m_callbacks.onWake();
+            // Dispatch last: opening an app/settings may rebuild the secondary windows.
+            if (token != -1 && onClick) onClick(token, pressed, cx, ay, clickMonitor);
             return 0;
         }
-        case WM_CAPTURECHANGED: {
+        case WM_CANCELMODE:
+            m_inputSurface.passive = {};
+            CancelFileDrag();
             m_pressedIndex = -1;
+            m_pressedId = m_middlePressedId = m_rightPressedId = 0;
+            m_rightDown = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (m_callbacks.onWake) m_callbacks.onWake();
+            return 0;
+        case WM_CAPTURECHANGED: {
+            m_inputSurface.passive = {};
+            if (m_extDropActive) CancelFileDrag();
+            m_pressedIndex = -1;
+            m_pressedId = m_middlePressedId = m_rightPressedId = 0;
+            m_rightDown = false;
             POINT curPt{};
-            if (GetCursorPos(&curPt)) {
+            if (AllowsHoverPopup() && !IsRectEmpty(&m_lastInputRectPx) && GetCursorPos(&curPt)) {
                 const float cDipX = static_cast<float>(curPt.x - m_winLeftPx) / m_dpiScale;
                 const float cDipY = static_cast<float>(curPt.y - m_winTopPx) / m_dpiScale;
                 m_pointerInside =
@@ -1180,33 +1669,101 @@ LRESULT SecondaryDockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wPar
             if (m_callbacks.onWake) m_callbacks.onWake();
             return 0;
         }
-        case WM_MBUTTONUP: {
-            // UX-21：副屏 Dock 图标中键点击直接新开应用实例
+        case WM_MBUTTONDOWN: {
+            m_middlePressedId = 0;
+            if (m_pressedIndex >= 0 || m_rightDown || !AllowsClick()) return 0;
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
-            const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
-            const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
-            const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-            if (hit >= 0 && static_cast<size_t>(hit) < m_layout.items.size() && m_callbacks.onMiddleClick) {
-                m_callbacks.onMiddleClick(static_cast<size_t>(hit), m_monitor);
+            if (!ClientToScreen(hwnd, &pt)) return 0;
+            const int hit = m_inputSurface.Hit(m_layout, m_dpiScale, static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale,
+                                                  static_cast<float>(pt.y - m_winTopPx) / m_dpiScale);
+            if (hit >= 0 && static_cast<size_t>(hit) < m_slots.size()) {
+                m_middlePressedId = m_slots[hit].activationId;
+                if (m_middlePressedId) {
+                    const auto inputEpoch = m_inputEpoch;
+                    SetCapture(hwnd);
+                    const HWND captureOwner = GetCapture();
+                    if (inputEpoch == m_inputEpoch && (!AllowsClick() || (captureOwner && captureOwner != hwnd))) {
+                        m_middlePressedId = 0;
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            const auto inputEpoch = m_inputEpoch;
+            const uint64_t pressed = m_middlePressedId;
+            if (!pressed) return 0;
+            m_middlePressedId = 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
+            const HWND captureOwner = GetCapture();
+            if (captureOwner && captureOwner != hwnd) return 0;
+            if (captureOwner == hwnd) ReleaseCapture();
+            const HWND remainingCapture = GetCapture();
+            if (inputEpoch != m_inputEpoch || (remainingCapture && remainingCapture != hwnd)) return 0;
+            if (!mapped || !AllowsClick()) return 0;
+            const int hit = m_inputSurface.Release(
+                m_layout, m_dpiScale, pressed, static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale,
+                static_cast<float>(pt.y - m_winTopPx) / m_dpiScale, [this](int i) -> uint64_t {
+                    return i >= 0 && static_cast<size_t>(i) < m_slots.size() ? m_slots[i].activationId : 0;
+                });
+            if (hit >= 0 && static_cast<size_t>(hit) < m_slots.size() && m_callbacks.onMiddleClick) {
+                const auto onMiddleClick = m_callbacks.onMiddleClick;
+                onMiddleClick(m_slots[hit].sourceToken, pressed, m_monitor);
+            }
+            return 0;
+        }
+        case WM_RBUTTONDOWN: {
+            m_rightDown = false;
+            m_rightPressedId = 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (m_pressedIndex >= 0 || m_middlePressedId || !AllowsClick() || !ClientToScreen(hwnd, &pt)) return 0;
+            const int hit = m_inputSurface.Hit(m_layout, m_dpiScale, static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale,
+                                                  static_cast<float>(pt.y - m_winTopPx) / m_dpiScale);
+            if (hit >= 0) {
+                if (static_cast<size_t>(hit) >= m_slots.size() || !m_slots[hit].activationId) return 0;
+                m_rightPressedId = m_slots[hit].activationId;
+            }
+            m_rightDown = true;
+            const auto inputEpoch = m_inputEpoch;
+            SetCapture(hwnd);
+            const HWND captureOwner = GetCapture();
+            if (inputEpoch == m_inputEpoch && (!AllowsClick() || (captureOwner && captureOwner != hwnd))) {
+                m_rightDown = false;
+                m_rightPressedId = 0;
             }
             return 0;
         }
         case WM_RBUTTONUP: {
+            const auto inputEpoch = m_inputEpoch;
+            if (!m_rightDown) return 0;
+            const uint64_t pressed = m_rightPressedId;
+            m_rightDown = false;
+            m_rightPressedId = 0;
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
+            RECT client{};
+            const bool mapped = GetClientRect(hwnd, &client) && PtInRect(&client, pt) && ClientToScreen(hwnd, &pt);
+            const HWND captureOwner = GetCapture();
+            if (captureOwner && captureOwner != hwnd) return 0;
+            if (captureOwner == hwnd) ReleaseCapture();
+            const HWND remainingCapture = GetCapture();
+            if (inputEpoch != m_inputEpoch || (remainingCapture && remainingCapture != hwnd)) return 0;
+            if (!mapped || !AllowsClick()) return 0;
             const float dipX = static_cast<float>(pt.x - m_winLeftPx) / m_dpiScale;
             const float dipY = static_cast<float>(pt.y - m_winTopPx) / m_dpiScale;
-            const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-            if (hit >= 0 && static_cast<size_t>(hit) < m_layout.items.size() && m_callbacks.onRightClick) {
+            const int hit = m_inputSurface.Hit(m_layout, m_dpiScale, dipX, dipY);
+            if (hit >= 0 && static_cast<size_t>(hit) < m_layout.items.size() &&
+                static_cast<size_t>(hit) < m_slots.size() && m_callbacks.onRightClick &&
+                activation_click::Matches(pressed, m_slots[hit].activationId)) {
                 const bool isTop = (DockLayout::ParseOrientation(m_config.dockPosition) == DockOrientation::Top);
                 const auto& l = m_layout.items[hit];
-                const int ax = m_winLeftPx + static_cast<int>(std::lround(l.centerX * m_dpiScale));
-                const int ay =
-                    m_winTopPx + static_cast<int>(std::lround((isTop ? (l.y + l.height) : l.y) * m_dpiScale));
-                m_callbacks.onRightClick(static_cast<size_t>(hit), ax, ay);
-            } else if (m_callbacks.onGlobalRightClick) {
-                m_callbacks.onGlobalRightClick(pt.x, pt.y);
+                const POINT anchor = m_inputSurface.MenuPoint(l, isTop, m_dpiScale, m_winLeftPx,
+                    m_winTopPx, {m_monLeftPx, m_monTopPx, m_monRightPx, m_monBottomPx});
+                const auto onRight = m_callbacks.onRightClick;
+                onRight(m_slots[hit].sourceToken, pressed, anchor.x, anchor.y, m_monitor);
+            } else if (hit < 0 && !pressed && m_callbacks.onGlobalRightClick) {
+                const auto onGlobal = m_callbacks.onGlobalRightClick;
+                onGlobal(pt.x, pt.y);
             }
             return 0;
         }

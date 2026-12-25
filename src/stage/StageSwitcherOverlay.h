@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    bool ArmAltGuard();
     void UnregisterThumbnails();
     void Redraw();
     int HitTestCard(float lx, float ly) const;
@@ -61,6 +63,11 @@ private:
     float m_panelW = 640.0f;
     float m_panelH = 240.0f;
     bool m_visible = false;
+    uint64_t m_switcherGeneration = 0;
+    UINT_PTR m_altGuardSerial = 0;
+    UINT_PTR m_altGuardTimer = 0;
     int m_selectedIndex = 0;
+    int m_pressedIndex = -1;
+    std::wstring m_pressedKey;
     std::vector<CardSlot> m_cards;
 };

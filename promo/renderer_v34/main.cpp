@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
     std::string iconsDir;
     std::string outPath;
     std::string stillsDir;
-    std::string ffmpegPath = "C:\\Users\\Administrator\\AppData\\Roaming\\bilibili\\ffmpeg\\ffmpeg.exe";
+    std::string ffmpegPath = "ffmpeg";
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string k = argv[i];

@@ -5,6 +5,7 @@
 
 #include "app/Theme.h"
 #include "render/GlassSurfaceWindow.h"
+#include "shell/ActivationPolicy.h"
 
 class CompositionHost;
 class GraphicsDevice;
@@ -48,6 +49,10 @@ private:
     float m_dpiScale = 1.0f;
     bool m_visible = false;
     HWND m_targetHwnd = nullptr;
+    activation_policy::WindowKey m_targetProof{};
+    activation_policy::WindowKey m_hoverProof{};
+    int m_pressedBtn = -1;
+    bool TargetCurrent(bool verifyAnchor) const;
     RECT m_anchorBtnRectPx{};
     HWND m_hoverCandidateHwnd = nullptr;
     RECT m_hoverCandidateBtnPx{};

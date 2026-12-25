@@ -1,0 +1,31 @@
+name: Bug Report / 问题反馈
+description: 反馈 MacDock 使用过程中的崩溃、显示异常或兼容问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: MacDock 版本号
+      placeholder: "例如：v4.0.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows 系统版本与屏幕环境
+      placeholder: "例如：Windows 11 24H2，双屏 2560x1440 165Hz 125% 缩放"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: "请清晰描述问题表现及稳定的复现步骤"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图（可选）
+      description: "日志位于 %LOCALAPPDATA%\\MacDock\\logs\\macdock.log，崩溃转储位于 %LOCALAPPDATA%\\MacDock\\crashes\\"

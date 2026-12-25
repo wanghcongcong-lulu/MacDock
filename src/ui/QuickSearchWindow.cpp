@@ -1,4 +1,12 @@
 #include "pch.h"
+#include "core/PasteGuard.h"
+#include "ui/PanelFit.h"
+#include "ui/SearchSymbols.h"
+#include "core/VeyrellCommands.h"
+#include "ui/ResultRow.h"
+#include "ui/QueryIme.h"
+#include "app/DesignTokens.h"
+#include "shell/ClipboardIO.h"
 
 #include "core/Log.h"
 #include "core/MathUtil.h"
@@ -7,6 +15,7 @@
 #include "render/GraphicsDevice.h"
 #include "render/LiquidGlass.h"
 #include "shell/ClipboardService.h"
+#include "shell/Launcher.h"
 #include "ui/MacIcons.h"
 #include "ui/QuickSearchWindow.h"
 #include "ui/SearchMatchLogic.h"
@@ -39,6 +48,8 @@ constexpr UINT_PTR kTimerSearchDebounce = 962;
 constexpr UINT_PTR kTimerToastHide = 963;
 constexpr UINT_PTR kTimerAutoPaste = 964;
 constexpr UINT_PTR kTimerStatusThrottle = 965;
+constexpr UINT_PTR kTimerModeLens = 966;
+constexpr UINT_PTR kTimerActivation = 967;
 
 constexpr UINT kMsgSearchResults = WM_APP + 241;
 constexpr UINT kMsgIndexStatus = WM_APP + 242;
@@ -48,65 +59,26 @@ constexpr int kCtxRevealFolder = 2;
 constexpr int kCtxCopyPath = 3;
 constexpr int kCtxCopyFileDrop = 4;
 
+using search_symbols::Symbol;
 struct SyntaxHint {
     const wchar_t* code;
     const wchar_t* desc;
+    Symbol symbol;
 };
 
 static constexpr SyntaxHint kSyntaxHints[] = {
-    {L"report 2024", L"多个关键词同时匹配"},
-    {L"*.psd", L"通配符匹配文件名"},
-    {L"ext:pdf;docx 合同", L"按扩展名筛选"},
-    {L"macdock\\src", L"包含 \\ 时按路径匹配"},
-    {L"notes !draft", L"! 排除关键词"},
-    {L"1231+123*2", L"实时计算算式（+ - × ÷ 括号 %）"},
+    {L"ext:pdf;docx 合同", L"查找 PDF 和 Word 合同", Symbol::Paper},
+    {L"*.psd", L"查找 Photoshop 文件", Symbol::Photo},
+    {L"MacDock\\src", L"按文件夹路径查找", Symbol::Folder},
+    {L"报告 !草稿", L"排除带有“草稿”的文件", Symbol::Filter},
+    {L"100 + 10%", L"计算百分比", Symbol::Equals},
+    {L"3 公斤转斤", L"换算重量", Symbol::Convert},
+    {L"36 km/h to m/s", L"换算速度", Symbol::Speed},
+    {L"2 小时转分钟", L"换算时间", Symbol::Clock},
 };
 
-bool CopyUnicodeText(HWND owner, const std::wstring& text) {
-    if (!OpenClipboard(owner)) return false;
-    EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    bool ok = false;
-    if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-        if (void* ptr = GlobalLock(hMem)) {
-            std::memcpy(ptr, text.c_str(), bytes);
-            GlobalUnlock(hMem);
-            if (SetClipboardData(CF_UNICODETEXT, hMem)) {
-                ok = true;
-            } else {
-                GlobalFree(hMem);
-            }
-        } else {
-            GlobalFree(hMem);
-        }
-    }
-    CloseClipboard();
-    return ok;
-}
-
 bool CopySingleFileToClipboardDrop(HWND owner, const std::wstring& path) {
-    if (path.empty() || !OpenClipboard(owner)) return false;
-    EmptyClipboard();
-    const size_t bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
-    bool ok = false;
-    if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes)) {
-        if (auto* df = static_cast<DROPFILES*>(GlobalLock(hMem))) {
-            df->pFiles = sizeof(DROPFILES);
-            df->fWide = TRUE;
-            auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(df) + sizeof(DROPFILES));
-            std::memcpy(dst, path.c_str(), path.size() * sizeof(wchar_t));
-            GlobalUnlock(hMem);
-            if (SetClipboardData(CF_HDROP, hMem)) {
-                ok = true;
-            } else {
-                GlobalFree(hMem);
-            }
-        } else {
-            GlobalFree(hMem);
-        }
-    }
-    CloseClipboard();
-    return ok;
+    return clipboard_io::WriteFiles(owner, {path});
 }
 
 bool PointInRect(float x, float y, float rx, float ry, float rw, float rh) {
@@ -114,7 +86,8 @@ bool PointInRect(float x, float y, float rx, float ry, float rw, float rh) {
 }
 
 std::wstring FormatClipboardTimeSmart(uint64_t timestampMs, const SYSTEMTIME& nowLocal) {
-    if (timestampMs == 0) return {};
+    // 旧版本保存的是开机时长，无法推断真实日期。保留历史内容，不显示错误的 1970 年。
+    if (timestampMs < 946684800000ULL || timestampMs >= 253402300800000ULL) return {};
     // Unix epoch ms -> Windows FILETIME (100ns ticks since 1601-01-01)
     const uint64_t ftVal = (timestampMs + 11644473600000ULL) * 10000ULL;
     FILETIME ftUtc{};
@@ -184,23 +157,93 @@ IconBitmap ExtractShellIconByAttributes(const std::wstring& nameOrPath, bool isD
     return out;
 }
 
+bool IsTargetWindowHigherIntegrityThanSelf(HWND targetHwnd) {
+    if (!targetHwnd || !IsWindow(targetHwnd)) return false;
+    auto queryIl = [](HANDLE hProc) -> DWORD {
+        HANDLE hTok = nullptr;
+        if (!OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) return 0;
+        DWORD len = 0;
+        GetTokenInformation(hTok, TokenIntegrityLevel, nullptr, 0, &len);
+        DWORD il = 0;
+        if (len > 0) {
+            std::vector<BYTE> buf(len);
+            if (GetTokenInformation(hTok, TokenIntegrityLevel, buf.data(), len, &len)) {
+                auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+                if (tml && tml->Label.Sid) {
+                    const PUCHAR cnt = GetSidSubAuthorityCount(tml->Label.Sid);
+                    if (cnt && *cnt > 0) {
+                        il = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*cnt - 1));
+                    }
+                }
+            }
+        }
+        CloseHandle(hTok);
+        return il;
+    };
+    const DWORD selfIl = queryIl(GetCurrentProcess());
+    if (selfIl >= SECURITY_MANDATORY_HIGH_RID) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(targetHwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        // 标准权限无法以 LIMITED_INFORMATION 打开目标进程，大概率为受保护或提权窗口
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    const DWORD targetIl = queryIl(hProc);
+    CloseHandle(hProc);
+    return targetIl > selfIl;
+}
+
 bool ClipboardItemMatchesQuery(const clipboard_logic::ClipboardItem& item, const std::wstring& queryLower) {
     if (queryLower.empty()) return true;
-    auto contains = [&](const std::wstring& s) {
-        return !s.empty() && file_search_logic::WideLowerCopy(s).find(queryLower) != std::wstring::npos;
-    };
-    if (contains(item.title) || contains(item.text) || contains(item.subtitle)) return true;
-    for (const auto& p : item.filePaths) {
-        if (contains(p)) return true;
+    // 模块7 #1：支持多词空格分词（全词命中）+ 正文与标题全拼/首字母匹配
+    std::vector<std::wstring> tokens;
+    {
+        size_t pos = 0;
+        while (pos < queryLower.size()) {
+            while (pos < queryLower.size() && iswspace(queryLower[pos])) ++pos;
+            if (pos >= queryLower.size()) break;
+            const size_t start = pos;
+            while (pos < queryLower.size() && !iswspace(queryLower[pos])) ++pos;
+            tokens.push_back(queryLower.substr(start, pos - start));
+        }
     }
-    // 中文拼音首字母匹配（方便输入英文首字母搜中文剪贴板记录）
+    if (tokens.empty()) return true;
+
+    const std::wstring titleLow = file_search_logic::WideLowerCopy(item.title);
+    const std::wstring textLow = file_search_logic::WideLowerCopy(item.text);
+    const std::wstring subLow = file_search_logic::WideLowerCopy(item.subtitle);
+    std::wstring combinedPinyinSample = item.title;
+    if (!item.text.empty() && combinedPinyinSample.size() < 240) {
+        combinedPinyinSample.push_back(L' ');
+        combinedPinyinSample.append(item.text.substr(0, 240));
+    }
     std::wstring initials;
-    initials.reserve(item.title.size());
-    for (wchar_t ch : item.title) {
+    initials.reserve(combinedPinyinSample.size());
+    for (wchar_t ch : combinedPinyinSample) {
         const wchar_t ini = search_match::CharPinyinInitial(ch);
         if (ini != 0) initials.push_back(ini);
     }
-    return !initials.empty() && initials.find(queryLower) != std::wstring::npos;
+    const std::wstring fullPinyin = search_match::ExtractPinyinFull(combinedPinyinSample);
+
+    for (const auto& tok : tokens) {
+        bool hit = (titleLow.find(tok) != std::wstring::npos) ||
+                   (textLow.find(tok) != std::wstring::npos) ||
+                   (subLow.find(tok) != std::wstring::npos) ||
+                   (!initials.empty() && initials.find(tok) != std::wstring::npos) ||
+                   (!fullPinyin.empty() && fullPinyin.find(tok) != std::wstring::npos);
+        if (!hit) {
+            for (const auto& p : item.filePaths) {
+                if (file_search_logic::WideLowerCopy(p).find(tok) != std::wstring::npos) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (!hit) return false;
+    }
+    return true;
 }
 
 void DrawClipboardGlyph(ID2D1DeviceContext* ctx, float cx, float cy, float sz, ID2D1Brush* brush) {
@@ -232,14 +275,8 @@ void DrawCompactKeycap(ID2D1DeviceContext* ctx, IDWriteFactory* dw, IDWriteTextF
     const float keyH = 22.0f * s;
     const D2D1_RECT_F kRc = D2D1::RectF(cursorX, centerY - keyH * 0.5f, cursorX + keyW, centerY + keyH * 0.5f);
 
-    winrt::com_ptr<ID2D1SolidColorBrush> bgB, borderB;
-    ctx->CreateSolidColorBrush(
-        dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f), bgB.put());
-    ctx->CreateSolidColorBrush(
-        dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f), borderB.put());
-    const float rad = 6.0f * s;
-    ctx->FillRoundedRectangle(D2D1::RoundedRect(kRc, rad, rad), bgB.get());
-    ctx->DrawRoundedRectangle(D2D1::RoundedRect(kRc, rad, rad), borderB.get(), std::max(1.0f, s));
+    LiquidGlass::lens::Fill(ctx, kRc, 6.0f * s,
+        dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0.09f, 0.15f, 0.22f, 0.09f));
     ctx->DrawTextW(keyText, static_cast<UINT32>(wcslen(keyText)), keyFmt, kRc, textB, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
     cursorX += keyW + 6.0f * s;
@@ -258,7 +295,11 @@ void DrawCompactKeycap(ID2D1DeviceContext* ctx, IDWriteFactory* dw, IDWriteTextF
 }  // namespace
 
 QuickSearchWindow::~QuickSearchWindow() {
+    if (m_asyncState) {
+        m_asyncState->destroyed.store(true, std::memory_order_release);
+    }
     if (m_hwnd) {
+        WatchPromptMouse(false);
         KillTimer(m_hwnd, kTimerCaret);
         KillTimer(m_hwnd, kTimerSearchDebounce);
         KillTimer(m_hwnd, kTimerToastHide);
@@ -297,6 +338,12 @@ void QuickSearchWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graph
                              L"MacDockQuickSearch", WS_POPUP, 0, 0, 880, 580, nullptr, nullptr, hInst, this);
     if (!m_hwnd) return;
 
+    // 索引线程只投递消息，窗口可见性及查询状态完全由 UI 线程管理。
+    if (m_fileIndex) {
+        m_fileIndex->SetStatusCallback([target = m_hwnd, state = m_asyncState]() {
+            if (!state->destroyed.load(std::memory_order_acquire)) PostMessageW(target, kMsgIndexStatus, 0, 0);
+        });
+    }
     const BOOL enableBackdrop = TRUE;
     DwmSetWindowAttribute(m_hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enableBackdrop, sizeof(enableBackdrop));
     m_glass.Attach(m_hwnd, host, gfx, true);
@@ -304,6 +351,7 @@ void QuickSearchWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graph
 
 void QuickSearchWindow::ConfigureSurface() {
     if (!m_hwnd) return;
+    m_gpuBitmapCache.clear();
     // 复刻截图深邃通透液态毛玻璃卡片（暗色态透明高质感，浅色态柔和冰晶透亮）
     m_glass.ConfigureCard(kCardW, kCardH, kShadowPad, kCornerRad, m_dpiScale, m_theme, 30.0f,
                           m_theme.dark ? 0.56f : 0.72f, true);
@@ -313,15 +361,25 @@ void QuickSearchWindow::ConfigureSurface() {
     m_statusFmt = m_glass.CreateTextFormat(11.8f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
     m_pillFmt = m_glass.CreateTextFormat(12.6f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     m_helpTitleFmt = m_glass.CreateTextFormat(14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
-    m_helpCodeFmt = m_glass.CreateTextFormat(12.2f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    m_helpDescFmt = m_glass.CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    m_helpCodeFmt = m_glass.CreateTextFormat(14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    m_helpDescFmt = m_glass.CreateTextFormat(12.2f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_rowTitleFmt = m_glass.CreateTextFormat(14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-    m_rowSubFmt = m_glass.CreateTextFormat(11.2f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    m_rowSubFmt = m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_rowMetaTopFmt = m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
     m_rowMetaSubFmt = m_glass.CreateTextFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
     m_footerKeyFmt = m_glass.CreateTextFormat(10.6f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     m_footerLblFmt = m_glass.CreateTextFormat(11.2f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
     m_badgeFmt = m_glass.CreateTextFormat(10.6f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+}
+
+void QuickSearchWindow::FitAndPosition(bool show) {
+    const auto area=panel_fit::Monitor(m_monitor).rcWork;
+    m_dpiScale=panel_fit::Scale(area,panel_fit::Dpi(m_monitor,m_dpiScale),{kCardW,kCardH,kShadowPad});
+    ConfigureSurface();
+    const int w=m_glass.WindowWidthPx(), h=m_glass.WindowHeightPx();
+    const auto pos=panel_fit::Place(area,w,h,area.left+(area.right-area.left-w)/2,
+                                    area.top+static_cast<int>((area.bottom-area.top)*0.14f));
+    SetWindowPos(m_hwnd,HWND_TOPMOST,pos.x,pos.y,w,h,show ? SWP_SHOWWINDOW : SWP_NOACTIVATE|SWP_NOZORDER);
 }
 
 void QuickSearchWindow::ShowOrToggle(file_search_logic::QuickSearchMode initialMode, HWND previousForegroundHwnd,
@@ -333,11 +391,18 @@ void QuickSearchWindow::ShowOrToggle(file_search_logic::QuickSearchMode initialM
         return;
     }
 
+    KillTimer(m_hwnd, kTimerAutoPaste);
+    m_pendingPasteTarget = nullptr;
     m_previousForegroundHwnd = previousForegroundHwnd;
+    m_previousProcess=0;
+    m_previousThread=previousForegroundHwnd ? GetWindowThreadProcessId(previousForegroundHwnd,&m_previousProcess) : 0;
+    GUITHREADINFO info{sizeof(info)};
+    m_previousFocus=m_previousThread && GetGUIThreadInfo(m_previousThread,&info) ? info.hwndFocus : nullptr;
     m_contextReasonLabel = contextReasonLabel;
-    m_monitor = monitor;
+    m_monitor = monitor ? monitor : MonitorFromWindow(m_hwnd,MONITOR_DEFAULTTONEAREST);
     m_dpiScale = dpiScale;
     m_theme = theme;
+    m_modeLens = {};
     m_mode = initialMode;
     m_fileCategory = file_search_logic::FileCategory::All;
     m_clipCategory = clipboard_logic::ClipboardCategory::All;
@@ -355,33 +420,107 @@ void QuickSearchWindow::ShowOrToggle(file_search_logic::QuickSearchMode initialM
     m_visible = true;
     m_caretBlinkOn = true;
 
-    if (m_fileIndex) {
+    if (m_fileIndex && m_mode == file_search_logic::QuickSearchMode::Files) {
         m_fileIndex->SetWindowOpenHint(true);
     }
 
-    ConfigureSurface();
-
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(m_monitor, &mi);
-    const int winW = m_glass.WindowWidthPx();
-    const int winH = m_glass.WindowHeightPx();
-    const int left = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - winW) / 2;
-    const int top = mi.rcWork.top + std::max(28, static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) * 0.14f));
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
+    FitAndPosition(true);
+    if (!m_visible) return;
+    const HWND current=GetForegroundWindow();
+    if (current && current!=m_hwnd && current!=previousForegroundHwnd) {
+        Hide();
+        return;
+    }
     SetForegroundWindow(m_hwnd);
+    if (!m_visible) return;
+    // Request keyboard focus in this thread's input queue. The system
+    // decides foreground ownership independently; respect that decision.
     SetFocus(m_hwnd);
-
-    SetTimer(m_hwnd, kTimerCaret, 520, nullptr);
+    m_waitingForFocus=(GetForegroundWindow()!=m_hwnd);
+    if (m_waitingForFocus) {
+        m_activationStarted=GetTickCount64();
+        WatchPromptMouse(true);
+        if (!SetTimer(m_hwnd,kTimerActivation,25,nullptr)) { Hide(); return; }
+    } else {
+        SetTimer(m_hwnd,kTimerCaret,520,nullptr);
+    }
     TriggerSearchNow();
     Redraw();
     SyncImePos();
 }
 
+void QuickSearchWindow::WatchPromptMouse(bool enable) {
+    if (enable==m_promptMouse || !m_hwnd) return;
+    // One receiver per usage per process. Leave an existing mouse subscription
+    // untouched. A failed registration falls back to the bounded timer.
+    RAWINPUTDEVICE devices[32]{};
+    UINT n=static_cast<UINT>(std::size(devices));
+    const UINT used=GetRegisteredRawInputDevices(devices,&n,sizeof(RAWINPUTDEVICE));
+    if (used==static_cast<UINT>(-1) || used>std::size(devices)) {
+        if (enable) return;
+    } else {
+        bool ours=false;
+        for (UINT i=0;i<used;++i) {
+            const auto& dev=devices[i];
+            if (dev.usUsagePage!=1) continue;
+            if (dev.usUsage==0 && (dev.dwFlags&RIDEV_PAGEONLY) && enable) return;
+            if (dev.usUsage!=2) continue;
+            if (dev.hwndTarget!=m_hwnd) { m_promptMouse=false; return; }
+            ours=true;
+        }
+        if (ours==enable) { m_promptMouse=ours; return; }
+    }
+    RAWINPUTDEVICE mouse{1,2,enable ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
+                         enable ? m_hwnd : nullptr};
+    if (RegisterRawInputDevices(&mouse,1,sizeof(mouse))) m_promptMouse=enable;
+}
+
+void QuickSearchWindow::OnPendingEscape(DWORD messageTime) {
+    if (m_waitingForFocus && search_activation::CurrentInput(static_cast<DWORD>(m_activationStarted),messageTime))
+        CheckActivation(false,true);
+}
+
+void QuickSearchWindow::CheckActivation(bool outsidePress, bool escapePress) {
+    if (!m_waitingForFocus || !m_visible) {
+        KillTimer(m_hwnd,kTimerActivation);
+        return;
+    }
+    const auto current=GetForegroundWindow();
+    POINT p{};
+    const bool down=((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON)|
+                      GetAsyncKeyState(VK_MBUTTON)) & 0x8000)!=0;
+    const bool outside=outsidePress || (down && GetCursorPos(&p) && WindowFromPoint(p)!=m_hwnd);
+    const bool switched=current && current!=m_hwnd && current!=m_previousForegroundHwnd;
+    const auto result=search_activation::Observe(current==m_hwnd,switched,outside,
+        escapePress || (GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0,GetTickCount64()-m_activationStarted);
+    if (result==search_activation::Action::Dismiss) { Hide(); return; }
+    if (result==search_activation::Action::Ready) {
+        m_waitingForFocus=false;
+        WatchPromptMouse(false);
+        KillTimer(m_hwnd,kTimerActivation);
+        SetFocus(m_hwnd);
+        if (m_mode==file_search_logic::QuickSearchMode::Clipboard) RebuildClipboardResults();
+        m_caretBlinkOn=true;
+        SetTimer(m_hwnd,kTimerCaret,520,nullptr);
+        Redraw();
+        SyncImePos();
+    }
+}
+
 void QuickSearchWindow::Hide() {
     if (!m_hwnd) return;
+    KillTimer(m_hwnd,kTimerActivation);
+    m_waitingForFocus=false;
+    WatchPromptMouse(false);
+    KillTimer(m_hwnd, kTimerModeLens);
+    m_modeLens = {};
     m_visible = false;
+    InvalidateFileResults();
     m_selectingQuery = false;
+    m_pressedResult = -1;
+    m_pressedIdentity.clear();
+    m_pressedCommand=-1;
+    m_rightIdentity.clear();
     m_draggingWindow = false;
     m_ctxMenu.Hide();
     KillTimer(m_hwnd, kTimerCaret);
@@ -391,6 +530,7 @@ void QuickSearchWindow::Hide() {
     if (GetCapture() == m_hwnd) ReleaseCapture();
     ShowWindow(m_hwnd, SW_HIDE);
     m_glass.ReleaseSurfaces();
+    m_gpuBitmapCache.clear();
     m_clipThumbCache.clear();
     if (m_iconCache.size() > 48) {
         m_iconCache.clear();
@@ -400,9 +540,12 @@ void QuickSearchWindow::Hide() {
     }
 }
 
-void QuickSearchWindow::NotifyIndexStatusChanged() {
-    if (!m_hwnd || !m_visible) return;
-    PostMessageW(m_hwnd, kMsgIndexStatus, 0, 0);
+void QuickSearchWindow::InvalidateFileResults() {
+    if (m_activeQueryGen && m_fileIndex) m_fileIndex->CancelSearch();
+    m_activeQueryGen = 0;
+    m_refreshWhenReady = false;
+    m_searchingFiles = false;
+    m_fileHits.clear();
 }
 
 void QuickSearchWindow::NotifyClipboardChanged() {
@@ -415,6 +558,11 @@ void QuickSearchWindow::NotifyClipboardChanged() {
 
 void QuickSearchWindow::SwitchMode(file_search_logic::QuickSearchMode mode) {
     if (m_mode == mode) return;
+    const float to = mode == file_search_logic::QuickSearchMode::Files ? 0.0f : 1.0f;
+    if (m_visible && m_hwnd && !mac_hig::a11y::ReducedMotion() && SetTimer(m_hwnd, kTimerModeLens, 16, nullptr))
+        m_modeLens.Begin(1, 1.0f - to, to, GetTickCount64());
+    else
+        m_modeLens = {};
     m_mode = mode;
     m_selectedIndex = 0;
     m_scrollOffset = 0;
@@ -422,11 +570,16 @@ void QuickSearchWindow::SwitchMode(file_search_logic::QuickSearchMode mode) {
     m_contextReasonLabel = (mode == file_search_logic::QuickSearchMode::Clipboard)
                                ? L"已切换 · 剪贴板"
                                : L"已切换 · 全盘文件";
+    if (m_fileIndex) {
+        m_fileIndex->SetWindowOpenHint(mode == file_search_logic::QuickSearchMode::Files);
+    }
     TriggerSearchNow();
     Redraw();
 }
 
 void QuickSearchWindow::TriggerSearchNow() {
+    KillTimer(m_hwnd, kTimerSearchDebounce);
+    InvalidateFileResults();
     if (m_mode == file_search_logic::QuickSearchMode::Clipboard) {
         RebuildClipboardResults();
         return;
@@ -444,24 +597,37 @@ void QuickSearchWindow::TriggerSearchNow() {
 
     if (!m_fileIndex) return;
     m_searchingFiles = true;
+    m_refreshWhenReady = !m_fileIndex->Stats().ready;
     const HWND targetHwnd = m_hwnd;
+    auto asyncState = m_asyncState;
     m_activeQueryGen = m_fileIndex->SearchAsync(
         m_query, m_fileCategory, 150,
-        [this, targetHwnd](uint64_t gen, std::vector<FileSearchHit> hits) {
+        [asyncState, targetHwnd](uint64_t gen, std::vector<FileSearchHit> hits) {
+            if (!asyncState || asyncState->destroyed.load(std::memory_order_acquire)) return;
             {
-                std::lock_guard<std::mutex> lock(m_pendingResultMutex);
-                m_pendingResultGen = gen;
-                m_pendingFileHits = std::move(hits);
-                m_hasPendingFileHits = true;
+                std::lock_guard<std::mutex> lock(asyncState->mu);
+                asyncState->pendingGen = gen;
+                asyncState->pendingHits = std::move(hits);
+                asyncState->hasPending = true;
             }
             if (targetHwnd && IsWindow(targetHwnd)) {
                 PostMessageW(targetHwnd, kMsgSearchResults, static_cast<WPARAM>(gen), 0);
             }
         });
+    if (!m_activeQueryGen) {
+        m_searchingFiles = m_refreshWhenReady = false;
+        SetToast(L"文件索引未能启动，请稍后重试");
+    }
 }
 
 void QuickSearchWindow::UpdateCalcResult() {
-    m_calcResult = math_eval::EvaluateExpression(m_query);
+    const auto conversion = veyrell::Convert(m_query);
+    m_isConversion = conversion.has_value();
+    if (conversion) {
+        m_calcResult = {true, conversion->value, conversion->source, conversion->result, conversion->result};
+    } else {
+        m_calcResult = math_eval::EvaluateExpression(m_query);
+    }
 }
 
 int QuickSearchWindow::TotalRowCount() const {
@@ -476,14 +642,13 @@ void QuickSearchWindow::ExecuteCalcResult(bool copyFullExpr, bool allowAutoPaste
     const std::wstring textToCopy =
         copyFullExpr ? (m_calcResult.expressionPretty + L" = " + m_calcResult.copyValue)
                      : m_calcResult.copyValue;
-    if (!CopyUnicodeText(m_hwnd, textToCopy)) return;
+    if (!clipboard_io::WriteText(m_hwnd, textToCopy)) {
+        SetToast(L"计算结果复制失败，请重试");
+        return;
+    }
 
-    if (allowAutoPaste && m_mode == file_search_logic::QuickSearchMode::Clipboard &&
-        m_previousForegroundHwnd && IsWindow(m_previousForegroundHwnd) &&
-        m_previousForegroundHwnd != m_hwnd) {
-        m_pendingPasteTarget = m_previousForegroundHwnd;
-        Hide();
-        if (m_hwnd) SetTimer(m_hwnd, kTimerAutoPaste, 95, nullptr);
+    if (allowAutoPaste && m_mode==file_search_logic::QuickSearchMode::Clipboard && OriginalTargetValid()) {
+        PrepareAutoPaste();
         return;
     }
     SetToast(L"已复制计算结果：" + textToCopy);
@@ -491,7 +656,7 @@ void QuickSearchWindow::ExecuteCalcResult(bool copyFullExpr, bool allowAutoPaste
 
 void QuickSearchWindow::RebuildClipboardResults() {
     m_clipHits.clear();
-    if (!m_clipboard) return;
+    if (!m_clipboard || m_waitingForFocus) return;
     const auto all = m_clipboard->Items(m_clipCategory);
     const std::wstring qLow = file_search_logic::WideLowerCopy(m_query);
     m_clipHits.reserve(all.size());
@@ -551,6 +716,7 @@ const IconBitmap* QuickSearchWindow::GetOrLoadFileIcon(const FileSearchHit& hit)
     }
 
     if (m_iconCache.size() >= 256) {
+        m_gpuBitmapCache.clear();
         m_iconCache.clear();
     }
 
@@ -571,6 +737,7 @@ const IconBitmap* QuickSearchWindow::GetOrLoadClipboardThumb(const clipboard_log
         return it->second.Empty() ? nullptr : &it->second;
     }
     if (m_clipThumbCache.size() >= 96) {
+        m_gpuBitmapCache.clear();
         m_clipThumbCache.clear();
     }
     IconBitmap thumb = m_clipboard->GetThumbnailForItem(item);
@@ -611,7 +778,7 @@ void QuickSearchWindow::Redraw() {
     GetLocalTime(&nowLocal);
 
     const FileIndexStats idxStats = m_fileIndex ? m_fileIndex->Stats() : FileIndexStats{};
-    const size_t clipTotal = m_clipboard ? m_clipboard->TotalCount() : 0;
+    const size_t clipTotal = m_clipboard && !m_waitingForFocus ? m_clipboard->TotalCount() : 0;
 
     m_categoryPills.clear();
     m_helpExamplePills.clear();
@@ -619,24 +786,24 @@ void QuickSearchWindow::Redraw() {
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        // 1. iOS 26 / macOS 液态毛玻璃外框高光与柔和边线
-        LiquidGlass::DrawIos26LiquidGlassFrame(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, dark, s);
+        // 玻璃外框与内容区
+        LiquidGlass::DrawWindowGlass(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, dark, s);
 
         winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, mutedB, sepB, accentB, whiteB, pillHoverB,
-            pillBgB, greenDotB, cyanDotB, amberDotB, handleB, clearBgB, codeBgB, codeBorderB, rowHoverB,
+            pillBgB, greenDotB, cyanDotB, amberDotB, handleB, clearBgB, codeBgB, rowHoverB,
             pinGoldB;
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.97f) : D2D1::ColorF(0.08f, 0.09f, 0.12f, 0.96f),
             textB.put());
         ctx->CreateSolidColorBrush(
-            dark ? D2D1::ColorF(0.84f, 0.87f, 0.93f, 0.68f) : D2D1::ColorF(0.18f, 0.20f, 0.26f, 0.68f),
+            dark ? D2D1::ColorF(0.84f, 0.87f, 0.93f, 0.80f) : D2D1::ColorF(0.18f, 0.20f, 0.26f, 0.84f),
             subB.put());
         ctx->CreateSolidColorBrush(
-            dark ? D2D1::ColorF(0.75f, 0.79f, 0.86f, 0.48f) : D2D1::ColorF(0.24f, 0.27f, 0.34f, 0.50f),
+            dark ? D2D1::ColorF(0.75f, 0.79f, 0.86f, 0.70f) : D2D1::ColorF(0.24f, 0.27f, 0.34f, 0.78f),
             mutedB.put());
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.09f), sepB.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.96f), accentB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(dark ? 0x57AEFFu : 0x0065CFu), accentB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f), whiteB.put());
         ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f),
@@ -657,14 +824,11 @@ void QuickSearchWindow::Redraw() {
             dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f),
             codeBgB.put());
         ctx->CreateSolidColorBrush(
-            dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f),
-            codeBorderB.put());
-        ctx->CreateSolidColorBrush(
             dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.05f),
             rowHoverB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 204 / 255.0f, 0.0f, 0.96f), pinGoldB.put());
 
-        // 顶部居中极简拖拽把手胶囊（1:1 复刻截图顶部横条）
+        // 拖动区域
         ctx->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF((kCardW * 0.5f - 22.0f) * s, 6.0f * s, (kCardW * 0.5f + 22.0f) * s,
                                           9.5f * s),
@@ -686,12 +850,12 @@ void QuickSearchWindow::Redraw() {
         if (editFmt && m_gfx && m_gfx->DWriteFactory()) {
             const D2D1_RECT_F inpRc =
                 D2D1::RectF(54.0f * s, kSearchTop * s, (inputRightDip - 28.0f) * s, kSearchBottom * s);
-            const wchar_t* placeholder = isFiles
-                                             ? L"搜索全盘文件和文件夹..."
-                                             : L"搜索剪贴板历史（文字、链接、图片、文件）...";
+            const wchar_t* placeholder = m_waitingForFocus
+                ? (isFiles ? L"点此输入，搜索文件或计算" : L"点此输入，搜索剪贴板历史")
+                : (isFiles ? L"搜索文件、计算或换算单位" : L"搜索剪贴板历史");
             m_caretRes = text_edit::DrawEditableText(
-                ctx, m_gfx->DWriteFactory(), editFmt, inpRc, m_query, placeholder, m_editState, true,
-                m_caretBlinkOn, false, dark, s, textB.get(), mutedB.get());
+                ctx, m_gfx->DWriteFactory(), editFmt, inpRc, m_query, placeholder, m_editState, !m_waitingForFocus,
+                !m_waitingForFocus && m_caretBlinkOn, false, dark, s, textB.get(), mutedB.get());
         }
 
         // 清空圆钮
@@ -719,11 +883,11 @@ void QuickSearchWindow::Redraw() {
                 statusText = file_search_logic::FormatCountWithCommas(idxStats.totalItems) + L" 项 · 常规";
             } else {
                 dotBrush = cyanDotB.get();
-                statusText = L"正在启动全盘索引...";
+                statusText = L"正在准备索引…";
             }
         } else {
             dotBrush = cyanDotB.get();
-            statusText = std::to_wstring(clipTotal) + L" 条历史 · 实时";
+            statusText = m_waitingForFocus ? L"等待激活" : std::to_wstring(clipTotal) + L" 条记录";
         }
 
         if (m_statusFmt && m_gfx && m_gfx->DWriteFactory()) {
@@ -754,11 +918,8 @@ void QuickSearchWindow::Redraw() {
 
                 const D2D1_RECT_F rc =
                     D2D1::RectF(pillX * s, kPillsY * s, (pillX + pw) * s, (kPillsY + kPillsH) * s);
-                if (active) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 15.0f * s, 15.0f * s), accentB.get());
-                } else if (hovered) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 15.0f * s, 15.0f * s), pillHoverB.get());
-                }
+                if (active) LiquidGlass::DrawVibrantSelectionRow(ctx,rc,15*s,false,s);
+                else if (hovered) ctx->FillRoundedRectangle(D2D1::RoundedRect(rc,15*s,15*s),pillHoverB.get());
                 if (m_pillFmt) {
                     ctx->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), m_pillFmt.get(), rc,
                                    active ? whiteB.get() : subB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -776,11 +937,8 @@ void QuickSearchWindow::Redraw() {
 
                 const D2D1_RECT_F rc =
                     D2D1::RectF(pillX * s, kPillsY * s, (pillX + pw) * s, (kPillsY + kPillsH) * s);
-                if (active) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 15.0f * s, 15.0f * s), accentB.get());
-                } else if (hovered) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 15.0f * s, 15.0f * s), pillHoverB.get());
-                }
+                if (active) LiquidGlass::DrawVibrantSelectionRow(ctx,rc,15*s,false,s);
+                else if (hovered) ctx->FillRoundedRectangle(D2D1::RoundedRect(rc,15*s,15*s),pillHoverB.get());
                 if (m_pillFmt) {
                     ctx->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), m_pillFmt.get(), rc,
                                    active ? whiteB.get() : subB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -792,24 +950,28 @@ void QuickSearchWindow::Redraw() {
         // 右侧双模式分段切换胶囊（全盘文件 | 剪贴板）
         const float segW = 148.0f;
         const float segX = kCardW - 20.0f - segW;
-        const D2D1_RECT_F segBg = D2D1::RectF(segX * s, kPillsY * s, (segX + segW) * s, (kPillsY + kPillsH) * s);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(segBg, 15.0f * s, 15.0f * s), pillBgB.get());
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(segBg, 15.0f * s, 15.0f * s), codeBorderB.get(), line);
-
         const float halfW = (segW - 4.0f) * 0.5f;
         m_modeFilePill = {segX + 2.0f, kPillsY + 2.0f, halfW, kPillsH - 4.0f, 0};
         m_modeClipPill = {segX + 2.0f + halfW, kPillsY + 2.0f, halfW, kPillsH - 4.0f, 1};
 
+        const auto now = GetTickCount64();
+        const float pos = m_modeLens.Running(now) ? LiquidGlass::optics::Unit(m_modeLens.At(now))
+                                                 : (isFiles ? 0.0f : 1.0f);
+        const float lensX = m_modeFilePill.x + pos * halfW;
+        ctx->FillRoundedRectangle(D2D1::RoundedRect({segX*s,kPillsY*s,(segX+segW)*s,(kPillsY+kPillsH)*s},
+                                                     15*s,15*s),pillHoverB.get());
+        const auto lens=D2D1::RoundedRect({lensX*s,(kPillsY+2)*s,(lensX+halfW)*s,(kPillsY+kPillsH-2)*s},
+                                          13*s,13*s);
+        ctx->FillRoundedRectangle(lens,dark ? handleB.get() : whiteB.get());
+        ctx->DrawRoundedRectangle(lens,sepB.get(),line);
         auto drawSegBtn = [&](const PillRect& pr, const wchar_t* lbl, bool active, bool hovered) {
             const D2D1_RECT_F rc = D2D1::RectF(pr.x * s, pr.y * s, (pr.x + pr.w) * s, (pr.y + pr.h) * s);
-            if (active) {
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 13.0f * s, 13.0f * s), accentB.get());
-            } else if (hovered) {
+            if (hovered && !active)
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 13.0f * s, 13.0f * s), pillHoverB.get());
-            }
             if (m_pillFmt) {
                 ctx->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), m_pillFmt.get(), rc,
-                               active ? whiteB.get() : subB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               active ? textB.get() : subB.get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         };
         drawSegBtn(m_modeFilePill, L"文件", isFiles, m_hoverModeBtn == 0);
@@ -862,10 +1024,10 @@ void QuickSearchWindow::Redraw() {
                 D2D1::RoundedRect(D2D1::RectF(eqX0, eqCy + 1.5f * s, eqX0 + eqW, eqCy + 4.2f * s), 1.3f * s, 1.3f * s),
                 whiteB.get());
 
-            if (sel) ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.86f), selSubB.put());
+            if (sel) ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), selSubB.put());
 
             const std::wstring mainTitle = L"= " + m_calcResult.displayValue;
-            const std::wstring subTitle = L"实时算式计算 · " + m_calcResult.expressionPretty;
+            const std::wstring subTitle = (m_isConversion ? L"单位换算 · " : L"计算 · ") + m_calcResult.expressionPretty;
             const float textLeft = 68.0f * s;
             const float textRight = (rowRightDip - 156.0f) * s;
             if (m_rowTitleFmt) {
@@ -882,8 +1044,8 @@ void QuickSearchWindow::Redraw() {
             const float metaLeft = (rowRightDip - 152.0f) * s;
             const float metaRight = (rowRightDip - 14.0f) * s;
             const wchar_t* actTop =
-                (m_mode == file_search_logic::QuickSearchMode::Clipboard) ? L"↵ 粘贴 / 复制" : L"↵ 复制结果";
-            const wchar_t* actSub = L"Ctrl+↵ 复制完整算式";
+                (m_mode == file_search_logic::QuickSearchMode::Clipboard) ? L"↵ 粘贴结果" : L"↵ 复制结果";
+            const wchar_t* actSub = m_isConversion ? L"Ctrl+↵ 复制换算" : L"Ctrl+↵ 复制算式";
             if (m_rowMetaTopFmt) {
                 ctx->DrawTextW(actTop, static_cast<UINT32>(wcslen(actTop)), m_rowMetaTopFmt.get(),
                                D2D1::RectF(metaLeft, (ryDip + 6.0f) * s, metaRight, (ryDip + 25.0f) * s),
@@ -900,44 +1062,36 @@ void QuickSearchWindow::Redraw() {
             const bool showHelp =
                 !hasCalc && m_query.empty() && m_fileCategory == file_search_logic::FileCategory::All;
             if (showHelp) {
-                // 1:1 复刻截图 1 的居中语法帮助引导页
-                if (m_helpTitleFmt) {
-                    const wchar_t* title = L"输入文件名即可搜索全部磁盘，或输入算式实时计算";
-                    ctx->DrawTextW(title, static_cast<UINT32>(wcslen(title)), m_helpTitleFmt.get(),
-                                   D2D1::RectF(40.0f * s, 162.0f * s, (kCardW - 40.0f) * s, 190.0f * s),
-                                   textB.get());
-                }
-                const float tableX = (kCardW - 404.0f) * 0.5f;
-                for (int i = 0; i < static_cast<int>(ARRAYSIZE(kSyntaxHints)); ++i) {
-                    const float rowY = 202.0f + i * 36.0f;
-                    const PillRect pr{tableX, rowY, 192.0f, 28.0f, i};
-                    m_helpExamplePills.push_back(pr);
-
-                    const D2D1_RECT_F codeRc =
-                        D2D1::RectF(pr.x * s, pr.y * s, (pr.x + pr.w) * s, (pr.y + pr.h) * s);
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(codeRc, 7.0f * s, 7.0f * s),
-                                              (m_hoverHelpIdx == i) ? pillHoverB.get() : codeBgB.get());
-                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(codeRc, 7.0f * s, 7.0f * s), codeBorderB.get(),
-                                              line);
-                    if (m_helpCodeFmt) {
-                        ctx->DrawTextW(kSyntaxHints[i].code, static_cast<UINT32>(wcslen(kSyntaxHints[i].code)),
-                                       m_helpCodeFmt.get(),
-                                       D2D1::RectF((pr.x + 12.0f) * s, pr.y * s, (pr.x + pr.w - 8.0f) * s,
-                                                   (pr.y + pr.h) * s),
-                                       textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    }
-                    if (m_helpDescFmt) {
-                        ctx->DrawTextW(kSyntaxHints[i].desc, static_cast<UINT32>(wcslen(kSyntaxHints[i].desc)),
-                                       m_helpDescFmt.get(),
-                                       D2D1::RectF((tableX + 210.0f) * s, rowY * s, (tableX + 430.0f) * s,
-                                                   (rowY + 28.0f) * s),
-                                       subB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                const auto textAt=[&](const wchar_t* label, IDWriteTextFormat* format, ID2D1Brush* brush,
+                                      float left,float top,float right,float bottom){
+                    if(format) ctx->DrawTextW(label,static_cast<UINT32>(wcslen(label)),format,
+                        D2D1::RectF(left*s,top*s,right*s,bottom*s),brush,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                };
+                for (int column=0;column<2;++column) {
+                    const float left=column ? 446.f : 40.f;
+                    textAt(column ? L"计算与换算" : L"文件筛选",m_helpCodeFmt.get(),subB.get(),
+                           left,137,left+234,161);
+                    for (int j=0;j<4;++j) {
+                        const int i=4*column+j;
+                        const auto& hint=kSyntaxHints[i];
+                        const float y=172.f+72.f*j;
+                        const PillRect pr{left-12,y,380,64,i};
+                        m_helpExamplePills.push_back(pr);
+                        const bool hovered=m_hoverHelpIdx==i;
+                        if (hovered) ctx->FillRoundedRectangle(D2D1::RoundedRect(
+                            {pr.x*s,y*s,(pr.x+pr.w)*s,(y+pr.h)*s},12*s,12*s),pillHoverB.get());
+                        if (j && !hovered && m_hoverHelpIdx!=i-1)
+                            ctx->DrawLine({(left+50)*s,(y-4)*s},{(left+350)*s,(y-4)*s},sepB.get(),line);
+                        search_symbols::Paint(ctx,hint.symbol,left*s,(y+14)*s,36*s,whiteB.get());
+                        textAt(hint.code,m_helpCodeFmt.get(),textB.get(),left+50,y+9,left+324,y+32);
+                        textAt(hint.desc,m_helpDescFmt.get(),subB.get(),left+50,y+31,left+324,y+54);
+                        MacIcons::DrawChevron(ctx,(left+343)*s,(y+32)*s,10*s,hovered ? accentB.get() : mutedB.get());
                     }
                 }
             } else if (TotalRowCount() == 0) {
                 const wchar_t* emptyMsg = m_searchingFiles
-                                              ? L"正在极速检索全盘文件..."
-                                              : L"未找到匹配的文件或文件夹，可尝试缩短关键词或切换类型";
+                                              ? L"正在搜索文件…"
+                                              : L"没有匹配的文件。试试更短的关键词或切换类型。";
                 if (m_helpTitleFmt) {
                     ctx->DrawTextW(emptyMsg, static_cast<UINT32>(wcslen(emptyMsg)), m_helpTitleFmt.get(),
                                    D2D1::RectF(40.0f * s, 276.0f * s, (kCardW - 40.0f) * s, 312.0f * s),
@@ -974,13 +1128,15 @@ void QuickSearchWindow::Redraw() {
                     const float icoY = (ryDip + 7.0f) * s;
                     const float icoSz = 34.0f * s;
                     if (const IconBitmap* ico = GetOrLoadFileIcon(hit)) {
-                        winrt::com_ptr<ID2D1Bitmap1> bmp;
-                        if (SUCCEEDED(ctx->CreateBitmap(
+                        auto& cached = m_gpuBitmapCache[ico];
+                        if (!cached) {
+                            ctx->CreateBitmap(
                                 D2D1::SizeU(static_cast<UINT32>(ico->width), static_cast<UINT32>(ico->height)),
-                                ico->bgra.data(), static_cast<UINT32>(ico->width) * 4, bmpProps, bmp.put())) &&
-                            bmp) {
+                                ico->bgra.data(), static_cast<UINT32>(ico->width) * 4, bmpProps, cached.put());
+                        }
+                        if (cached) {
                             const D2D1_RECT_F dst = D2D1::RectF(icoX, icoY, icoX + icoSz, icoY + icoSz);
-                            ctx->DrawBitmap(bmp.get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                            ctx->DrawBitmap(cached.get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                         }
                     } else {
                         ctx->FillRoundedRectangle(
@@ -1046,9 +1202,9 @@ void QuickSearchWindow::Redraw() {
         } else {
             // 剪贴板模式列表（同样置顶支持实时算式计算结果，完全贴合图 4 场景！）
             if (TotalRowCount() == 0) {
-                const wchar_t* emptyMsg = m_query.empty()
-                                              ? L"暂无剪贴板历史，复制文字、截图或文件后会自动收录"
-                                              : L"未找到匹配的剪贴板记录";
+                const wchar_t* emptyMsg = m_waitingForFocus ? L"点按搜索框后显示剪贴板历史" :
+                    (m_query.empty() ? L"复制文字、截图或文件后，记录会显示在这里"
+                                     : L"未找到匹配的剪贴板记录");
                 if (m_helpTitleFmt) {
                     ctx->DrawTextW(emptyMsg, static_cast<UINT32>(wcslen(emptyMsg)), m_helpTitleFmt.get(),
                                    D2D1::RectF(40.0f * s, 276.0f * s, (kCardW - 40.0f) * s, 312.0f * s),
@@ -1086,12 +1242,14 @@ void QuickSearchWindow::Redraw() {
 
                     const IconBitmap* thumb = GetOrLoadClipboardThumb(item);
                     if (thumb) {
-                        winrt::com_ptr<ID2D1Bitmap1> bmp;
-                        if (SUCCEEDED(ctx->CreateBitmap(
+                        auto& cached = m_gpuBitmapCache[thumb];
+                        if (!cached) {
+                            ctx->CreateBitmap(
                                 D2D1::SizeU(static_cast<UINT32>(thumb->width), static_cast<UINT32>(thumb->height)),
-                                thumb->bgra.data(), static_cast<UINT32>(thumb->width) * 4, bmpProps, bmp.put())) &&
-                            bmp) {
-                            ctx->DrawBitmap(bmp.get(), &icoRc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                                thumb->bgra.data(), static_cast<UINT32>(thumb->width) * 4, bmpProps, cached.put());
+                        }
+                        if (cached) {
+                            ctx->DrawBitmap(cached.get(), &icoRc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                         }
                     } else {
                         D2D1_COLOR_F badgeCol = D2D1::ColorF(0.28f, 0.56f, 1.0f, 0.28f);
@@ -1197,33 +1355,30 @@ void QuickSearchWindow::Redraw() {
         const float footCenterY = (kFooterDividerY + (kCardH - kFooterDividerY) * 0.5f) * s;
         float fx = 20.0f * s;
         IDWriteFactory* dw = m_gfx ? m_gfx->DWriteFactory() : nullptr;
-        if (isFiles) {
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"↵", L"打开",
-                              dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Ctrl ↵",
-                              L"打开位置", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Ctrl C",
-                              L"复制路径", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Tab",
-                              L"切换类型", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Shift Tab",
-                              L"剪贴板", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Esc", L"关闭",
-                              dark, s, textB.get(), subB.get());
-        } else {
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"↵",
-                              L"直接粘贴", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Ctrl C",
-                              L"仅复制", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Ctrl P",
-                              L"置顶", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Tab",
-                              L"切换类型", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Shift Tab",
-                              L"文件", dark, s, textB.get(), subB.get());
-            DrawCompactKeycap(ctx, dw, m_footerKeyFmt.get(), m_footerLblFmt.get(), fx, footCenterY, L"Esc", L"关闭",
-                              dark, s, textB.get(), subB.get());
+        auto hint=[&](const wchar_t* key,const wchar_t* action){
+            DrawCompactKeycap(ctx,dw,m_footerKeyFmt.get(),m_footerLblFmt.get(),fx,footCenterY,key,
+                              action,dark,s,textB.get(),subB.get());
+        };
+        if (m_waitingForFocus) {
+            hint(L"点击搜索框",L"开始输入");
+            hint(L"点击窗口外",L"关闭");
+            return;
         }
+        if (hasCalc && m_selectedIndex==0) {
+            hint(L"↵",isFiles ? L"复制结果" : L"粘贴结果");
+            hint(L"Ctrl ↵",m_isConversion ? L"复制换算" : L"复制算式");
+            hint(L"Ctrl C",L"复制结果");
+        } else if (TotalRowCount()>0) {
+            hint(L"↵",isFiles ? L"打开" : L"直接粘贴");
+            if (isFiles) hint(L"Ctrl ↵",L"打开位置");
+            hint(L"Ctrl C",isFiles ? L"复制路径" : L"仅复制");
+            if (!isFiles) hint(L"Ctrl P",L"置顶");
+        } else if (isFiles && m_query.empty() && !m_helpExamplePills.empty()) {
+            hint(L"点击",L"试用示例");
+        }
+        if (!hasCalc || m_selectedIndex!=0) hint(L"Tab",L"切换类型");
+        hint(L"Shift Tab",isFiles ? L"剪贴板" : L"文件");
+        hint(L"Esc",m_query.empty() ? L"关闭" : L"清空");
 
         // 右下角智能场景识别 / 轻提示标签
         const bool hasToast = !m_toastMessage.empty() && GetTickCount64() < m_toastExpireMs;
@@ -1239,20 +1394,43 @@ void QuickSearchWindow::Redraw() {
 
 void QuickSearchWindow::ExecuteSelectedFile(int index, bool revealInExplorer) {
     if (index < 0 || static_cast<size_t>(index) >= m_fileHits.size()) return;
-    const std::wstring path = m_fileHits[static_cast<size_t>(index)].fullPath;
-    Hide();
-    if (revealInExplorer) {
-        const std::wstring args = L"/select,\"" + path + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-    } else {
-        ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    OpenSearchPath(m_fileHits[static_cast<size_t>(index)].fullPath, revealInExplorer);
+}
+
+void QuickSearchWindow::OpenSearchPath(std::wstring path, bool reveal) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        SetToast(L"找不到文件或无法访问，请检查位置和磁盘连接");
+        return;
     }
+    const auto args = L"/select,\"" + path + L"\"";
+    SHELLEXECUTEINFOW info{sizeof(info)};
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.hwnd = m_hwnd;
+    info.lpVerb = L"open";
+    info.lpFile = reveal ? L"explorer.exe" : path.c_str();
+    info.lpParameters = reveal ? args.c_str() : nullptr;
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) Hide();
+    else if (GetLastError() != ERROR_CANCELLED) SetToast(L"打开失败，请检查文件权限或默认打开方式");
+}
+
+std::wstring QuickSearchWindow::RowIdentity(int index) const {
+    if (index < 0 || index >= TotalRowCount()) return {};
+    if (HasCalcRow()) {
+        if (index == 0) return L"calc:" + m_query;
+        --index;
+    }
+    if (m_mode == file_search_logic::QuickSearchMode::Files)
+        return L"file:" + m_fileHits[static_cast<size_t>(index)].fullPath;
+    return L"clip:" + m_clipHits[static_cast<size_t>(index)].id;
 }
 
 void QuickSearchWindow::CopySelectedFilePath(int index) {
     if (index < 0 || static_cast<size_t>(index) >= m_fileHits.size()) return;
-    if (CopyUnicodeText(m_hwnd, m_fileHits[static_cast<size_t>(index)].fullPath)) {
+    if (clipboard_io::WriteText(m_hwnd, m_fileHits[static_cast<size_t>(index)].fullPath)) {
         SetToast(L"已复制完整路径");
+    } else {
+        SetToast(L"复制失败，请重试");
     }
 }
 
@@ -1260,62 +1438,98 @@ void QuickSearchWindow::CopySelectedFileObject(int index) {
     if (index < 0 || static_cast<size_t>(index) >= m_fileHits.size()) return;
     if (CopySingleFileToClipboardDrop(m_hwnd, m_fileHits[static_cast<size_t>(index)].fullPath)) {
         SetToast(L"已复制文件到剪贴板");
+    } else {
+        SetToast(L"复制失败，请重试");
     }
+}
+
+bool QuickSearchWindow::CopyClipboardEntry(const std::wstring& id) {
+    // 部分文件记录需要确认。弹窗临时取得焦点时保留当前搜索结果。
+    const bool suppressed = m_suppressDeactivate;
+    m_suppressDeactivate = true;
+    bool cancelled = false;
+    const bool copied = m_clipboard->CopyItemToClipboard(id, m_hwnd, &cancelled);
+    m_suppressDeactivate = suppressed;
+    if (!copied && !cancelled) SetToast(L"复制失败，请检查原文件或稍后重试");
+    return copied;
 }
 
 void QuickSearchWindow::ExecuteSelectedClipboard(int index, bool autoPaste) {
     if (!m_clipboard || index < 0 || static_cast<size_t>(index) >= m_clipHits.size()) return;
     const std::wstring id = m_clipHits[static_cast<size_t>(index)].id;
-    const HWND pasteTarget = m_previousForegroundHwnd;
-    if (!m_clipboard->CopyItemToClipboard(id)) return;
+    if (!CopyClipboardEntry(id)) return;
+    if (autoPaste && OriginalTargetValid()) PrepareAutoPaste();
+    else Hide();
+}
 
-    Hide();
-    if (autoPaste && pasteTarget && IsWindow(pasteTarget)) {
-        m_pendingPasteTarget = pasteTarget;
-        SetForegroundWindow(pasteTarget);
-        SetTimer(m_hwnd, kTimerAutoPaste, 55, nullptr);
+bool QuickSearchWindow::OriginalTargetValid() const {
+    if (!m_previousForegroundHwnd || m_previousForegroundHwnd==m_hwnd || !m_previousThread || !m_previousProcess) return false;
+    DWORD process=0;
+    return GetWindowThreadProcessId(m_previousForegroundHwnd,&process)==m_previousThread && process==m_previousProcess;
+}
+
+void QuickSearchWindow::PrepareAutoPaste() {
+    if (GetForegroundWindow()!=m_hwnd || !OriginalTargetValid()) {
+        SetToast(L"已复制，请在目标窗口粘贴");
+        return;
     }
+    if (IsTargetWindowHigherIntegrityThanSelf(m_previousForegroundHwnd)) {
+        SetToast(L"已复制，请在管理员窗口按 Ctrl+V");
+        return;
+    }
+    m_pendingPasteTarget=m_previousForegroundHwnd;
+    m_pendingPasteSequence=GetClipboardSequenceNumber();
+    m_pendingPasteDeadlineMs=GetTickCount64()+220;
+    // Restore focus once. Never take it back if the user has switched apps.
+    SetForegroundWindow(m_pendingPasteTarget);
+    Hide();
+    if (!SetTimer(m_hwnd,kTimerAutoPaste,20,nullptr)) m_pendingPasteTarget=nullptr;
 }
 
 void QuickSearchWindow::PerformDeferredAutoPaste() {
-    KillTimer(m_hwnd, kTimerAutoPaste);
-    HWND target = m_pendingPasteTarget;
-    m_pendingPasteTarget = nullptr;
-    if (!target || !IsWindow(target)) return;
-
-    if (m_callbacks.onBeforeSyntheticPaste) {
-        m_callbacks.onBeforeSyntheticPaste();
+    using namespace paste_guard;
+    const HWND target=m_pendingPasteTarget;
+    const HWND foreground=GetForegroundWindow();
+    auto focus=(!foreground || foreground==m_hwnd) ? Focus::Transition : Focus::Other;
+    if (target && foreground==target) {
+        GUITHREADINFO info{sizeof(info)};
+        focus=Focus::Original;
+        if (m_previousFocus) {
+            if (!GetGUIThreadInfo(m_previousThread,&info) || !info.hwndFocus) focus=Focus::Transition;
+            else if (info.hwndFocus!=m_previousFocus) focus=Focus::Other;
+        }
     }
+    bool held=false;
+    for (int vk : {VK_CONTROL,VK_SHIFT,VK_MENU,VK_LWIN,VK_RWIN,static_cast<int>('V')})
+        held |= (GetAsyncKeyState(vk)&0x8000)!=0;
+    const auto decision=Check({target && target==m_previousForegroundHwnd && OriginalTargetValid(),
+        m_pendingPasteSequence && m_pendingPasteSequence==GetClipboardSequenceNumber(),
+        GetTickCount64()>=m_pendingPasteDeadlineMs,focus,held});
+    if (decision==Decision::Wait) return;
+    KillTimer(m_hwnd,kTimerAutoPaste);
+    m_pendingPasteTarget=nullptr;
+    if (decision!=Decision::Paste) return;
 
-    if (GetForegroundWindow() != target) {
-        SetForegroundWindow(target);
+    // Respect physically held modifiers. Only release keys pressed by this sequence.
+    INPUT keys[4]{};
+    for (auto& input : keys) input.type=INPUT_KEYBOARD;
+    keys[0].ki.wVk=keys[3].ki.wVk=VK_CONTROL;
+    keys[1].ki.wVk=keys[2].ki.wVk='V';
+    keys[2].ki.dwFlags=keys[3].ki.dwFlags=KEYEVENTF_KEYUP;
+    if (m_callbacks.onBeforeSyntheticPaste) m_callbacks.onBeforeSyntheticPaste();
+    if (GetForegroundWindow()!=target || GetClipboardSequenceNumber()!=m_pendingPasteSequence || !OriginalTargetValid()) return;
+    const UINT sent=SendInput(ARRAYSIZE(keys),keys,sizeof(INPUT));
+    if (sent>0 && sent<ARRAYSIZE(keys)) {
+        if (sent==2) SendInput(2,keys+2,sizeof(INPUT));
+        else SendInput(1,keys+3,sizeof(INPUT));
     }
-
-    // 释放可能残留的修饰键，再发送干净的 Ctrl+V
-    std::vector<INPUT> seq;
-    seq.reserve(8);
-    auto pushKey = [&](WORD vk, DWORD flags) {
-        INPUT in{};
-        in.type = INPUT_KEYBOARD;
-        in.ki.wVk = vk;
-        in.ki.dwFlags = flags;
-        seq.push_back(in);
-    };
-    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) pushKey(VK_SHIFT, KEYEVENTF_KEYUP);
-    if (GetAsyncKeyState(VK_MENU) & 0x8000) pushKey(VK_MENU, KEYEVENTF_KEYUP);
-    if (GetAsyncKeyState(VK_LWIN) & 0x8000) pushKey(VK_LWIN, KEYEVENTF_KEYUP);
-    if (GetAsyncKeyState(VK_RWIN) & 0x8000) pushKey(VK_RWIN, KEYEVENTF_KEYUP);
-
-    pushKey(VK_CONTROL, 0);
-    pushKey('V', 0);
-    pushKey('V', KEYEVENTF_KEYUP);
-    pushKey(VK_CONTROL, KEYEVENTF_KEYUP);
-    SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
 }
 
 void QuickSearchWindow::ShowFileContextMenu(int index, POINT screenPt) {
     if (index < 0 || static_cast<size_t>(index) >= m_fileHits.size()) return;
-    m_selectedIndex = index;
+    // 模块7 #1：右键回调按稳定完整路径而非易变数组下标执行，避免异步刷新期间错操作文件
+    const std::wstring targetPath = m_fileHits[static_cast<size_t>(index)].fullPath;
+    m_selectedIndex = index + (HasCalcRow() ? 1 : 0);
     Redraw();
 
     std::vector<ContextMenuItem> items = {
@@ -1326,12 +1540,21 @@ void QuickSearchWindow::ShowFileContextMenu(int index, POINT screenPt) {
         {kCtxCopyFileDrop, L"复制文件（可直接在微信/文件夹粘贴）", true, false, false, false},
     };
     m_suppressDeactivate = true;
-    m_ctxMenu.Show(screenPt.x, screenPt.y, items, m_theme, m_dpiScale, [this, index](int cmdId) {
+    m_ctxMenu.Show(screenPt.x, screenPt.y, items, m_theme, m_dpiScale, [this, targetPath](int cmdId) {
         m_suppressDeactivate = false;
-        if (cmdId == kCtxOpenFile) ExecuteSelectedFile(index, false);
-        else if (cmdId == kCtxRevealFolder) ExecuteSelectedFile(index, true);
-        else if (cmdId == kCtxCopyPath) CopySelectedFilePath(index);
-        else if (cmdId == kCtxCopyFileDrop) CopySelectedFileObject(index);
+        if (cmdId == kCtxOpenFile) {
+            OpenSearchPath(targetPath, false);
+            return;
+        } else if (cmdId == kCtxRevealFolder) {
+            OpenSearchPath(targetPath, true);
+            return;
+        } else if (cmdId == kCtxCopyPath) {
+            if (clipboard_io::WriteText(m_hwnd, targetPath)) SetToast(L"已复制路径到剪贴板");
+            else SetToast(L"复制失败，请重试");
+        } else if (cmdId == kCtxCopyFileDrop) {
+            if (CopySingleFileToClipboardDrop(m_hwnd, targetPath)) SetToast(L"已复制文件到剪贴板");
+            else SetToast(L"复制失败，请重试");
+        }
         if (m_visible && m_hwnd) {
             SetForegroundWindow(m_hwnd);
             SetFocus(m_hwnd);
@@ -1353,7 +1576,23 @@ LRESULT CALLBACK QuickSearchWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
 }
 
 LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const auto hitResult = [&](float x, float y) {
+        const float right = kCardW - (TotalRowCount() > kVisibleRows ? 22.0f : 14.0f);
+        return result_row::Grid{12, right, kListTopY, kRowH, kRowH - 4, kVisibleRows}.Hit(x, y);
+    };
+    constexpr int clearAction=1, filesAction=2, clipAction=3, categoryAction=100, helpAction=300;
+    const auto hitCommand = [&](float x,float y) -> int {
+        if (!m_query.empty() && PointInRect(x,y,kCardW-254,24,24,26)) return clearAction;
+        const auto hit=[&](const PillRect& p){return PointInRect(x,y,p.x,p.y,p.w,p.h);};
+        if (hit(m_modeFilePill)) return filesAction;
+        if (hit(m_modeClipPill)) return clipAction;
+        for (const auto& pr:m_categoryPills) if (hit(pr))
+            return categoryAction+pr.id+(m_mode==file_search_logic::QuickSearchMode::Clipboard ? 100 : 0);
+        for (const auto& pr:m_helpExamplePills) if (hit(pr)) return helpAction+pr.id;
+        return -1;
+    };
     auto scheduleSearch = [&]() {
+        m_pressedCommand=-1;
         m_selectedIndex = 0;
         m_scrollOffset = 0;
         m_caretBlinkOn = true;
@@ -1363,8 +1602,10 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             RebuildClipboardResults();
             Redraw();
         } else {
-            // 25ms 极短防抖：连续打字只跑最新一次全盘扫描，体验依然零延迟
-            SetTimer(hwnd, kTimerSearchDebounce, 25, nullptr);
+            // 防抖期间也不能让 Enter 或点击打开上一条查询的文件。
+            InvalidateFileResults();
+            m_searchingFiles = !m_query.empty() || m_fileCategory != file_search_logic::FileCategory::All;
+            if (m_searchingFiles && !SetTimer(hwnd, kTimerSearchDebounce, 25, nullptr)) TriggerSearchNow();
             Redraw();
         }
         SyncImePos();
@@ -1373,13 +1614,61 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
     switch (msg) {
         case WM_ERASEBKGND: return 1;
 
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && m_visible && !m_suppressDeactivate) {
-                Hide();
+        case WM_INPUT: {
+            // A complete tap can land between two WM_TIMER ticks. Only inspect
+            // button-down packets while Windows is still withholding focus.
+            if (m_promptMouse && m_waitingForFocus && m_visible &&
+                search_activation::CurrentInput(static_cast<DWORD>(m_activationStarted),
+                                                static_cast<DWORD>(GetMessageTime()))) {
+                RAWINPUT raw{};
+                UINT size=sizeof(raw);
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam),RID_INPUT,&raw,&size,
+                                    sizeof(RAWINPUTHEADER))!=static_cast<UINT>(-1) &&
+                    raw.header.dwType==RIM_TYPEMOUSE &&
+                    (raw.data.mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN |
+                         RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN))) {
+                    const DWORD pos=GetMessagePos();
+                    const POINT point{GET_X_LPARAM(pos),GET_Y_LPARAM(pos)};
+                    if (WindowFromPoint(point)!=hwnd) CheckActivation(true);
+                }
+            }
+            return DefWindowProcW(hwnd,msg,wParam,lParam);
+        }
+
+        case WM_SETTINGCHANGE:
+            if (wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DPICHANGED:
+        case WM_DISPLAYCHANGE:
+            if (m_visible && IsWindowVisible(m_hwnd)) {
+                m_monitor=(msg==WM_DPICHANGED && lParam)
+                    ? MonitorFromRect(reinterpret_cast<const RECT*>(lParam),MONITOR_DEFAULTTONEAREST)
+                    : MonitorFromWindow(m_hwnd,MONITOR_DEFAULTTONEAREST);
+                FitAndPosition(false);
+                Redraw();
+                SyncImePos();
             }
             return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam)==WA_INACTIVE) {
+                if (m_visible && !m_suppressDeactivate) Hide();
+                return 0;
+            }
+            // Default activation gives the editor keyboard focus on click.
+            // A pending foreground transition can complete after WM_ACTIVATE.
+            if (m_waitingForFocus) CheckActivation();
+            return DefWindowProcW(hwnd,msg,wParam,lParam);
 
         case WM_TIMER:
+            if (wParam==kTimerActivation) { CheckActivation(); return 0; }
+            if (wParam == kTimerModeLens) {
+                if (!m_visible || !m_modeLens.Running(GetTickCount64()) || mac_hig::a11y::ReducedMotion()) {
+                    KillTimer(hwnd, kTimerModeLens);
+                    m_modeLens = {};
+                }
+                if (m_visible) Redraw();
+                return 0;
+            }
             if (wParam == kTimerCaret) {
                 if (m_visible) {
                     m_caretBlinkOn = !m_caretBlinkOn;
@@ -1413,19 +1702,20 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             break;
 
         case kMsgSearchResults: {
+            if (!m_asyncState) return 0;
             std::vector<FileSearchHit> arrived;
             uint64_t gen = 0;
             {
-                std::lock_guard<std::mutex> lock(m_pendingResultMutex);
-                if (!m_hasPendingFileHits) return 0;
-                gen = m_pendingResultGen;
-                arrived = std::move(m_pendingFileHits);
-                m_hasPendingFileHits = false;
+                std::lock_guard<std::mutex> lock(m_asyncState->mu);
+                if (!m_asyncState->hasPending) return 0;
+                gen = m_asyncState->pendingGen;
+                arrived = std::move(m_asyncState->pendingHits);
+                m_asyncState->hasPending = false;
             }
             if (gen == m_activeQueryGen && m_visible &&
                 m_mode == file_search_logic::QuickSearchMode::Files) {
                 m_fileHits = std::move(arrived);
-                m_searchingFiles = false;
+                m_searchingFiles = m_refreshWhenReady && m_fileHits.empty();
                 const int cnt = TotalRowCount();
                 m_selectedIndex = (cnt > 0) ? std::clamp(m_selectedIndex, 0, cnt - 1) : 0;
                 EnsureSelectionVisible();
@@ -1436,44 +1726,35 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case kMsgIndexStatus: {
             if (m_visible) {
+                // 冷启动期间首轮可能只查到部分卷。全部就绪后只补查一次。
+                if (m_refreshWhenReady && m_fileIndex && m_fileIndex->Stats().ready) {
+                    TriggerSearchNow();
+                    Redraw();
+                }
                 // 合并高频索引进度更新，每 250ms 最多刷一次状态计数
                 SetTimer(hwnd, kTimerStatusThrottle, 250, nullptr);
             }
             return 0;
         }
 
+        case WM_IME_SETCONTEXT:
+            return DefWindowProcW(hwnd,msg,wParam,query_ime::InlineContext(lParam));
+
         case WM_IME_STARTCOMPOSITION:
             SyncImePos();
             return 0;
 
         case WM_IME_COMPOSITION: {
-            if (HIMC himc = ImmGetContext(hwnd)) {
-                if (lParam & GCS_RESULTSTR) {
-                    const LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
-                    if (bytes > 0) {
-                        std::wstring committed(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, committed.data(), static_cast<DWORD>(bytes));
-                        m_editState.imeComp.clear();
-                        if (text_edit::InsertText(m_query, m_editState, committed, 128)) {
-                            scheduleSearch();
-                        }
-                    }
-                } else if (lParam & GCS_COMPSTR) {
-                    const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
-                    if (bytes > 0) {
-                        std::wstring comp(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
-                        ImmGetCompositionStringW(himc, GCS_COMPSTR, comp.data(), static_cast<DWORD>(bytes));
-                        m_editState.imeComp = std::move(comp);
-                    } else {
-                        m_editState.imeComp.clear();
-                    }
-                    m_caretBlinkOn = true;
-                    Redraw();
-                    SyncImePos();
-                }
-                ImmReleaseContext(hwnd, himc);
+            const auto change = query_ime::Process(hwnd, m_query, m_editState, 128, lParam, query_ime::Mode::Direct);
+            if (change.committed) {
+                scheduleSearch();
+            } else if (change.redraw) {
+                m_caretBlinkOn = true;
+                Redraw();
+                SyncImePos();
             }
-            return 0;
+            if (change.handled) return 0;
+            break;
         }
 
         case WM_IME_ENDCOMPOSITION:
@@ -1484,6 +1765,7 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
 
         case WM_KEYDOWN: {
+            if (query_ime::OwnsKey(m_editState, wParam)) break;
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
@@ -1528,7 +1810,7 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (ctrl && wParam == 'C') {
                 if (m_editState.HasSelection()) {
                     const std::wstring sel = text_edit::GetSelectedText(m_query, m_editState);
-                    if (!sel.empty()) CopyUnicodeText(hwnd, sel);
+                    if (!sel.empty() && !clipboard_io::WriteText(hwnd, sel)) SetToast(L"复制失败，请重试");
                 } else if (HasCalcRow() && m_selectedIndex == 0) {
                     ExecuteCalcResult(false, false);
                 } else if (m_mode == file_search_logic::QuickSearchMode::Files) {
@@ -1537,7 +1819,7 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (m_clipboard) {
                     const int clipIdx = m_selectedIndex - (HasCalcRow() ? 1 : 0);
                     if (clipIdx >= 0 && static_cast<size_t>(clipIdx) < m_clipHits.size()) {
-                        if (m_clipboard->CopyItemToClipboard(m_clipHits[static_cast<size_t>(clipIdx)].id)) {
+                        if (CopyClipboardEntry(m_clipHits[static_cast<size_t>(clipIdx)].id)) {
                             SetToast(L"已复制到剪贴板");
                         }
                     }
@@ -1546,22 +1828,16 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             if (ctrl && wParam == 'X' && m_editState.HasSelection()) {
                 const std::wstring sel = text_edit::GetSelectedText(m_query, m_editState);
-                if (!sel.empty()) CopyUnicodeText(hwnd, sel);
+                if (sel.empty() || !clipboard_io::WriteText(hwnd, sel)) {
+                    SetToast(L"无法写入剪贴板，选中文字已保留");
+                    return 0;
+                }
                 if (text_edit::DeleteSelection(m_query, m_editState)) scheduleSearch();
                 return 0;
             }
             if (ctrl && wParam == 'V') {
-                if (OpenClipboard(hwnd)) {
-                    std::wstring piece;
-                    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                        if (const auto* wtxt = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                            for (size_t i = 0; wtxt[i] && piece.size() < 128; ++i) {
-                                if (wtxt[i] >= 32 && wtxt[i] != L'\r' && wtxt[i] != L'\n') piece.push_back(wtxt[i]);
-                            }
-                            GlobalUnlock(hData);
-                        }
-                    }
-                    CloseClipboard();
+                {
+                    const auto piece = clipboard_io::ReadText(hwnd, 128);
                     if (!piece.empty() && text_edit::InsertText(m_query, m_editState, piece, 128)) {
                         scheduleSearch();
                     }
@@ -1569,8 +1845,9 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
             if (ctrl && wParam == 'P' && m_mode == file_search_logic::QuickSearchMode::Clipboard && m_clipboard) {
-                if (m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < m_clipHits.size()) {
-                    const auto& it = m_clipHits[static_cast<size_t>(m_selectedIndex)];
+                const int clipIdx = m_selectedIndex - (HasCalcRow() ? 1 : 0);
+                if (clipIdx >= 0 && static_cast<size_t>(clipIdx) < m_clipHits.size()) {
+                    const auto& it = m_clipHits[static_cast<size_t>(clipIdx)];
                     const bool willPin = !it.pinned;
                     m_clipboard->TogglePin(it.id);
                     RebuildClipboardResults();
@@ -1607,9 +1884,10 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
             if (wParam == VK_DELETE) {
+                const int clipIdx = m_selectedIndex - (HasCalcRow() ? 1 : 0);
                 if (m_mode == file_search_logic::QuickSearchMode::Clipboard && m_query.empty() && m_clipboard &&
-                    m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < m_clipHits.size()) {
-                    m_clipboard->RemoveItem(m_clipHits[static_cast<size_t>(m_selectedIndex)].id);
+                    clipIdx >= 0 && static_cast<size_t>(clipIdx) < m_clipHits.size()) {
+                    m_clipboard->RemoveItem(m_clipHits[static_cast<size_t>(clipIdx)].id);
                     RebuildClipboardResults();
                     SetToast(L"已删除该条剪贴板记录");
                 } else if (text_edit::DeleteForward(m_query, m_editState)) {
@@ -1658,8 +1936,8 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (ctrl && m_clipboard && m_selectedIndex >= calcOff &&
                            static_cast<size_t>(m_selectedIndex - calcOff) < m_clipHits.size()) {
                     const std::wstring id = m_clipHits[static_cast<size_t>(m_selectedIndex - calcOff)].id;
-                    Hide();
-                    m_clipboard->OpenItem(id);
+                    if (m_clipboard->OpenItem(id)) Hide();
+                    else SetToast(L"打开失败，请检查原文件或默认应用");
                 } else {
                     ExecuteSelectedClipboard(m_selectedIndex - calcOff, true);
                 }
@@ -1672,7 +1950,7 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             const wchar_t ch = static_cast<wchar_t>(wParam);
             if (ch >= 32 && ch != 127) {
                 m_editState.imeComp.clear();
-                if (text_edit::InsertText(m_query, m_editState, std::wstring(1, ch), 128)) {
+                if (text_edit::InsertChar(m_query, m_editState, ch, 128)) {
                     scheduleSearch();
                 }
             }
@@ -1693,11 +1971,27 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            m_draggingWindow = m_selectingQuery = false;
+            m_pressedResult = -1;
+            m_pressedIdentity.clear();
+            m_pressedCommand=-1;
+            m_rightIdentity.clear();
+            return 0;
         case WM_LBUTTONDOWN: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
 
+            m_pressedCommand=hitCommand(lx,ly);
+            const int slot = hitResult(lx, ly);
+            m_pressedResult = slot < 0 ? -1 : m_scrollOffset + slot;
+            m_pressedIdentity = RowIdentity(m_pressedResult);
+            if (m_pressedCommand>=0 || !m_pressedIdentity.empty()) {
+                SetCapture(hwnd);
+                return 0;
+            }
             // 搜索输入框光标定位/框选
             const float inputRightDip = kCardW - 228.0f;
             if (ly >= kSearchTop && ly <= kSearchBottom && lx >= 50.0f && lx <= inputRightDip - 28.0f) {
@@ -1788,8 +2082,7 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
 
             int nextHoverRow = -1;
-            if (ly >= kListTopY && ly < kFooterDividerY) {
-                const int slot = static_cast<int>((ly - kListTopY) / kRowH);
+            if (const int slot = hitResult(lx, ly); slot >= 0) {
                 const int idx = m_scrollOffset + slot;
                 const int total = TotalRowCount();
                 if (slot >= 0 && slot < kVisibleRows && idx >= 0 && idx < total) {
@@ -1824,22 +2117,21 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
 
-            // 清空按钮
-            const float inputRightDip = kCardW - 228.0f;
-            if (!m_query.empty() && PointInRect(lx, ly, inputRightDip - 26.0f, 24.0f, 24.0f, 26.0f)) {
+            const int pressed = m_pressedResult;
+            m_pressedResult = -1;
+            const std::wstring identity = std::move(m_pressedIdentity);
+            const int action=std::exchange(m_pressedCommand,-1);
+            if (GetCapture()==hwnd) ReleaseCapture();
+            if (hitCommand(lx,ly)!=action) return 0;
+            if (action==clearAction) {
                 m_query.clear();
                 m_editState.ResetToEnd(0);
                 scheduleSearch();
                 return 0;
             }
 
-            // 模式切换分段胶囊
-            if (PointInRect(lx, ly, m_modeFilePill.x, m_modeFilePill.y, m_modeFilePill.w, m_modeFilePill.h)) {
-                SwitchMode(file_search_logic::QuickSearchMode::Files);
-                return 0;
-            }
-            if (PointInRect(lx, ly, m_modeClipPill.x, m_modeClipPill.y, m_modeClipPill.w, m_modeClipPill.h)) {
-                SwitchMode(file_search_logic::QuickSearchMode::Clipboard);
+            if (action==filesAction || action==clipAction) {
+                SwitchMode(action==filesAction ? file_search_logic::QuickSearchMode::Files : file_search_logic::QuickSearchMode::Clipboard);
                 return 0;
             }
 
@@ -1871,9 +2163,9 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
 
             // 列表项点击直接复制计算结果/打开文件/粘贴剪贴板
-            if (ly >= kListTopY && ly < kFooterDividerY) {
-                const int slot = static_cast<int>((ly - kListTopY) / kRowH);
+            if (const int slot = hitResult(lx, ly); slot >= 0) {
                 const int idx = m_scrollOffset + slot;
+                if (idx != pressed || identity.empty() || identity != RowIdentity(idx)) return 0;
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 const int calcOff = HasCalcRow() ? 1 : 0;
                 if (HasCalcRow() && idx == 0) {
@@ -1893,12 +2185,24 @@ LRESULT QuickSearchWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
+        case WM_RBUTTONDOWN: {
+            const float x=(GET_X_LPARAM(lParam)-m_glass.ShadowPadPx())/m_dpiScale;
+            const float y=(GET_Y_LPARAM(lParam)-m_glass.ShadowPadPx())/m_dpiScale;
+            const auto slot=hitResult(x,y);
+            m_rightIdentity=slot<0 ? std::wstring{} : RowIdentity(m_scrollOffset+slot);
+            if (!m_rightIdentity.empty()) SetCapture(hwnd);
+            return 0;
+        }
         case WM_RBUTTONUP: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            if (m_mode == file_search_logic::QuickSearchMode::Files && ly >= kListTopY && ly < kFooterDividerY) {
-                const int slot = static_cast<int>((ly - kListTopY) / kRowH);
+            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
+            const auto identity=std::exchange(m_rightIdentity,{});
+            if (GetCapture()==hwnd) ReleaseCapture();
+            if (identity.empty()) return 0;
+            if (const int slot = hitResult(lx, ly); slot >= 0 && m_mode == file_search_logic::QuickSearchMode::Files) {
                 const int idx = m_scrollOffset + slot;
+                if (identity!=RowIdentity(idx)) return 0;
                 const int calcOff = HasCalcRow() ? 1 : 0;
                 const int fileIdx = idx - calcOff;
                 if (fileIdx >= 0 && static_cast<size_t>(fileIdx) < m_fileHits.size()) {

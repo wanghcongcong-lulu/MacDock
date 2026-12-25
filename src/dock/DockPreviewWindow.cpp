@@ -20,6 +20,8 @@ constexpr float kCardW = 212.0f;
 constexpr float kCardH = 156.0f;
 constexpr float kHeaderH = 26.0f;
 constexpr float kCloseRadius = 6.5f;
+constexpr UINT_PTR kThumbRetry = 1;
+constexpr unsigned kMaxThumbRetries = 8;
 
 }  // namespace
 
@@ -52,6 +54,8 @@ void DockPreviewWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graph
 }
 
 void DockPreviewWindow::UnregisterThumbnails() {
+    if (m_hwnd && m_thumbRetries) KillTimer(m_hwnd, kThumbRetry);
+    m_thumbRetries = 0;
     for (auto& c : m_cards) {
         if (c.thumb) {
             DwmUnregisterThumbnail(c.thumb);
@@ -61,22 +65,53 @@ void DockPreviewWindow::UnregisterThumbnails() {
     m_cards.clear();
 }
 
+bool DockPreviewWindow::MatchesWindows(const std::vector<TrackedWindow>& windows, float dpiScale) const {
+    if (!m_visible || m_dpiScale != std::max(1.0f, dpiScale) || m_cards.size() != std::min<size_t>(5, windows.size())) {
+        return false;
+    }
+    for (size_t i = 0; i < m_cards.size(); ++i) {
+        const auto& bound = m_cards[i].win;
+        const auto& candidate = windows[i];
+        const bool sameContent = (!bound.contentWindow && !candidate.contentWindow) ||
+                                 activation_policy::Same(bound.contentWindow, candidate.contentWindow);
+        if (bound.hwnd != candidate.hwnd || bound.pid != candidate.pid || !sameContent ||
+            !activation_policy::Same(bound.host, candidate.host)) return false;
+    }
+    return true;
+}
+
 void DockPreviewWindow::Show(const std::wstring& appName, const std::vector<TrackedWindow>& windows,
-                             int anchorScreenX, int anchorScreenY, const Theme& theme, float dpiScale, int sideMode) {
+                             int anchorScreenX, int anchorScreenY, const Theme& theme, float dpiScale, int sideMode,
+                             HMONITOR owner) {
     if (!m_hwnd || windows.empty()) {
         Hide();
         return;
     }
 
+    const uint64_t request = ++m_placement;
+    CancelPress();
+    if (request != m_placement) return;
     UnregisterThumbnails();
+    m_pointerOver = false;
     m_appName = appName;
     m_theme = theme;
     m_dpiScale = std::max(1.0f, dpiScale);
     m_hoverCard = -1;
     m_hoverClose = false;
 
+    const POINT anchor{anchorScreenX, anchorScreenY};
+    const HMONITOR mon = owner ? owner : MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi) || IsRectEmpty(&mi.rcMonitor)) {
+        Hide();
+        return;
+    }
+
     const size_t count = std::min<size_t>(windows.size(), 5);
-    const float panelW = kCardPad * 2.0f + static_cast<float>(count) * kCardW +
+    const float effCardW = dock_display::PreviewCardWidth(mi.rcMonitor.right - mi.rcMonitor.left, m_dpiScale,
+                                                         static_cast<int>(count), kCardPad, kCardGap, kCardW);
+    const float panelW = kCardPad * 2.0f + static_cast<float>(count) * effCardW +
                          static_cast<float>(count > 1 ? count - 1 : 0) * kCardGap;
     const float panelH = kCardPad * 2.0f + kCardH;
 
@@ -88,96 +123,119 @@ void DockPreviewWindow::Show(const std::wstring& appName, const std::vector<Trac
     const int winH = m_glass.WindowHeightPx();
     const int padPx = static_cast<int>(m_glass.ShadowPadPx());
 
-    HMONITOR mon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) {
-        mi.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
+    const POINT origin = dock_display::PreviewOrigin(
+        mi.rcMonitor, anchor, static_cast<LONG>(m_glass.CardWidthPx()), static_cast<LONG>(m_glass.CardHeightPx()),
+        padPx, m_dpiScale, sideMode);
 
-    const int margin = static_cast<int>(8.0f * m_dpiScale);
-    // UX-13 & UX-14：将悬停缝隙收紧至 6 DIP（顺滑跨越不断触），并原生适配左/右竖排 Dock 侧向弹出！
-    const int gapPx = static_cast<int>(6.0f * m_dpiScale);
-    int left = anchorScreenX - winW / 2;
-    int top = anchorScreenY - static_cast<int>(m_glass.CardHeightPx() + padPx) - gapPx;
-    if (sideMode == 2) {  // Left dock -> pop to right
-        left = anchorScreenX + gapPx - padPx;
-        top = anchorScreenY - winH / 2;
-    } else if (sideMode == 3) {  // Right dock -> pop to left
-        left = anchorScreenX - static_cast<int>(m_glass.CardWidthPx()) - padPx - gapPx;
-        top = anchorScreenY - winH / 2;
-    } else if (sideMode == 1 || top + padPx < mi.rcMonitor.top + margin) {  // Top dock -> pop below
-        top = anchorScreenY - padPx + gapPx;
-    }
-    const int minLeft = static_cast<int>(mi.rcMonitor.left + margin - padPx);
-    const int maxLeft = std::max(minLeft, static_cast<int>(mi.rcMonitor.right - margin - m_glass.CardWidthPx() - padPx));
-    const int minTop = static_cast<int>(mi.rcMonitor.top + margin - padPx);
-    const int maxTop = std::max(minTop, static_cast<int>(mi.rcMonitor.bottom - margin - m_glass.CardHeightPx() - padPx));
-    left = std::clamp(left, minLeft, maxLeft);
-    top = std::clamp(top, minTop, maxTop);
-
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    m_visible = true;
-
-    // 注册 DWM 实时窗口缩略图，按纵横比等比居中贴合卡片预览区域
+    // 先构建卡片列表并完成首帧绘制，再 SWP_SHOWWINDOW 显示窗口，彻底杜绝首帧闪白框！
     m_cards.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         CardSlot slot;
         slot.win = windows[i];
-        slot.xDip = kCardPad + static_cast<float>(i) * (kCardW + kCardGap);
+        slot.xDip = kCardPad + static_cast<float>(i) * (effCardW + kCardGap);
         slot.yDip = kCardPad;
-        slot.wDip = kCardW;
+        slot.wDip = effCardW;
         slot.hDip = kCardH;
         slot.closeCxDip = slot.xDip + slot.wDip - 12.0f;
         slot.closeCyDip = slot.yDip + kHeaderH * 0.5f;
-
-        if (IsWindow(slot.win.hwnd) && SUCCEEDED(DwmRegisterThumbnail(m_hwnd, slot.win.hwnd, &slot.thumb)) &&
-            slot.thumb) {
-            SIZE srcSz{16, 9};
-            DwmQueryThumbnailSourceSize(slot.thumb, &srcSz);
-            if (srcSz.cx <= 0) srcSz.cx = 16;
-            if (srcSz.cy <= 0) srcSz.cy = 9;
-
-            const float areaX = m_glass.ShadowPadPx() + (slot.xDip + 6.0f) * m_dpiScale;
-            const float areaY = m_glass.ShadowPadPx() + (slot.yDip + kHeaderH + 2.0f) * m_dpiScale;
-            const float areaW = (slot.wDip - 12.0f) * m_dpiScale;
-            const float areaH = (slot.hDip - kHeaderH - 8.0f) * m_dpiScale;
-
-            const float scale = std::min(areaW / static_cast<float>(srcSz.cx),
-                                         areaH / static_cast<float>(srcSz.cy));
-            const float drawW = std::max(1.0f, static_cast<float>(srcSz.cx) * scale);
-            const float drawH = std::max(1.0f, static_cast<float>(srcSz.cy) * scale);
-            const LONG dstL = static_cast<LONG>(std::lround(areaX + (areaW - drawW) * 0.5f));
-            const LONG dstT = static_cast<LONG>(std::lround(areaY + (areaH - drawH) * 0.5f));
-
-            DWM_THUMBNAIL_PROPERTIES props{};
-            props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
-                            DWM_TNP_SOURCECLIENTAREAONLY;
-            props.rcDestination = {dstL, dstT, dstL + static_cast<LONG>(std::lround(drawW)),
-                                   dstT + static_cast<LONG>(std::lround(drawH))};
-            props.fVisible = TRUE;
-            props.opacity = 255;
-            props.fSourceClientAreaOnly = FALSE;
-            DwmUpdateThumbnailProperties(slot.thumb, &props);
-        }
         m_cards.push_back(std::move(slot));
     }
-
     Redraw();
+
+    // LOCAL-317: display changes, a nested dismissal or a newer placement
+    // can arrive while rendering or in synchronous window-position messages.
+    const auto sameScreen = [&] {
+        MONITORINFO current{sizeof(current)};
+        return GetMonitorInfoW(mon, &current) && EqualRect(&current.rcMonitor, &mi.rcMonitor);
+    };
+    const bool moved = request == m_placement && sameScreen() &&
+                       SetWindowPos(m_hwnd, HWND_TOPMOST, origin.x, origin.y, winW, winH,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!moved || request != m_placement || !sameScreen()) {
+        if (request == m_placement && m_visible) {
+            Hide();
+        } else if (!m_visible) {
+            // A first placement does not own m_visible yet. Never dismantle a newer Show.
+            if (moved) ShowWindow(m_hwnd, SW_HIDE);
+            if (!m_visible) {
+                UnregisterThumbnails();
+                m_glass.ReleaseSurfaces();
+            }
+        }
+        return;
+    }
+    m_visible = true;
+
+    m_thumbRetries = kMaxThumbRetries;
+    RefreshThumbnails();
+}
+
+void DockPreviewWindow::RefreshThumbnails() {
+    bool pending = false;
+    for (auto& slot : m_cards) {
+        if (slot.ready) continue;
+        // UWP content can belong to a different PID than its top-level host.
+        if (!slot.win.IsCurrent()) {
+            if (slot.thumb) DwmUnregisterThumbnail(slot.thumb);
+            slot.thumb = nullptr;
+            // The content child may be temporarily absent during restore.
+            if (slot.win.pid != slot.win.host.pid) pending = true;
+            continue;
+        }
+        if (!slot.thumb) {
+            HTHUMBNAIL handle = nullptr;
+            if (FAILED(DwmRegisterThumbnail(m_hwnd, slot.win.hwnd, &handle)) || !handle) {
+                pending = true;
+                continue;
+            }
+            slot.thumb = handle;
+        }
+        const float pad = m_glass.ShadowPadPx();
+        const RECT area{std::lround(pad + (slot.xDip + 6.0f) * m_dpiScale),
+                        std::lround(pad + (slot.yDip + kHeaderH + 2.0f) * m_dpiScale),
+                        std::lround(pad + (slot.xDip + slot.wDip - 6.0f) * m_dpiScale),
+                        std::lround(pad + (slot.yDip + slot.hDip - 6.0f) * m_dpiScale)};
+        SIZE source{};
+        DWM_THUMBNAIL_PROPERTIES props{};
+        if (FAILED(DwmQueryThumbnailSourceSize(slot.thumb, &source)) ||
+            !dock_display::FitThumbnail(source, area, props.rcDestination)) {
+            // #502: a transient 1 x N source must never become a visible strip.
+            pending = true;
+            continue;
+        }
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
+                        DWM_TNP_SOURCECLIENTAREAONLY;
+        props.fVisible = TRUE;
+        props.opacity = 255;
+        props.fSourceClientAreaOnly = FALSE;
+        slot.ready = SUCCEEDED(DwmUpdateThumbnailProperties(slot.thumb, &props));
+        if (!slot.ready) pending = true;
+    }
+    // Only unready cards are retried, asynchronously, with no re-show of the shared window.
+    if (pending && m_thumbRetries > 1 && SetTimer(m_hwnd, kThumbRetry, 80, nullptr)) {
+        --m_thumbRetries;
+    } else {
+        if (m_thumbRetries != kMaxThumbRetries) KillTimer(m_hwnd, kThumbRetry);
+        m_thumbRetries = 0;
+    }
+}
+
+void DockPreviewWindow::CancelPress() {
+    m_press = {};
+    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
 }
 
 void DockPreviewWindow::Hide() {
-    if (!m_visible) return;
-    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
+    const uint64_t request = ++m_placement;
+    CancelPress();
+    if (!m_visible || request != m_placement) return;
     m_visible = false;
     m_pointerOver = false;
     m_hoverCard = -1;
     m_hoverClose = false;
-    m_pressedCard = -1;
-    m_pressedClose = false;
     UnregisterThumbnails();
     ShowWindow(m_hwnd, SW_HIDE);
-    m_glass.ReleaseSurfaces();
+    if (!m_visible) m_glass.ReleaseSurfaces();
 }
 
 void DockPreviewWindow::Redraw() {
@@ -198,38 +256,37 @@ void DockPreviewWindow::Redraw() {
             return br;
         };
 
-        // macOS Tahoe 26 液态玻璃窗口预览卡片：去除生硬厚蓝框，改用通透玻璃层次 + 极细镜面光边 + 活跃微点
-        auto cardBgBr = makeBrush(dark ? D2D1::ColorF(1, 1, 1, 0.055f) : D2D1::ColorF(1, 1, 1, 0.36f));
-        auto cardHoverBr = makeBrush(dark ? D2D1::ColorF(1, 1, 1, 0.13f) : D2D1::ColorF(1, 1, 1, 0.62f));
-        auto cardIdleRim = makeBrush(dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.08f));
-        auto cardHoverRim = makeBrush(dark ? D2D1::ColorF(1, 1, 1, 0.36f) : D2D1::ColorF(1, 1, 1, 0.88f));
         auto thumbWellBr = makeBrush(dark ? D2D1::ColorF(0, 0, 0, 0.24f) : D2D1::ColorF(0, 0, 0, 0.07f));
         auto activeDotBr = makeBrush(D2D1::ColorF(0.20f, 0.78f, 0.35f, 0.95f));
         auto textBr = makeBrush(m_theme.tooltipText.ToD2D());
         auto closeRed = makeBrush(D2D1::ColorF(1.0f, 95 / 255.0f, 87 / 255.0f, 1.0f));
         auto closeMuted = makeBrush(dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.12f));
         auto whiteBr = makeBrush(D2D1::ColorF(1, 1, 1, 0.96f));
-        if (!cardBgBr || !cardHoverBr || !cardIdleRim || !cardHoverRim || !thumbWellBr || !activeDotBr || !textBr ||
+        if (!thumbWellBr || !activeDotBr || !textBr ||
             !closeRed || !closeMuted || !whiteBr) {
             return;
         }
 
         LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, dark, s);
+        // Text and the DWM well share the same physical-pixel grid. Scale only once.
+        const auto pixelRect = [s](float x, float y, float right, float bottom) {
+            return D2D1::RectF(std::round(x * s), std::round(y * s),
+                               std::round(right * s), std::round(bottom * s));
+        };
 
         for (size_t i = 0; i < m_cards.size(); ++i) {
             const auto& c = m_cards[i];
             const bool hovered = (static_cast<int>(i) == m_hoverCard);
-            const D2D1_ROUNDED_RECT cr = D2D1::RoundedRect(
-                D2D1::RectF(c.xDip * s, c.yDip * s, (c.xDip + c.wDip) * s, (c.yDip + c.hDip) * s),
-                12.0f * s, 12.0f * s);
-            ctx->FillRoundedRectangle(cr, hovered ? cardHoverBr.get() : cardBgBr.get());
-            ctx->DrawRoundedRectangle(cr, hovered ? cardHoverRim.get() : cardIdleRim.get(),
-                                      (hovered ? 1.05f : 0.8f) * s);
+            if (hovered) {
+                // Keep the thumbnail open to the shared surface. Highlight only its title.
+                const auto title = pixelRect(c.xDip, c.yDip, c.xDip + c.wDip, c.yDip + kHeaderH);
+                LiquidGlass::DrawGlassCard(ctx, title, 9.0f * s, true, dark, s);
+            }
 
             // 缩略图凹槽底衬（强化窗口边界清晰度，贴近 macOS Mission Control 质感）
             const D2D1_ROUNDED_RECT thumbWell = D2D1::RoundedRect(
-                D2D1::RectF((c.xDip + 5.0f) * s, (c.yDip + kHeaderH + 1.0f) * s,
-                            (c.xDip + c.wDip - 5.0f) * s, (c.yDip + c.hDip - 6.0f) * s),
+                pixelRect(c.xDip + 5.0f, c.yDip + kHeaderH + 1.0f, c.xDip + c.wDip - 5.0f,
+                          c.yDip + c.hDip - 6.0f),
                 7.0f * s, 7.0f * s);
             ctx->FillRoundedRectangle(thumbWell, thumbWellBr.get());
 
@@ -241,12 +298,11 @@ void DockPreviewWindow::Redraw() {
                 titleLeftDip = c.xDip + 18.0f;
             }
 
-            if (m_titleFmt) {
+            const auto titleRect = pixelRect(titleLeftDip, c.yDip, c.xDip + c.wDip - 24.0f, c.yDip + kHeaderH);
+            if (m_titleFmt && titleRect.right > titleRect.left) {
                 const std::wstring& label = c.win.title.empty() ? m_appName : c.win.title;
                 ctx->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_titleFmt.get(),
-                               D2D1::RectF(titleLeftDip * s, c.yDip * s, (c.xDip + c.wDip - 24.0f) * s,
-                                           (c.yDip + kHeaderH) * s),
-                               textBr.get());
+                               titleRect, textBr.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
 
             // 右上角 macOS 风格圆润关闭微钮
@@ -271,8 +327,8 @@ int DockPreviewWindow::HitTestCard(float localDipX, float localDipY, bool& outHi
     outHitClose = false;
     for (size_t i = 0; i < m_cards.size(); ++i) {
         const auto& c = m_cards[i];
-        if (localDipX >= c.xDip && localDipX <= c.xDip + c.wDip && localDipY >= c.yDip &&
-            localDipY <= c.yDip + c.hDip) {
+        if (localDipX >= c.xDip && localDipX < c.xDip + c.wDip && localDipY >= c.yDip &&
+            localDipY < c.yDip + c.hDip) {
             const float dx = localDipX - c.closeCxDip;
             const float dy = localDipY - c.closeCyDip;
             const float closeHitR = kCloseRadius + 5.0f;
@@ -298,14 +354,20 @@ LRESULT CALLBACK DockPreviewWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
 LRESULT DockPreviewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     const float padDip = (m_dpiScale > 0.0f) ? (m_glass.ShadowPadPx() / m_dpiScale) : kShadowPad;
     switch (msg) {
+        case WM_TIMER:
+            if (wParam == kThumbRetry) {
+                if (m_visible && m_thumbRetries) RefreshThumbnails();
+                return 0;
+            }
+            break;
         case WM_NCHITTEST: {
             // 透明阴影外扩带彻底穿透鼠标，严禁覆盖 Dock 图标顶部边缘吞掉点击！
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ScreenToClient(hwnd, &pt);
+            if (!m_visible || !ScreenToClient(hwnd, &pt)) return HTTRANSPARENT;
             const int padPx = static_cast<int>(std::lround(m_glass.ShadowPadPx()));
             const int cardR = padPx + static_cast<int>(std::lround(m_glass.CardWidthPx()));
             const int cardB = padPx + static_cast<int>(std::lround(m_glass.CardHeightPx()));
-            if (pt.x < padPx || pt.x > cardR || pt.y < padPx || pt.y > cardB) {
+            if (pt.x < padPx || pt.x >= cardR || pt.y < padPx || pt.y >= cardB) {
                 return HTTRANSPARENT;
             }
             return HTCLIENT;
@@ -314,10 +376,10 @@ LRESULT DockPreviewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return MA_NOACTIVATE;
 
         case WM_MOUSEMOVE: {
-            if (!m_pointerOver) {
+            if (!m_visible) return 0;
+            if (!m_pointerOver && GetCapture() != hwnd) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-                TrackMouseEvent(&tme);
-                m_pointerOver = true;
+                m_pointerOver = TrackMouseEvent(&tme) != FALSE;
             }
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
@@ -332,73 +394,60 @@ LRESULT DockPreviewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         case WM_MOUSELEAVE:
-            if (GetCapture() == hwnd) return 0;
-            m_pointerOver = false;
-            m_hoverCard = -1;
-            m_hoverClose = false;
+            m_pointerOver = false;  // The TME_LEAVE registration is consumed, even with capture.
+            if (!m_visible || GetCapture() == hwnd) return 0;
+            if (m_hoverCard != -1 || m_hoverClose) {
+                m_hoverCard = -1;
+                m_hoverClose = false;
+                if (m_visible) Redraw();
+            }
             if (m_callbacks.onPointerLeave) m_callbacks.onPointerLeave();
             return 0;
 
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            const uint64_t placement = m_placement;
+            CancelPress();
+            if (!m_visible || placement != m_placement) return 0;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             bool hitClose = false;
             const int hit = HitTestCard(lx, ly, hitClose);
-            m_pressedCard = hit;
-            m_pressedClose = hitClose;
-            if (hit >= 0) {
-                SetCapture(hwnd);
-            }
+            if (hit < 0 || static_cast<size_t>(hit) >= m_cards.size()) return 0;
+            const auto& window = m_cards[hit].win;
+            if (!window.IsCurrent()) return 0;
+            m_press = {hit, window.hwnd, window.pid, msg == WM_MBUTTONDOWN, hitClose, window.host};
+            SetCapture(hwnd);
             return 0;
         }
 
+        case WM_CANCELMODE:
+            CancelPress();
+            return 0;
         case WM_CAPTURECHANGED:
-            m_pressedCard = -1;
-            m_pressedClose = false;
+            m_press = {};
             return 0;
 
-        case WM_MBUTTONUP: {
-            // UX-21：中键点击窗口预览卡片直接关闭该窗口（对齐 Windows 原生任务栏肌肉记忆）
-            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            bool dummyClose = false;
-            const int hit = HitTestCard(lx, ly, dummyClose);
-            if (hit >= 0 && static_cast<size_t>(hit) < m_cards.size()) {
-                const HWND target = m_cards[hit].win.hwnd;
-                Hide();
-                if (m_callbacks.onCloseWindow) m_callbacks.onCloseWindow(target);
-            }
-            return 0;
-        }
-
+        case WM_MBUTTONUP:
         case WM_LBUTTONUP: {
-            const int pressedCard = m_pressedCard;
-            const bool pressedClose = m_pressedClose;
-            m_pressedCard = -1;
-            m_pressedClose = false;
-            if (GetCapture() == hwnd) ReleaseCapture();
-
+            // LOCAL-301: a stale UP must not close or activate a card rebound to another app.
+            const uint64_t placement = m_placement;
+            const auto press = m_press;
+            CancelPress();
+            if (!m_visible || placement != m_placement || press.index < 0) return 0;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             bool hitClose = false;
             const int hit = HitTestCard(lx, ly, hitClose);
-            if (pressedClose) {
-                if (hit == pressedCard && hitClose && hit >= 0 && static_cast<size_t>(hit) < m_cards.size()) {
-                    const HWND target = m_cards[hit].win.hwnd;
-                    Hide();
-                    if (m_callbacks.onCloseWindow) m_callbacks.onCloseWindow(target);
-                }
-                return 0;
-            }
-            if (hit >= 0 && static_cast<size_t>(hit) < m_cards.size() && (pressedCard < 0 || hit == pressedCard)) {
-                const HWND target = m_cards[hit].win.hwnd;
-                Hide();
-                if (hitClose && pressedCard < 0) {
-                    if (m_callbacks.onCloseWindow) m_callbacks.onCloseWindow(target);
-                } else if (!hitClose) {
-                    if (m_callbacks.onActivateWindow) m_callbacks.onActivateWindow(target);
-                }
-            }
+            if (hit < 0 || static_cast<size_t>(hit) >= m_cards.size()) return 0;
+            const auto window = m_cards[hit].win;
+            if (!activation_policy::Same(press.host, window.host) || !window.IsCurrent()) return 0;
+            const auto action = press.Release(hit, window.hwnd, window.pid, msg == WM_MBUTTONUP, hitClose);
+            if (action == dock_display::PreviewAction::None) return 0;
+            const auto dispatch = action == dock_display::PreviewAction::Close
+                                      ? m_callbacks.onCloseWindow : m_callbacks.onActivateWindow;
+            Hide();  // releases DWM registrations and may re-enter other window handlers
+            if (dispatch && !m_visible && window.IsCurrent()) dispatch(window.hwnd);
             return 0;
         }
     }

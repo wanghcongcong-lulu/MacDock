@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -48,11 +49,26 @@ public:
     FileIndexEngine& operator=(const FileIndexEngine&) = delete;
     ~FileIndexEngine();
 
+    // 注册状态变化回调但不立即启动扫盘（支持真正懒加载，冷启动零扫盘）
+    void SetStatusCallback(StatusChangedCallback onStatusChanged);
+
     // 启动后台索引（delayMs 用于错开冷启动，用户提前打开面板可调用 EnsureStartedImmediately() 立刻跳过等待）
     void Start(DWORD initialDelayMs = 1800, StatusChangedCallback onStatusChanged = nullptr);
     void EnsureStartedImmediately();
+    bool IsStarted() const { return m_started.load(std::memory_order_acquire); }
     void SetWindowOpenHint(bool open);
     void Shutdown();
+    void CancelSearch();
+
+    // 非管理员回退遍历目录黑名单（排除 node_modules/.git/Temp/Windows/ProgramData/SteamLibrary 等噪声目录）
+    static bool ShouldSkipFallbackDirectory(const std::wstring& dirName, const std::wstring& fullPathLower,
+                                            wchar_t driveLetter);
+
+    // 单元测试专用：仅对指定沙箱目录建回退索引并开启 ReadDirectoryChangesW 实时监听（零全盘扫描）
+    void StartSingleDirectoryForTesting(const std::wstring& rootDir, StatusChangedCallback onStatusChanged = nullptr);
+
+    // 单元测试专用：主动触发一次卷压缩并返回回收的墓碑条目数
+    size_t CompactForTesting();
 
     FileIndexStats Stats() const;
 
@@ -83,13 +99,18 @@ private:
         uint64_t journalId = 0;
         USN nextUsn = 0;
         uint64_t rootFrn48 = 5;
+        uint64_t nextSynthFrn = 2;
         size_t initialSortedCount = 0;
         uint64_t liveCount = 0;
         std::vector<CompactEntry> entries;
         std::vector<char> namePool;
-        // 仅记录初始扫描之后通过 USN 实时新增/改名的条目 FRN -> entries 索引（常驻极小）
+        // 仅记录初始扫描之后通过 USN 或 ReadDirectoryChangesW 实时新增/改名的条目 FRN -> entries 索引（常驻极小）
         std::unordered_map<uint64_t, uint32_t> liveFrnMap;
-        // 最近变更（USN 实时写入）索引环，空查询切分类时秒出最新文件
+        // 非管理员回退卷的目录路径(小写 UTF-8, 无尾斜杠) -> synthetic FRN，供增量目录变更监听快速挂载父节点
+        std::unordered_map<std::string, uint64_t> fallbackDirFrnMap;
+        // 非管理员实时监听目录内的完整路径(小写 UTF-8) -> entries 索引，供 O(1) 删除/重命名同步
+        std::unordered_map<std::string, uint32_t> fallbackWatchPathMap;
+        // 最近变更（USN / 目录监听实时写入）索引环，空查询切分类时秒出最新文件
         std::vector<uint32_t> recentIndices;
     };
 
@@ -101,21 +122,31 @@ private:
         SearchDoneCallback callback;
     };
 
-    void IndexThreadMain(DWORD initialDelayMs);
+    void IndexThreadMain(DWORD initialDelayMs, HANDLE stopEvt, HANDLE wakeEvt, const std::wstring& testSingleDir);
     void SearchThreadMain();
     bool BuildNtfsVolume(wchar_t driveLetter, VolumeIndex& outVol);
     bool BuildFallbackVolume(wchar_t driveLetter, VolumeIndex& outVol);
+    bool BuildSingleDirectoryVolume(const std::wstring& rootDir, VolumeIndex& outVol);
+    void RunDirectoryWatchLoop(const std::vector<std::wstring>& watchDirs, HANDLE stopEvt,
+                                       const std::function<void()>& onArmed = nullptr);
+    void ApplyFallbackDirectoryChange(const std::wstring& baseDir, const std::wstring& relPath, DWORD action);
     void PollUsnUpdates();
+    static size_t CompactVolumeLocked(VolumeIndex& vol, bool force);
 
+    static uint64_t EnsureFallbackDirChainLocked(VolumeIndex& vol, const std::wstring& dirPath, bool isLiveUpdate);
     static uint32_t FindEntryIndexByFrn(const VolumeIndex& vol, uint64_t frn48);
     static bool BuildFullPathUtf8(const VolumeIndex& vol, const CompactEntry& entry, std::string& outFullPath,
                                   std::string& outParentDir);
-    static void PopulateMetadata(std::vector<FileSearchHit>& hits, bool sortByMtimeDesc);
+    void PopulateMetadata(std::vector<FileSearchHit>& hits, bool sortByMtimeDesc, uint64_t cancelToken) const;
     void NotifyStatusChanged();
 
+    mutable std::mutex m_lifecycleMutex;
+    bool m_stopping = false;  // 线程退出并清理索引前禁止重启
     mutable std::shared_mutex m_indexMutex;
     std::vector<VolumeIndex> m_volumes;
+    std::wstring m_testSingleRootDir;
 
+    std::atomic<bool> m_started{false};
     std::atomic<uint64_t> m_totalItems{0};
     std::atomic<bool> m_indexing{false};
     std::atomic<bool> m_ready{false};

@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,16 +33,31 @@ private:
         std::wstring name;
         std::wstring fullPath;
         IconBitmap icon;
+        winrt::com_ptr<ID2D1Bitmap1> gpuIcon;
         float xDip = 0.0f;
         float yDip = 0.0f;
         float wDip = 88.0f;
         float hDip = 88.0f;
     };
 
+    struct AsyncLoadResult {
+        uint64_t gen = 0;
+        std::vector<FileItem> items;
+    };
+
+    struct AsyncState {
+        std::mutex mu;
+        std::atomic<uint64_t> activeGen{0};
+        std::atomic<bool> destroyed{false};
+        AsyncLoadResult latest;
+        bool hasResult = false;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-    void LoadFolderEntries(const std::wstring& folderPath);
+    void StartAsyncFolderLoad(const std::wstring& folderPath, int iconPx);
+    void LayoutAndResizeForEntries(bool showAndActivate);
     void Redraw();
     int HitTest(float lx, float ly, bool& outFooter) const;
 
@@ -47,7 +66,11 @@ private:
     GlassSurfaceWindow m_glass;
     Theme m_theme{};
     float m_dpiScale = 1.0f;
+    int m_anchorScreenX = 0;
+    int m_anchorScreenY = 0;
+    int m_sideMode = 0;
     bool m_visible = false;
+    bool m_loading = false;
     std::wstring m_folderPath;
     std::wstring m_title;
     std::vector<FileItem> m_entries;
@@ -56,4 +79,5 @@ private:
     float m_footerTopDip = 0.0f;
     winrt::com_ptr<IDWriteTextFormat> m_titleFmt;
     winrt::com_ptr<IDWriteTextFormat> m_itemFmt;
+    std::shared_ptr<AsyncState> m_asyncState = std::make_shared<AsyncState>();
 };

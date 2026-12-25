@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
+
+#include "shell/NetworkRoute.h"
 
 struct WifiNetworkItem {
     std::wstring ssid;
@@ -22,7 +25,10 @@ struct WifiStateSnapshot {
     std::wstring connectedSsid;
     int connectedSignal = 0;
     std::vector<WifiNetworkItem> networks;
+    network_route::Access ethernetAccess = network_route::Access::Unknown;
 };
+
+enum class BluetoothListState { Loading, Ready, Partial, Unavailable };
 
 struct BluetoothDeviceItem {
     std::wstring name;
@@ -30,6 +36,7 @@ struct BluetoothDeviceItem {
     bool connected = false;
     bool remembered = false;
     int deviceKind = 3;  // 0=Audio, 1=Input, 2=Phone, 3=Other
+    bool cached = false;  // Last successful pairing list; not a live connection.
 };
 
 struct BluetoothStateSnapshot {
@@ -38,6 +45,8 @@ struct BluetoothStateSnapshot {
     int connectedCount = 0;
     std::wstring primaryConnectedName;
     std::vector<BluetoothDeviceItem> devices;
+    BluetoothListState listState = BluetoothListState::Loading;
+    bool radioKnown = false;
 };
 
 struct HotspotStateSnapshot {
@@ -87,7 +96,7 @@ bool SwitchDisplayMode(int width, int height, int refreshHz, HMONITOR monitor = 
 void RestoreGammaRamp();
 
 // ---- Wi-Fi ----
-WifiStateSnapshot QueryWifiState();
+WifiStateSnapshot QueryWifiState(bool forceNetworkRefresh = true);
 bool SetWifiRadioEnabled(bool on);
 bool TriggerWifiScan();
 bool ConnectWifiProfile(const std::wstring& ssid, const std::wstring& profileName,
@@ -96,12 +105,14 @@ bool ConnectWifiProfile(const std::wstring& ssid, const std::wstring& profileNam
 bool DisconnectWifi();
 
 // ---- 蓝牙 ----
-BluetoothStateSnapshot QueryBluetoothState();
+BluetoothStateSnapshot QueryBluetoothState(HWND notifyHwnd = nullptr, UINT notifyMsg = 0);
+void CancelBluetoothNotifications(HWND notifyHwnd);
 void RequestBluetoothRefresh(HWND notifyHwnd = nullptr, UINT notifyMsg = 0);
 bool SetBluetoothRadioEnabled(bool on);
 
 // ---- 电脑移动热点（个人热点 · WinRT NetworkOperatorTetheringManager 零阻塞异步引擎） ----
 HotspotStateSnapshot QueryHotspotState();
+void CancelHotspotNotifications(HWND notifyHwnd);
 void RequestHotspotRefresh(HWND notifyHwnd = nullptr, UINT notifyMsg = 0);
 void SetHotspotEnabledAsync(bool enable, HWND notifyHwnd = nullptr, UINT notifyMsg = 0);
 

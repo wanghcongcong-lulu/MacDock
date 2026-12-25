@@ -133,21 +133,35 @@ inline std::wstring ExtractAndroidIpv4FromRoute(std::string_view routeUtf8) {
     std::istringstream iss(text);
     std::string line;
     std::wstring fallbackIp;
+    auto isVpnOrCellularDev = [](const std::string& dev) -> bool {
+        return dev.rfind("tun", 0) == 0 || dev.rfind("tap", 0) == 0 || dev.rfind("wg", 0) == 0 ||
+               dev.rfind("utun", 0) == 0 || dev.rfind("ppp", 0) == 0 || dev.rfind("rmnet", 0) == 0 ||
+               dev.rfind("ccmni", 0) == 0 || dev.rfind("tailscale", 0) == 0 || dev.rfind("lo", 0) == 0;
+    };
+    auto isWlanDev = [](const std::string& dev) -> bool {
+        return dev.rfind("wlan", 0) == 0 || dev.rfind("swlan", 0) == 0 || dev.rfind("wifi", 0) == 0 ||
+               dev == "ap0" || dev == "ap1" || dev.rfind("ap_", 0) == 0;
+    };
     while (std::getline(iss, line)) {
-        const bool isWlan = (line.find("wlan") != std::string::npos || line.find("ap") != std::string::npos);
         std::istringstream ls(line);
         std::string tok;
+        std::string devName;
+        std::string srcIp;
         while (ls >> tok) {
-            if (tok == "src") {
-                std::string ip;
-                if ((ls >> ip) && ip.find('.') != std::string::npos && ip.rfind("127.", 0) != 0 &&
-                    ip.rfind("169.254.", 0) != 0) {
-                    std::wstring wip = Str::FromUtf8(ip);
-                    if (isWlan) return wip;
-                    if (fallbackIp.empty()) fallbackIp = wip;
-                }
+            if (tok == "dev") {
+                ls >> devName;
+            } else if (tok == "src") {
+                ls >> srcIp;
             }
         }
+        if (srcIp.empty() || srcIp.find('.') == std::string::npos || srcIp.rfind("127.", 0) == 0 ||
+            srcIp.rfind("169.254.", 0) == 0) {
+            continue;
+        }
+        if (isVpnOrCellularDev(devName)) continue;
+        std::wstring wip = Str::FromUtf8(srcIp);
+        if (isWlanDev(devName)) return wip;
+        if (fallbackIp.empty()) fallbackIp = wip;
     }
     return fallbackIp;
 }
@@ -297,10 +311,64 @@ inline std::wstring FormatAdbWirelessErrorHint(std::string_view adbOutUtf8, cons
     return L"无线连接未就绪 (" + endpoint + L")：Android 11+ 请先完成下方「配对码配对」，再用主页面 IP:端口连接";
 }
 
-// 构建 scrcpy v5.x 高帧低延迟启动命令行。
+// 规范化安卓/鸿蒙 scrcpy 电脑物理键盘转发模式："uhid"（Linux UHID 物理硬件键盘模拟，默认推荐）| "sdk"（InputManager 系统兼容模式）
+inline std::wstring NormalizeAndroidKeyboardMode(std::wstring_view raw) {
+    if (raw == L"sdk") return L"sdk";
+    return L"uhid";
+}
+
+// 解析 `adb shell "test -w /dev/uhid && echo UHID_OK"` 探测输出，确认设备内核是否开放 /dev/uhid 写入权限
+inline bool IsUhidProbeSupported(std::string_view stdoutUtf8) {
+    return stdoutUtf8.find("UHID_OK") != std::string::npos;
+}
+
+// 判断文本是否可零剪贴板、零焦点切换直接走 `adb shell input text`（仅限纯安全 ASCII 字符且不含 "%s" 字面量与 Shell 元字符）
+inline bool TryEncodeSafeAdbAsciiText(std::wstring_view text, std::wstring& outEncoded) {
+    outEncoded.clear();
+    if (text.empty() || text.size() > 160) return false;
+    outEncoded.reserve(text.size() + 16);
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        if (ch == L' ') {
+            outEncoded += L"%s";
+            continue;
+        }
+        const bool isAlnum = (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+        const bool isSafePunct =
+            (ch == L'.' || ch == L',' || ch == L'_' || ch == L'-' || ch == L':' || ch == L'/' || ch == L'@' ||
+             ch == L'+' || ch == L'=');
+        if (!isAlnum && !isSafePunct) {
+            outEncoded.clear();
+            return false;
+        }
+        outEncoded.push_back(ch);
+    }
+    return !outEncoded.empty();
+}
+
+// 清洗电脑键盘直输栏文本（过滤控制字符，上限 512 字符）
+inline std::wstring SanitizeMirrorDirectText(std::wstring_view raw) {
+    std::wstring out;
+    out.reserve(std::min<size_t>(512, raw.size()));
+    for (wchar_t ch : raw) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') {
+            if (!out.empty() && out.back() != L' ') out.push_back(L' ');
+            continue;
+        }
+        if (ch >= 0x20) {
+            out.push_back(ch);
+            if (out.size() >= 512) break;
+        }
+    }
+    return out;
+}
+
+// 构建 scrcpy v5.x 高帧低延迟启动命令行（支持 --keyboard=uhid 物理键盘模拟与 --mouse=sdk 无缝鼠标进入）。
 inline std::wstring BuildScrcpyCommandLine(const std::wstring& scrcpyExe, const std::wstring& serial,
                                            const std::wstring& mode, bool turnScreenOff, bool stayOnTop,
-                                           const std::wstring& windowTitle = L"安卓手机镜像 - MacDock") {
+                                           const std::wstring& windowTitle = L"安卓手机镜像 - MacDock",
+                                           const std::wstring& keyboardMode = L"sdk",
+                                           bool uhidSupported = false) {
     std::wstring cmd = QuoteCommandArg(scrcpyExe);
     if (!serial.empty()) {
         cmd += L" -s " + QuoteCommandArg(serial);
@@ -314,6 +382,13 @@ inline std::wstring BuildScrcpyCommandLine(const std::wstring& scrcpyExe, const 
     } else {
         // 默认 quality：120Hz 超清原画
         cmd += L" --video-bit-rate=16M --max-fps=120";
+    }
+
+    if (NormalizeAndroidKeyboardMode(keyboardMode) == L"uhid" && uhidSupported) {
+        // UHID 物理键盘直连 + SDK 绝对坐标无缝鼠标（不锁死电脑鼠标指针，手机端识别为真实外接键盘支持原生手机输入法打字！）
+        cmd += L" --keyboard=uhid --mouse=sdk";
+    } else if (keyboardMode == L"uhid" || keyboardMode == L"sdk") {
+        cmd += L" --keyboard=sdk";
     }
 
     if (turnScreenOff) {

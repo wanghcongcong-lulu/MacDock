@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "core/FixtureBoundary.h"
 
 #include <audiopolicy.h>
 #include <endpointvolume.h>
@@ -9,6 +10,8 @@
 #include "shell/IconExtractor.h"
 #include "shell/Launcher.h"
 #include "shell/MediaSession.h"
+#include "shell/MediaSessionLogic.h"
+#include <system_error>
 #include "shell/SystemAudio.h"
 #include "shell/TrayBridge.h"
 
@@ -70,12 +73,14 @@ IconBitmap DecodeBytesWithWic(const uint8_t* data, size_t size) {
         const UINT dstW = std::max<UINT>(1, static_cast<UINT>(std::lround(w * sc)));
         const UINT dstH = std::max<UINT>(1, static_cast<UINT>(std::lround(h * sc)));
         winrt::com_ptr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(wic->CreateBitmapScaler(scaler.put())) && scaler &&
-            SUCCEEDED(scaler->Initialize(frame.get(), dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) {
-            src = scaler;
-            w = dstW;
-            h = dstH;
+        // Do not fall through to a full-size allocation if scaling failed.
+        if (FAILED(wic->CreateBitmapScaler(scaler.put())) || !scaler ||
+            FAILED(scaler->Initialize(frame.get(), dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) {
+            return {};
         }
+        src = scaler;
+        w = dstW;
+        h = dstH;
     }
 
     winrt::com_ptr<IWICFormatConverter> converter;
@@ -95,17 +100,21 @@ IconBitmap DecodeBytesWithWic(const uint8_t* data, size_t size) {
     return bmp;
 }
 
-IconBitmap ReadThumbnailBitmap(const wss::IRandomAccessStreamReference& thumbRef) {
-    if (!thumbRef) return {};
+IconBitmap ReadThumbnailBitmap(const wss::IRandomAccessStreamReference& thumbRef,
+                               const media_stop::Event& stop) {
+    if (!thumbRef || stop.IsSet()) return {};
     try {
-        const auto stream = thumbRef.OpenReadAsync().get();
-        if (!stream) return {};
+        const auto stream = media_stop::Await(stop, [&] { return thumbRef.OpenReadAsync(); });
+        if (!stream || stop.IsSet()) return {};
         const uint64_t sz = stream.Size();
-        if (sz == 0 || sz > 8 * 1024 * 1024) return {};
+        if (sz == 0 || sz > 8 * 1024 * 1024 || stop.IsSet()) return {};
         wss::Buffer buf(static_cast<uint32_t>(sz));
-        const auto readBuf = stream.ReadAsync(buf, static_cast<uint32_t>(sz), wss::InputStreamOptions::None).get();
+        const auto readBuf = media_stop::Await(stop, [&] {
+            return stream.ReadAsync(buf, static_cast<uint32_t>(sz), wss::InputStreamOptions::None);
+        });
+        if (stop.IsSet()) return {};
         const uint32_t len = readBuf.Length();
-        if (len == 0) return {};
+        if (len == 0 || stop.IsSet()) return {};
         return DecodeBytesWithWic(readBuf.data(), len);
     } catch (...) {
         return {};
@@ -405,16 +414,26 @@ void MediaSession::PickLyricAt(const std::vector<LyricLine>& lines, double posSe
     universal_lyrics::PickSyncedLyricAt(uLines, posSec, outCurrent, outNext);
 }
 
-MediaSession::MediaSession() : m_state(std::make_shared<SharedState>()) {
-    m_state->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+MediaSession::MediaSession() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    ++s_defaultStarts;
+    if (GetEnvironmentVariableW(L"MACDOCK_ISOLATED_FIXTURE", nullptr, 0)) return;
+#endif
+#if defined(MACDOCK_TEST_SOURCE_ROOT) || defined(MACDOCK_INTERNAL_VERIFY)
+    return; // Probes and parser tests must never start SMTC or lyrics workers.
+#else
+    m_state = std::make_shared<SharedState>();
+    m_state->wake = std::make_shared<WakeEventHolder>();
     auto state = m_state;
     m_workerThread = std::thread([state]() { PersistentWorkerMain(state); });
+#endif
 }
 
 MediaSession::~MediaSession() {
     if (m_state) {
         m_state->shuttingDown.store(true, std::memory_order_release);
-        if (m_state->wakeEvent) SetEvent(m_state->wakeEvent);
+        m_state->stop.Signal();
+        if (m_state->wake) m_state->wake->Signal();
     }
     if (m_workerThread.joinable()) {
         if (std::this_thread::get_id() == m_workerThread.get_id()) {
@@ -423,10 +442,7 @@ MediaSession::~MediaSession() {
             m_workerThread.join();
         }
     }
-    if (m_state && m_state->wakeEvent) {
-        CloseHandle(m_state->wakeEvent);
-        m_state->wakeEvent = nullptr;
-    }
+    // P0-5：wake 由 std::shared_ptr<WakeEventHolder> 引用计数托管并在最终析构时加锁关闭句柄，彻底消除析构期句柄 UAF！
 }
 
 void MediaSession::RequestRefresh(bool forceImmediate) {
@@ -435,106 +451,133 @@ void MediaSession::RequestRefresh(bool forceImmediate) {
         m_state->forceRefresh.store(true, std::memory_order_release);
         m_state->smtcPlaybackDirty.store(true, std::memory_order_release);
         m_state->smtcPropsDirty.store(true, std::memory_order_release);
-        if (m_state->wakeEvent) SetEvent(m_state->wakeEvent);
+        if (m_state->wake) m_state->wake->Signal();
         return;
     }
     // 节流保护：Dock 260ms 后台心跳不再触发频繁跨进程 NPSMSvc 轮询；常驻线程已由 WinRT 事件驱动 + 低频校准自运转！
     const uint64_t nowMs = GetTickCount64();
     uint64_t prevMs = m_state->lastWakeRequestMs.load(std::memory_order_acquire);
-    if (prevMs == 0 && m_state->lastWakeRequestMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel)) {
-        if (m_state->wakeEvent) SetEvent(m_state->wakeEvent);
+    constexpr uint64_t kMinWakeGapMs = 1200ULL;
+    if ((prevMs == 0 || nowMs < prevMs || nowMs - prevMs >= kMinWakeGapMs) &&
+        m_state->lastWakeRequestMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel)) {
+        if (m_state->wake) m_state->wake->Signal();
     }
 }
 
 void MediaSession::FetchLyricsWorker(const std::shared_ptr<SharedState>& state, std::wstring trackKey,
                                      std::wstring title, std::wstring artist, std::wstring sourceApp,
-                                     double durationSec) {
+                                     double durationSec, uint64_t trackRevision) {
     ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
+    std::vector<LyricLine> parsed;
+    double matchedDurSec = 0.0;
     try {
-        const auto uLines =
-            universal_lyrics::FetchSyncedLyricsUniversal(title, artist, sourceApp, durationSec);
-        std::vector<LyricLine> parsed;
-        parsed.reserve(uLines.size());
-        for (const auto& l : uLines) {
-            parsed.push_back({l.timeSec, l.text});
-        }
-
-        if (!state->shuttingDown.load()) {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->fetchedTrackKey = trackKey;
-            if (state->lastTrackKey == trackKey) {
-                state->lyrics = std::move(parsed);
-                state->snapshot.hasSyncedLyrics = !state->lyrics.empty();
-                state->snapshot.lyricsLoading = false;
-                state->snapshot.lyricsChecked = true;
-            }
+        if (!state->shuttingDown.load(std::memory_order_acquire)) {
+            const auto lines =
+                universal_lyrics::FetchSyncedLyricsUniversal(title, artist, sourceApp, durationSec, &matchedDurSec);
+            parsed.reserve(lines.size());
+            for (const auto& l : lines) parsed.push_back({l.timeSec, l.text});
         }
     } catch (...) {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->fetchedTrackKey = trackKey;
-        state->snapshot.lyricsLoading = false;
-        state->snapshot.lyricsChecked = true;
+        // A failed lookup completes only the corresponding track, never its successor.
+        parsed.clear();
+        matchedDurSec = 0.0;
     }
-    state->fetchingLyrics.store(false);
+    bool stale = false;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        const bool stopping = state->shuttingDown.load(std::memory_order_acquire);
+        if (media_session_logic::MayPublishLyrics(stopping, state->lastTrackKey, trackKey,
+                                                  state->trackRevision, trackRevision)) {
+            state->fetchedTrackKey = std::move(trackKey);
+            state->lyrics = std::move(parsed);
+            state->snapshot.hasSyncedLyrics = !state->lyrics.empty();
+            state->snapshot.lyricsLoading = false;
+            state->snapshot.lyricsChecked = true;
+            if (matchedDurSec > 1.0) {
+                state->fallbackLyricsDurationSec = matchedDurSec;
+                if (state->snapshot.durationSec <= 1.0) state->snapshot.durationSec = matchedDurSec;
+            }
+        } else {
+            stale = !stopping && !state->lastTrackKey.empty();
+        }
+        state->fetchingLyrics.store(false, std::memory_order_release);
+    }
+    if (stale) {
+        state->smtcPlaybackDirty.store(true, std::memory_order_release);
+        if (state->wake) state->wake->Signal();
+    }
 }
 
 void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& state) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return;
+#else
     ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
     std::weak_ptr<SharedState> weakState = state;
+    const auto stopping = [&] { return state->shuttingDown.load(std::memory_order_acquire); };
 
     wmc::GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
     winrt::event_token tokSessions{};
     winrt::event_token tokCurrent{};
-    bool mgrEventsBound = false;
+    bool sessionsBound = false;
+    bool currentBound = false;
 
     wmc::GlobalSystemMediaTransportControlsSession boundSession{nullptr};
     std::wstring boundSessionAppId;
     winrt::event_token tokPlayback{};
     winrt::event_token tokProps{};
-    bool sessEventsBound = false;
+    bool playbackBound = false;
+    bool propsBound = false;
 
     auto signalWakeThrottled = [](const std::shared_ptr<SharedState>& st, uint64_t minGapMs = 600ULL) {
-        if (!st || !st->wakeEvent || st->shuttingDown.load(std::memory_order_acquire)) return;
+        if (!st || !st->wake || st->shuttingDown.load(std::memory_order_acquire)) return;
         const uint64_t now = GetTickCount64();
         uint64_t prev = st->lastEventWakeMs.load(std::memory_order_acquire);
         if (prev != 0 && now >= prev && (now - prev < minGapMs)) return;
         if (st->lastEventWakeMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
-            SetEvent(st->wakeEvent);
+            st->wake->Signal();
         }
     };
 
+    // Acquisition and revocation are independent for every token. A partial
+    // registration or a disconnected provider must not orphan the other event.
     auto unbindSession = [&]() {
-        if (sessEventsBound && boundSession) {
-            try {
-                boundSession.PlaybackInfoChanged(tokPlayback);
-                boundSession.MediaPropertiesChanged(tokProps);
-            } catch (...) {
-            }
+        if (boundSession && playbackBound) {
+            try { boundSession.PlaybackInfoChanged(tokPlayback); }
+            catch (...) { state->smtcPlaybackDirty.store(true, std::memory_order_release); }
         }
-        sessEventsBound = false;
+        if (boundSession && propsBound) {
+            try { boundSession.MediaPropertiesChanged(tokProps); }
+            catch (...) { state->smtcPropsDirty.store(true, std::memory_order_release); }
+        }
+        playbackBound = propsBound = false;
         boundSession = nullptr;
         boundSessionAppId.clear();
     };
 
     auto unbindManager = [&]() {
         unbindSession();
-        if (mgrEventsBound && mgr) {
-            try {
-                mgr.SessionsChanged(tokSessions);
-                mgr.CurrentSessionChanged(tokCurrent);
-            } catch (...) {
-            }
+        if (mgr && sessionsBound) {
+            try { mgr.SessionsChanged(tokSessions); }
+            catch (...) { state->smtcSessionsDirty.store(true, std::memory_order_release); }
         }
-        mgrEventsBound = false;
+        if (mgr && currentBound) {
+            try { mgr.CurrentSessionChanged(tokCurrent); }
+            catch (...) { state->smtcSessionsDirty.store(true, std::memory_order_release); }
+        }
+        sessionsBound = currentBound = false;
         mgr = nullptr;
     };
 
     auto ensureManager = [&](uint64_t nowMs, uint64_t& lastRetryMs) {
-        if (mgr || (lastRetryMs != 0 && nowMs - lastRetryMs < 6000ULL)) return;
+        if (stopping() || mgr || (lastRetryMs != 0 && nowMs - lastRetryMs < 6000ULL)) return;
         lastRetryMs = nowMs;
         try {
-            mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            if (mgr) {
+            mgr = media_stop::Await(state->stop, [] {
+                return wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+            });
+            if (mgr && !stopping()) {
                 tokSessions = mgr.SessionsChanged([weakState, signalWakeThrottled](auto const&, auto const&) {
                     if (auto st = weakState.lock(); st && !st->shuttingDown.load(std::memory_order_acquire)) {
                         st->smtcSessionsDirty.store(true, std::memory_order_release);
@@ -542,6 +585,8 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                         signalWakeThrottled(st, 500ULL);
                     }
                 });
+                sessionsBound = true;
+                if (stopping()) return;
                 tokCurrent = mgr.CurrentSessionChanged([weakState, signalWakeThrottled](auto const&, auto const&) {
                     if (auto st = weakState.lock(); st && !st->shuttingDown.load(std::memory_order_acquire)) {
                         st->smtcSessionsDirty.store(true, std::memory_order_release);
@@ -549,7 +594,7 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                         signalWakeThrottled(st, 500ULL);
                     }
                 });
-                mgrEventsBound = true;
+                currentBound = true;
             }
         } catch (...) {
             unbindManager();
@@ -557,9 +602,9 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
     };
 
     auto bindSessionEvents = [&](const wmc::GlobalSystemMediaTransportControlsSession& sess, const std::wstring& appId) {
-        if (boundSession && boundSessionAppId == appId) return false;
+        if (boundSession && boundSession == sess && boundSessionAppId == appId) return false;
         unbindSession();
-        if (!sess) return true;
+        if (!sess || stopping()) return true;
         boundSession = sess;
         boundSessionAppId = appId;
         try {
@@ -568,18 +613,23 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
             tokPlayback = boundSession.PlaybackInfoChanged([weakState, signalWakeThrottled](auto const&, auto const&) {
                 if (auto st = weakState.lock(); st && !st->shuttingDown.load(std::memory_order_acquire)) {
                     st->smtcPlaybackDirty.store(true, std::memory_order_release);
-                    signalWakeThrottled(st, 550ULL);
+                    signalWakeThrottled(st, 220ULL);
                 }
             });
+            playbackBound = true;
+            if (stopping()) return true;
             tokProps = boundSession.MediaPropertiesChanged([weakState, signalWakeThrottled](auto const&, auto const&) {
                 if (auto st = weakState.lock(); st && !st->shuttingDown.load(std::memory_order_acquire)) {
+                    st->lastPropsEventTickMs.store(GetTickCount64(), std::memory_order_release);
                     st->smtcPropsDirty.store(true, std::memory_order_release);
-                    signalWakeThrottled(st, 850ULL);
+                    signalWakeThrottled(st, 220ULL);
                 }
             });
-            sessEventsBound = true;
+            propsBound = true;
         } catch (...) {
-            sessEventsBound = false;
+            // Keep the selected session and any acquired token. The regular
+            // poll still updates metadata if one subscription is unavailable.
+            state->smtcPropsDirty.store(true, std::memory_order_release);
         }
         return true;
     };
@@ -589,6 +639,11 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
     uint64_t lastSessionReselectMs = 0;
     uint64_t lastPropsQueryMs = 0;
     uint64_t lastWinFallbackScanMs = 0;
+    uint64_t pendingPostCmdRefreshAtMs = 0;
+    uint64_t nextDelayedCoverRecheckAtMs = 0;
+    int delayedCoverRechecksRemaining = 0;
+    uint64_t currentArtContentHash = 0;
+    uint64_t prevTrackArtContentHash = 0;
     std::wstring cachedSmtcTitle;
     std::wstring cachedSmtcArtist;
     std::wstring cachedSmtcRawAppId;
@@ -596,18 +651,91 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
     std::wstring lastDesktopLyric;
     universal_lyrics::WindowTrackFallback cachedWinFallback{};
 
+    auto computeArtPixelsHash = [](const IconBitmap& bmp) -> uint64_t {
+        if (bmp.Empty()) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        h = (h ^ static_cast<uint64_t>(bmp.width)) * 1099511628211ULL;
+        h = (h ^ static_cast<uint64_t>(bmp.height)) * 1099511628211ULL;
+        // A byte stride often sampled just the blue channel of every
+        // 128th pixel. Decode is bounded to 256x256; cover all BGRA bytes.
+        for (const auto value : bmp.bgra) {
+            h = (h ^ static_cast<uint64_t>(value)) * 1099511628211ULL;
+        }
+        return (h == 0) ? 1ULL : h;
+    };
+
     while (!state->shuttingDown.load(std::memory_order_acquire)) {
         const uint64_t nowMs = GetTickCount64();
+        // P0-5：在唯一常驻 worker 线程串行排空播放控制命令队列（零 detached 线程、复用长生命周期 SMTC 会话）
+        {
+            std::deque<MediaControlCmd> cmds;
+            {
+                std::lock_guard<std::mutex> clk(state->cmdMutex);
+                cmds.swap(state->pendingCmds);
+            }
+            if (!cmds.empty()) {
+                ensureManager(nowMs, lastMgrRetryMs);
+                for (MediaControlCmd cmd : cmds) {
+                    if (state->shuttingDown.load(std::memory_order_acquire)) break;
+                    bool handled = false;
+                    bool submitted = false;
+                    try {
+                        wmc::GlobalSystemMediaTransportControlsSession sess = boundSession;
+                        if (!sess && mgr) sess = universal_lyrics::SelectBestMediaSession(mgr);
+                        if (stopping()) break;
+                        if (sess) {
+                            handled = media_stop::Await(state->stop, [&] {
+                                auto task = cmd == MediaControlCmd::TogglePlayPause ? sess.TryTogglePlayPauseAsync()
+                                    : (cmd == MediaControlCmd::NextTrack ? sess.TrySkipNextAsync()
+                                                                         : sess.TrySkipPreviousAsync());
+                                submitted = true;
+                                return task;
+                            });
+                        }
+                    } catch (...) {
+                        // A timeout or unknown completion after submission is
+                        // not proof of rejection. A key replay could undo it.
+                        handled = submitted;
+                    }
+                    if (state->shuttingDown.load(std::memory_order_acquire)) break;
+                if (!handled) {
+                        if (cmd == MediaControlCmd::TogglePlayPause) {
+                            SystemAudio::SendMediaPlayPause();
+                        } else if (cmd == MediaControlCmd::NextTrack) {
+                            SystemAudio::SendMediaNext();
+                        } else {
+                            SystemAudio::SendMediaPrev();
+                        }
+                    }
+                    if (cmd == MediaControlCmd::TogglePlayPause) {
+                        state->smtcPlaybackDirty.store(true, std::memory_order_release);
+                        pendingPostCmdRefreshAtMs = GetTickCount64() + 120ULL;
+                    } else {
+                        state->smtcPropsDirty.store(true, std::memory_order_release);
+                        pendingPostCmdRefreshAtMs = GetTickCount64() + 180ULL;
+                    }
+                }
+            }
+        }
+        if (state->shuttingDown.load(std::memory_order_acquire)) break;
+        if (pendingPostCmdRefreshAtMs != 0 && nowMs >= pendingPostCmdRefreshAtMs) {
+            pendingPostCmdRefreshAtMs = 0;
+            state->forceRefresh.store(true, std::memory_order_release);
+        }
+        const bool delayedCoverDue =
+            (delayedCoverRechecksRemaining > 0 && nextDelayedCoverRecheckAtMs != 0 &&
+             nowMs >= nextDelayedCoverRecheckAtMs);
         const bool forced = state->forceRefresh.exchange(false, std::memory_order_acq_rel);
-        const bool sessDirty = state->smtcSessionsDirty.exchange(false, std::memory_order_acq_rel);
-        const bool pbDirty = state->smtcPlaybackDirty.exchange(false, std::memory_order_acq_rel);
-        const bool propsDirty = state->smtcPropsDirty.load(std::memory_order_acquire);
-        const bool propsEligible =
-            propsDirty && (lastPropsQueryMs == 0 || nowMs - lastPropsQueryMs >= 900ULL);
+        const bool sessionPending = state->smtcSessionsDirty.load(std::memory_order_acquire);
+        const bool playbackPending = state->smtcPlaybackDirty.load(std::memory_order_acquire);
+        const bool propsEligible = state->smtcPropsDirty.load(std::memory_order_acquire) &&
+            (lastPropsQueryMs == 0 || nowMs < lastPropsQueryMs ||
+             nowMs - lastPropsQueryMs >= media_session_logic::kPropsGapMs);
 
         bool playingPrev = false;
         bool hadSessionPrev = false;
         bool hasSyncedLyricsPrev = false;
+        double fallbackDurPrev = 0.0;
         std::wstring prevTrackKey;
         MediaSnapshot next;
         {
@@ -616,6 +744,7 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
             playingPrev = state->snapshot.playing;
             hadSessionPrev = state->snapshot.hasSession;
             hasSyncedLyricsPrev = !state->lyrics.empty();
+            fallbackDurPrev = state->fallbackLyricsDurationSec;
             next.albumArt = state->snapshot.albumArt;
             next.artRevision = state->snapshot.artRevision;
             next.hasSyncedLyrics = state->snapshot.hasSyncedLyrics;
@@ -625,12 +754,21 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
 
         const uint64_t steadyIntervalMs = playingPrev ? 2200ULL : (hadSessionPrev ? 3500ULL : 4500ULL);
         const bool timeDue = (lastPollMs == 0) || (nowMs - lastPollMs >= steadyIntervalMs);
-        const bool eventDue = (sessDirty || pbDirty || propsEligible) &&
-                              (lastPollMs == 0 || nowMs - lastPollMs >= 500ULL);
+        const bool eventDue = (sessionPending || playbackPending || propsEligible) &&
+                              (lastPollMs == 0 || nowMs < lastPollMs ||
+                               nowMs - lastPollMs >= media_session_logic::kPollGapMs);
 
-        if (forced || timeDue || eventDue) {
+        if (forced || timeDue || eventDue || delayedCoverDue) {
             lastPollMs = nowMs;
+            const bool sessDirty = state->smtcSessionsDirty.exchange(false, std::memory_order_acq_rel);
+            state->smtcPlaybackDirty.exchange(false, std::memory_order_acq_rel);
+            // Consume even when no session exists. An event arriving during the
+            // provider call remains pending until the next eligible poll.
+            const bool propsDirty = propsEligible && state->smtcPropsDirty.exchange(false, std::memory_order_acq_rel);
+            if (delayedCoverDue)
+                media_session_logic::ConsumeCoverRetry(nowMs, delayedCoverRechecksRemaining, nextDelayedCoverRecheckAtMs);
             ensureManager(nowMs, lastMgrRetryMs);
+            if (state->shuttingDown.load(std::memory_order_acquire)) break;
 
             std::wstring trackKey;
             double smtcRawPosSec = 0.0;
@@ -650,19 +788,24 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                     } else {
                         session = boundSession;
                     }
+                    if (stopping()) break;
                     if (session) {
                         const auto pb = session.GetPlaybackInfo();
+                        if (stopping()) break;
                         const auto status = pb ? pb.PlaybackStatus()
                                                : wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+                        if (stopping()) break;
                         if (status != wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
                             smtcGotSession = true;
                             next.hasSession = true;
                             next.playing =
                                 (status == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
                             next.rawAppId = std::wstring(session.SourceAppUserModelId());
+                            if (stopping()) break;
                             next.sourceApp = CleanSourceAppName(next.rawAppId);
 
                             const bool sessionSwitched = bindSessionEvents(session, next.rawAppId);
+                            if (stopping()) break;
                             if (sessionSwitched) {
                                 cachedSmtcTitle.clear();
                                 cachedSmtcArtist.clear();
@@ -672,41 +815,82 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                             }
 
                             if (const auto tl = session.GetTimelineProperties()) {
+                                if (stopping()) break;
                                 universal_lyrics::ExtractSmtcTimelineSeconds(
                                     tl, next.playing, smtcRawPosSec, smtcExtrapPosSec, next.durationSec);
                                 next.positionSec = smtcExtrapPosSec;
                             }
+                            if (stopping()) break;
 
                             const bool wantPropsQuery =
-                                forced ||
+                                forced || delayedCoverDue ||
                                 universal_lyrics::ShouldQuerySmtcMediaProperties(
-                                    sessionSwitched, !cachedSmtcTitle.empty(), propsDirty, nowMs, lastPropsQueryMs);
+                                    sessionSwitched, !cachedSmtcTitle.empty(), propsDirty, nowMs, lastPropsQueryMs,
+                                    260ULL);
                             if (wantPropsQuery) {
-                                state->smtcPropsDirty.store(false, std::memory_order_release);
                                 lastPropsQueryMs = nowMs;
-                                const auto props = session.TryGetMediaPropertiesAsync().get();
+                                const auto props = media_stop::Await(state->stop, [&] {
+                                    return session.TryGetMediaPropertiesAsync();
+                                });
+                                if (stopping()) break;
                                 if (props) {
                                     std::wstring t(props.Title());
+                                    if (stopping()) break;
                                     std::wstring a(props.Artist());
+                                    if (stopping()) break;
                                     universal_lyrics::NormalizeMediaMetadataForApp(next.rawAppId, t, a);
                                     cachedSmtcTitle = std::move(t);
                                     cachedSmtcArtist = std::move(a);
                                     cachedSmtcRawAppId = next.rawAppId;
                                     cachedSmtcSourceApp = next.sourceApp;
                                     trackKey = cachedSmtcTitle + L"|" + cachedSmtcArtist + L"|" + cachedSmtcSourceApp;
+                                    if (stopping()) break;
+                                    IconBitmap freshArt = ReadThumbnailBitmap(props.Thumbnail(), state->stop);
+                                    if (stopping()) break;
+                                    const uint64_t freshHash = computeArtPixelsHash(freshArt);
                                     if (trackKey != prevTrackKey) {
                                         trackChanged = true;
-                                        next.albumArt = ReadThumbnailBitmap(props.Thumbnail());
+                                        prevTrackArtContentHash = currentArtContentHash;
+                                        currentArtContentHash = freshHash;
+                                        next.albumArt = std::move(freshArt);
                                         ++next.artRevision;
                                         next.hasSyncedLyrics = false;
                                         next.lyricsLoading = !cachedSmtcTitle.empty();
                                         next.lyricsChecked = false;
+                                        // BUG-19C：网易云 3.x / Electron 播放器常先推新歌标题、300~900ms 后才异步推新封面（此时 freshArt 仍是上一首封面或为空），
+                                        // 自动排入 3 次轻量封面复核（+320ms / +900ms / +2100ms），一旦像素哈希更新立即刷新 Dock 音乐胶囊封面！
+                                        if (freshHash == 0 || freshHash == prevTrackArtContentHash) {
+                                            delayedCoverRechecksRemaining = 3;
+                                            nextDelayedCoverRecheckAtMs = nowMs + 320ULL;
+                                        } else {
+                                            delayedCoverRechecksRemaining = 1;
+                                            nextDelayedCoverRecheckAtMs = nowMs + 650ULL;
+                                        }
+                                        // 补偿不报 SMTC Timeline 的客户端（如网易云 3.x）从收到切歌事件到首次拉取属性之间的起始毫秒差，消除歌词整体滞后
+                                        const uint64_t evtTick =
+                                            state->lastPropsEventTickMs.load(std::memory_order_acquire);
+                                        if (next.playing && smtcExtrapPosSec <= 0.05 && evtTick != 0 &&
+                                            nowMs >= evtTick && (nowMs - evtTick) <= 2500ULL) {
+                                            smtcExtrapPosSec = static_cast<double>(nowMs - evtTick) * 0.001;
+                                        }
+                                    } else {
+                                        // 同一首歌收到二次 MediaPropertiesChanged 或延时封面复核：若新封面像素与旧封面不同，立即热更新！
+                                        if (freshHash != 0 && freshHash != currentArtContentHash) {
+                                            currentArtContentHash = freshHash;
+                                            next.albumArt = std::move(freshArt);
+                                            ++next.artRevision;
+                                            delayedCoverRechecksRemaining = 0;
+                                            nextDelayedCoverRecheckAtMs = 0;
+                                        }
                                     }
                                 }
                             }
                             next.title = cachedSmtcTitle;
                             next.artist = cachedSmtcArtist;
                             trackKey = next.title + L"|" + next.artist + L"|" + next.sourceApp;
+                            if (!trackChanged && next.durationSec <= 1.0 && fallbackDurPrev > 1.0) {
+                                next.durationSec = fallbackDurPrev;
+                            }
                         } else {
                             unbindSession();
                             cachedSmtcTitle.clear();
@@ -728,12 +912,14 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
 
             // 第 2 层全播放器兜底：仅当 SMTC 无曲名，或正在播放且尚无同步 LRC 歌词需要桌面歌词时才按间隔节流扫描，
             // 彻底消除有 SMTC 播放时每 260ms 无谓执行 CreateToolhelp32Snapshot + EnumWindows！
+            if (state->shuttingDown.load(std::memory_order_acquire)) break;
             const bool needWinScan = universal_lyrics::ShouldRunPlayerWindowFallbackScan(
                 smtcGotSession && !next.title.empty(), next.playing, hasSyncedLyricsPrev, nowMs,
                 lastWinFallbackScanMs);
             if (needWinScan) {
                 lastWinFallbackScanMs = nowMs;
                 cachedWinFallback = universal_lyrics::ScanRunningMusicPlayerWindows();
+                if (stopping()) break;
                 lastDesktopLyric = cachedWinFallback.desktopLyricLine;
             } else if (!smtcGotSession && !cachedWinFallback.found) {
                 lastDesktopLyric.clear();
@@ -742,6 +928,7 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
             if ((!next.hasSession || next.title.empty()) && cachedWinFallback.found) {
                 next.hasSession = true;
                 next.playing = IsDedicatedMusicAudioOutputActive();
+                if (stopping()) break;
                 next.title = cachedWinFallback.title;
                 next.artist = cachedWinFallback.artist;
                 next.sourceApp = cachedWinFallback.sourceApp;
@@ -754,6 +941,7 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                     trackChanged = true;
                     next.albumArt = {};
                     if (!cachedWinFallback.rawExePath.empty()) {
+                        if (stopping()) break;
                         next.albumArt = IconExtractor::Extract(cachedWinFallback.rawExePath, 96);
                     }
                     ++next.artRevision;
@@ -782,11 +970,29 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
             bool shouldFetchLyrics = false;
             std::wstring fetchTitle, fetchArtist, fetchSource;
             double fetchDuration = 0.0;
+            uint64_t fetchRevision = 0;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
-                if (trackChanged || !next.hasSession) {
+                if (stopping()) break;
+                if (state->lastTrackKey != trackKey || !next.hasSession) {
+                    if (state->lastTrackKey != trackKey) ++state->trackRevision;
+                    state->fetchedTrackKey.clear();
                     state->lyrics.clear();
-                    if (!next.hasSession) state->fetchedTrackKey.clear();
+                    state->fallbackLyricsDurationSec = 0.0;
+                    if (!next.hasSession) {
+                        currentArtContentHash = 0;
+                        prevTrackArtContentHash = 0;
+                        delayedCoverRechecksRemaining = 0;
+                        nextDelayedCoverRecheckAtMs = 0;
+                    }
+                } else {
+                    // A concurrent lyric completion may have updated these
+                    // fields while the provider was returning metadata.
+                    next.hasSyncedLyrics = state->snapshot.hasSyncedLyrics;
+                    next.lyricsLoading = state->snapshot.lyricsLoading;
+                    next.lyricsChecked = state->snapshot.lyricsChecked;
+                    if (next.durationSec <= 1.0 && state->fallbackLyricsDurationSec > 1.0)
+                        next.durationSec = state->fallbackLyricsDurationSec;
                 }
                 state->liveDesktopLyric = lastDesktopLyric;
                 const double trackedPos = state->timelineTracker.Update(
@@ -805,26 +1011,52 @@ void MediaSession::PersistentWorkerMain(const std::shared_ptr<SharedState>& stat
                         fetchArtist = state->snapshot.artist;
                         fetchSource = state->snapshot.sourceApp;
                         fetchDuration = state->snapshot.durationSec;
+                        fetchRevision = state->trackRevision;
                     }
                 }
             }
 
             if (shouldFetchLyrics) {
-                std::thread([state, trackKey, fetchTitle, fetchArtist, fetchSource, fetchDuration]() {
-                    FetchLyricsWorker(state, trackKey, fetchTitle, fetchArtist, fetchSource, fetchDuration);
-                }).detach();
+                try {
+                    std::thread([state, trackKey, fetchTitle, fetchArtist, fetchSource, fetchDuration, fetchRevision]() {
+                        FetchLyricsWorker(state, trackKey, fetchTitle, fetchArtist, fetchSource, fetchDuration, fetchRevision);
+                    }).detach();
+                } catch (const std::system_error&) {
+                    // Let the next normal poll retry if the worker could not be created.
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->fetchingLyrics.store(false, std::memory_order_release);
+                    state->snapshot.lyricsLoading = false;
+                }
             }
         }
 
-        const DWORD waitMs = playingPrev ? 450u : (hadSessionPrev ? 1000u : 1500u);
-        if (state->wakeEvent) {
-            WaitForSingleObject(state->wakeEvent, waitMs);
+        DWORD waitMs = playingPrev ? 450u : (hadSessionPrev ? 1000u : 1500u);
+        waitMs = media_session_logic::NextEventWait(
+            waitMs, GetTickCount64(), lastPollMs, lastPropsQueryMs,
+            state->smtcSessionsDirty.load(std::memory_order_acquire) ||
+            state->smtcPlaybackDirty.load(std::memory_order_acquire),
+            state->smtcPropsDirty.load(std::memory_order_acquire));
+        if (delayedCoverRechecksRemaining > 0 && nextDelayedCoverRecheckAtMs != 0) {
+            const uint64_t curMs = GetTickCount64();
+            const uint64_t remCov =
+                (nextDelayedCoverRecheckAtMs > curMs) ? (nextDelayedCoverRecheckAtMs - curMs) : 15ULL;
+            waitMs = static_cast<DWORD>(std::min<uint64_t>(waitMs, std::max<uint64_t>(15ULL, remCov)));
+        }
+        if (pendingPostCmdRefreshAtMs != 0) {
+            const uint64_t curMs = GetTickCount64();
+            const uint64_t rem = (pendingPostCmdRefreshAtMs > curMs) ? (pendingPostCmdRefreshAtMs - curMs) : 10ULL;
+            waitMs = static_cast<DWORD>(std::min<uint64_t>(waitMs, std::max<uint64_t>(10ULL, rem)));
+        }
+        HANDLE hWake = state->wake ? state->wake->RawHandle() : nullptr;
+        if (hWake) {
+            WaitForSingleObject(hWake, waitMs);
         } else {
             Sleep(waitMs);
         }
     }
 
     unbindManager();
+#endif
 }
 
 MediaSnapshot MediaSession::Snapshot() const {
@@ -832,11 +1064,15 @@ MediaSnapshot MediaSession::Snapshot() const {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     MediaSnapshot snap = m_state->snapshot;
     if (snap.hasSession) {
+        if (snap.durationSec <= 1.0 && m_state->fallbackLyricsDurationSec > 1.0) {
+            snap.durationSec = m_state->fallbackLyricsDurationSec;
+        }
         const double livePos =
             m_state->timelineTracker.InterpolateNow(snap.playing, snap.durationSec, std::chrono::steady_clock::now());
         snap.positionSec = livePos;
         if (!m_state->lyrics.empty()) {
-            PickLyricAt(m_state->lyrics, livePos, snap.currentLyric, snap.nextLyric);
+            // 提前 90ms 预补偿渲染与跨进程传输延迟，确保歌词精准踩点不滞后
+            PickLyricAt(m_state->lyrics, livePos + 0.09, snap.currentLyric, snap.nextLyric);
             snap.hasSyncedLyrics = true;
             snap.lyricsLoading = false;
         } else if (!m_state->liveDesktopLyric.empty()) {
@@ -897,6 +1133,11 @@ bool WakeHiddenMusicProcess(const std::wstring& exePath, const std::wstring& fal
 }  // namespace
 
 bool MediaSession::ActivateOrLaunchPlayer(const std::wstring& preferredPath) const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
+    if (!m_state) return false;
     if (!preferredPath.empty()) {
         const std::wstring expanded = Str::ExpandEnv(preferredPath);
         const auto resolved = AppResolver::ResolveConfigTarget(expanded);
@@ -970,9 +1211,14 @@ bool MediaSession::ActivateOrLaunchPlayer(const std::wstring& preferredPath) con
     }
 
     return Launcher::Launch(L"mswindowsmusic:");
+#endif
 }
 
 std::wstring MediaSession::DetectInstalledMusicPlayerName(const std::wstring& preferredPath) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     if (!preferredPath.empty()) {
         const std::wstring low = AppResolver::NormalizeLower(preferredPath);
         if (low.find(L"applemusic") != std::wstring::npos || low.find(L"appleinc.applemusic") != std::wstring::npos) {
@@ -1013,82 +1259,38 @@ std::wstring MediaSession::DetectInstalledMusicPlayerName(const std::wstring& pr
         s_cachedAtMs = now;
     }
     return result;
+#endif
 }
 
 void MediaSession::TogglePlayPause() {
-    auto state = m_state;
-    std::thread([state]() {
-        bool handled = false;
-        {
-            ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
-            try {
-                const auto mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                if (mgr) {
-                    if (auto session = universal_lyrics::SelectBestMediaSession(mgr)) {
-                        handled = session.TryTogglePlayPauseAsync().get();
-                    }
-                }
-            } catch (...) {
-            }
+    if (!m_state || m_state->shuttingDown.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_state->cmdMutex);
+        if (m_state->pendingCmds.size() < 8) {
+            m_state->pendingCmds.push_back(MediaControlCmd::TogglePlayPause);
         }
-        if (!handled) SystemAudio::SendMediaPlayPause();
-        if (state && !state->shuttingDown.load(std::memory_order_acquire)) {
-            Sleep(120);
-            state->forceRefresh.store(true, std::memory_order_release);
-            state->smtcPlaybackDirty.store(true, std::memory_order_release);
-            if (state->wakeEvent) SetEvent(state->wakeEvent);
-        }
-    }).detach();
+    }
+    if (m_state->wake) m_state->wake->Signal();
 }
 
 void MediaSession::NextTrack() {
-    auto state = m_state;
-    std::thread([state]() {
-        bool handled = false;
-        {
-            ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
-            try {
-                const auto mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                if (mgr) {
-                    if (auto session = universal_lyrics::SelectBestMediaSession(mgr)) {
-                        handled = session.TrySkipNextAsync().get();
-                    }
-                }
-            } catch (...) {
-            }
+    if (!m_state || m_state->shuttingDown.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_state->cmdMutex);
+        if (m_state->pendingCmds.size() < 8) {
+            m_state->pendingCmds.push_back(MediaControlCmd::NextTrack);
         }
-        if (!handled) SystemAudio::SendMediaNext();
-        if (state && !state->shuttingDown.load(std::memory_order_acquire)) {
-            Sleep(180);
-            state->forceRefresh.store(true, std::memory_order_release);
-            state->smtcPropsDirty.store(true, std::memory_order_release);
-            if (state->wakeEvent) SetEvent(state->wakeEvent);
-        }
-    }).detach();
+    }
+    if (m_state->wake) m_state->wake->Signal();
 }
 
 void MediaSession::PrevTrack() {
-    auto state = m_state;
-    std::thread([state]() {
-        bool handled = false;
-        {
-            ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
-            try {
-                const auto mgr = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                if (mgr) {
-                    if (auto session = universal_lyrics::SelectBestMediaSession(mgr)) {
-                        handled = session.TrySkipPreviousAsync().get();
-                    }
-                }
-            } catch (...) {
-            }
+    if (!m_state || m_state->shuttingDown.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lk(m_state->cmdMutex);
+        if (m_state->pendingCmds.size() < 8) {
+            m_state->pendingCmds.push_back(MediaControlCmd::PrevTrack);
         }
-        if (!handled) SystemAudio::SendMediaPrev();
-        if (state && !state->shuttingDown.load(std::memory_order_acquire)) {
-            Sleep(180);
-            state->forceRefresh.store(true, std::memory_order_release);
-            state->smtcPropsDirty.store(true, std::memory_order_release);
-            if (state->wakeEvent) SetEvent(state->wakeEvent);
-        }
-    }).detach();
+    }
+    if (m_state->wake) m_state->wake->Signal();
 }

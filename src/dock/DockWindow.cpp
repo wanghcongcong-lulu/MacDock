@@ -1,16 +1,29 @@
 #include "pch.h"
+#include "shell/MessagePreview.h"
 
+#include "app/DesignTokens.h"
 #include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/PerfState.h"
 #include "core/StringUtil.h"
+#include "core/SpotlightCatalog.h"
 #include "dock/DockAppRetention.h"
 #include "dock/DockWindow.h"
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+#include "core/InstanceGate.h"
+#endif
+#include "dock/DockDisplayLogic.h"
+#include "shell/ActivationClick.h"
+#include "shell/ActivationTray.h"
 #include "render/FontManager.h"
 #include "render/LiquidGlass.h"
 #include "resource.h"
+#include "shell/AutoStart.h"
+#include "shell/IconCache.h"
 #include "shell/CompatRules.h"
 #include "shell/GameWindowLogic.h"
+#include "shell/IslandIpc.h"
+#include "shell/NotificationActivation.h"
 #include "shell/Launcher.h"
 #include "shell/SystemAudio.h"
 #include "shell/SystemControl.h"
@@ -30,11 +43,45 @@ namespace {
 constexpr wchar_t kRenderClass[] = L"MacDockRenderWindow";
 constexpr wchar_t kInputClass[] = L"MacDockInputWindow";
 
+bool SubmitTrashImage(std::function<void()> fn) {
+    auto work = std::make_unique<std::function<void()>>(std::move(fn));
+    const auto run = [](PTP_CALLBACK_INSTANCE, void* data) {
+        const std::unique_ptr<std::function<void()>> callback(static_cast<std::function<void()>*>(data));
+        (*callback)();
+    };
+    if (!TrySubmitThreadpoolCallback(run, work.get(), nullptr)) return false;
+    work.release();
+    return true;
+}
+
+trash_image::Rendered LoadTrashImage(const trash_image::Request& key) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)key;
+    return {}; // Offline client never uses a real custom file or Shell icon.
+#else
+    const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return {};
+    struct Leave { ~Leave() { CoUninitialize(); } } leave;
+    const IconCache::ScopedDirectory directory(key.directory);
+    if (!key.custom.empty()) {
+        auto icon = IconExtractor::ExtractFileImage(key.custom, key.pixels);
+        if (icon.Empty()) icon = IconExtractor::ExtractFromIconResource(key.custom, key.pixels);
+        if (!icon.Empty()) return {std::move(icon), true};
+    }
+    if (!key.mac)
+        return {IconExtractor::ExtractStock(key.full ? SIID_RECYCLERFULL : SIID_RECYCLER, key.pixels), false};
+    return {}; // The UI already has its local vector fallback.
+#endif
+}
+// Trash image provider end
+
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kRecycleMessage = WM_APP + 2;
+constexpr UINT kRecycleReady = WM_APP + 116;
 constexpr UINT kWindowEventMessage = WM_APP + 3;
 constexpr UINT kToastInterceptedMessage = WM_APP + 4;
 constexpr UINT kAttentionPopupMessage = WM_APP + 5;
+constexpr UINT kAudioPulseReady = WM_APP + 117;
 constexpr UINT kIslandHubMessage = WM_APP + 6;
 constexpr UINT kUpdateCheckMessage = WM_APP + 7;
 constexpr UINT kWindowShakeAlertMessage = WM_APP + 8;
@@ -44,6 +91,8 @@ constexpr UINT kBugMyReplyPushMessage = WM_APP + 22;
 constexpr UINT kMsgSyncIslandConfigFromDisk = WM_APP + 108;
 constexpr UINT kMsgTriggerSplitScreen = WM_APP + 109;
 constexpr UINT kMsgForceQuitDone = WM_APP + 110;
+constexpr UINT kMsgIslandPipeCommand = WM_APP + 111;
+constexpr UINT kMsgConfigSaveFailed = WM_APP + 112;
 constexpr UINT kTrayId = 1001;
 
 constexpr UINT_PTR kTimerWindowSync = 1;
@@ -55,18 +104,88 @@ constexpr UINT_PTR kTimerLpPrewarm = 6;
 constexpr UINT_PTR kTimerSnapHover = 7;
 constexpr UINT_PTR kTimerSnapCache = 8;
 constexpr UINT_PTR kTimerRefitWorkArea = 9;
+constexpr UINT_PTR kTimerOnboarding = 10;
+constexpr UINT_PTR kTimerBootShellReady = 11;
+constexpr UINT_PTR kTimerActivationReceipt = 21;
+
+float QueryMaxMonitorDpiScale(float fallbackScale) {
+    float maxScale = std::max(1.0f, fallbackScale);
+    const auto mons = multi_monitor_logic::EnumerateAllMonitorsSorted();
+    for (const auto& md : mons) {
+        if (!md.handle) continue;
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(GetDpiForMonitor(md.handle, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+            maxScale = std::max(maxScale, static_cast<float>(dx) / 96.0f);
+        }
+    }
+    return mathx::Clamp(maxScale, 1.0f, 3.5f);
+}
+
+bool FindLiveExplorerDesktopViews(HWND& outProgman, HWND& outDefView, HWND& outListView) {
+    outProgman = FindWindowW(L"Progman", nullptr);
+    outDefView = nullptr;
+    outListView = nullptr;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray || !IsWindow(tray) || IsHungAppWindow(tray)) return false;
+    if (!outProgman || !IsWindow(outProgman) || IsHungAppWindow(outProgman)) return false;
+
+    outDefView = FindWindowExW(outProgman, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (!outDefView) {
+        struct SearchCtx {
+            HWND defView = nullptr;
+        } sctx;
+        EnumWindows(
+            [](HWND top, LPARAM lp) -> BOOL {
+                wchar_t cls[64]{};
+                if (GetClassNameW(top, cls, ARRAYSIZE(cls)) > 0 && wcscmp(cls, L"WorkerW") == 0) {
+                    if (HWND dv = FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                        reinterpret_cast<SearchCtx*>(lp)->defView = dv;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&sctx));
+        outDefView = sctx.defView;
+    }
+    if (!outDefView || !IsWindow(outDefView) || IsHungAppWindow(outDefView)) return false;
+    outListView = FindWindowExW(outDefView, nullptr, L"SysListView32", nullptr);
+    return (outListView != nullptr && IsWindow(outListView));
+}
+
+bool IsExplorerDesktopShellReady() {
+    HWND progman = nullptr, defView = nullptr, listView = nullptr;
+    return FindLiveExplorerDesktopViews(progman, defView, listView);
+}
+
+void HealExplorerDesktopSurface() {
+    HWND progman = nullptr, defView = nullptr, listView = nullptr;
+    if (!FindLiveExplorerDesktopViews(progman, defView, listView)) return;
+    if (progman && IsIconic(progman)) {
+        ShowWindowAsync(progman, SW_RESTORE);
+    }
+    if (defView && !IsWindowVisible(defView)) {
+        ShowWindowAsync(defView, SW_SHOWNOACTIVATE);
+    }
+    if (HWND host = GetParent(defView); host && IsWindow(host)) {
+        RedrawWindow(host, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    } else if (progman) {
+        RedrawWindow(progman, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+}
 
 constexpr float kMusicCapsuleWidthDip = 216.0f;
 
 notif_layout::NotificationSilenceDecision EvaluateCurrentNotifSilence(
     const DockConfig& cfg, const std::wstring& appName, const std::wstring& appId = {},
-    const std::wstring& exePath = {}) {
+    const std::wstring& exePath = {}, bool quietHoursOverridden = false) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     const int curMin = static_cast<int>(st.wHour) * 60 + static_cast<int>(st.wMinute);
     return notif_layout::EvaluateNotificationSilence(
         appName, appId, exePath, cfg.notificationMutedApps, cfg.notificationDndEnabled,
-        cfg.notificationQuietHoursEnabled, cfg.notificationQuietStartMin, cfg.notificationQuietEndMin, curMin);
+        cfg.notificationQuietHoursEnabled, cfg.notificationQuietStartMin, cfg.notificationQuietEndMin, curMin,
+        quietHoursOverridden);
 }
 
 constexpr int kMenuCmdOpen = 100;
@@ -126,6 +245,8 @@ constexpr int kGlobalCmdCheckUpdates = 2022;
 constexpr int kGlobalCmdShowUnpinned = 2023;
 constexpr int kGlobalCmdHideOnMaximized = 2024;
 constexpr int kGlobalCmdDockHideOnMaximized = 2025;
+constexpr int kGlobalCmdOnboarding = 2027;
+constexpr int kGlobalCmdUndoPin = 2028;
 constexpr int kMenuCmdAddLaunchpadApp = 137;
 
 constexpr uint32_t kSuiteMenuBar = 1u << 0;
@@ -215,7 +336,8 @@ bool AiProvidersChanged(const std::vector<AiQuotaProviderConfig>& a,
 bool WidgetsChanged(const std::vector<WidgetConfig>& a, const std::vector<WidgetConfig>& b) {
     if (a.size() != b.size()) return true;
     for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].id != b[i].id || a[i].type != b[i].type || a[i].enabled != b[i].enabled ||
+        if (a[i].id != b[i].id || a[i].type != b[i].type || a[i].size != b[i].size ||
+            a[i].monitorId != b[i].monitorId || a[i].enabled != b[i].enabled ||
             a[i].transparent != b[i].transparent || a[i].stackId != b[i].stackId ||
             a[i].stackOrder != b[i].stackOrder || std::fabs(a[i].x - b[i].x) > 1.0f ||
             std::fabs(a[i].y - b[i].y) > 1.0f) {
@@ -243,6 +365,8 @@ bool DesktopBoxesChanged(const std::vector<DesktopBoxConfig>& a,
     if (a.size() != b.size()) return true;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].id != b[i].id || a[i].title != b[i].title || a[i].accent != b[i].accent ||
+            a[i].pendingStorageRename != b[i].pendingStorageRename ||
+            a[i].monitorId != b[i].monitorId ||
             a[i].collapsed != b[i].collapsed || a[i].enabled != b[i].enabled ||
             std::fabs(a[i].x - b[i].x) > 1.0f || std::fabs(a[i].y - b[i].y) > 1.0f ||
             std::fabs(a[i].width - b[i].width) > 1.0f || std::fabs(a[i].height - b[i].height) > 1.0f) {
@@ -289,7 +413,7 @@ bool RegisterSessionChangeNotification(HWND hwnd) {
     if (!hwnd) return false;
     using FnWtsReg = BOOL(WINAPI*)(HWND, DWORD);
     static FnWtsReg fn = []() -> FnWtsReg {
-        HMODULE mod = LoadLibraryW(L"wtsapi32.dll");
+        HMODULE mod = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return mod ? reinterpret_cast<FnWtsReg>(GetProcAddress(mod, "WTSRegisterSessionNotification")) : nullptr;
     }();
     return fn && (fn(hwnd, 0 /* NOTIFY_FOR_THIS_SESSION */) != FALSE);
@@ -308,15 +432,33 @@ void UnregisterSessionChangeNotification(HWND hwnd) {
 }  // namespace
 
 DockWindow::~DockWindow() {
+    m_updateChecker.BeginShutdown();
+    m_trashImages.Cancel();
+    m_shellCallbacksReady = false;
+    m_closingDisplays = true;
+    RetireSecondInstanceWake();
+    // Stop holding the D2D device via the UI thread's TLS caches before
+    // WinRT teardown. Releasing the last brush/device at TLS teardown
+    // can stall driver shutdown. Include early return and failed startup.
+    struct ClearRenderCaches {
+        ~ClearRenderCaches() { LiquidGlass::ClearBrushCache(); }
+    } clearRenderCaches;
+#ifdef MACDOCK_INTERNAL_VERIFY
+    if (m_internalProbe) {
+        // Only the fixture's private save worker can have been started.
+        ShutdownConfigSaveThread();
+        return; // native HWND lifetime belongs to the isolated verifier
+    }
+#endif
+    island_ipc::HostPipeServer::Instance().Stop();
+    SystemAudio::ShutdownTelemetryWorker();
     m_doubleCtrl.Shutdown();
     m_fileIndex.Shutdown();
     m_bugService.Shutdown();
     m_clipboardService.Shutdown();
+    m_desktopBoxes.ShutdownDissolve();
     ShutdownConfigSaveThread();
-    m_stopAudioPulseThread.store(true, std::memory_order_release);
-    if (m_audioPulseThread.joinable()) {
-        m_audioPulseThread.join();
-    }
+    StopAudioPulseWatch();
     if (m_powerNotify) {
         UnregisterPowerSettingNotification(m_powerNotify);
         m_powerNotify = nullptr;
@@ -339,95 +481,129 @@ DockWindow::~DockWindow() {
     m_windowTracker.Stop();
     m_recycleBin.Unregister();
     m_stageManager.RestoreAllManagedWindows();
-    for (auto& sd : m_secondaryDocks) {
-        if (sd) sd->Shutdown();
-    }
-    m_secondaryDocks.clear();
-    for (auto& sb : m_secondaryMenuBars) {
-        if (sb) sb->Shutdown();
-    }
-    m_secondaryMenuBars.clear();
+    ShutdownSecondaryDisplays();
     m_menuBar.Shutdown();
     m_taskbar.RestoreAll();
     RevokeExternalDropTarget();
     RemoveTrayIcon();
     if (m_inputHwnd) DestroyWindow(m_inputHwnd);
     if (m_renderHwnd) DestroyWindow(m_renderHwnd);
+    Log::Shutdown();
 }
 
 void DockWindow::EnqueueConfigSave(const DockConfig& cfg) {
     std::unique_lock<std::mutex> lk(m_saveMutex);
     if (m_saveStop) {
-        m_pendingSaveConfig.reset();
-        m_saveDoneCv.wait(lk, [this]() { return !m_saveInFlight; });
         lk.unlock();
-        try {
-            cfg.Save();
-        } catch (...) {
-        }
+        SaveConfigSync(cfg);
         return;
     }
     m_pendingSaveConfig = cfg;
+    ++m_saveEpoch;
     if (!m_saveThread.joinable()) {
-        m_saveThread = std::thread([this]() {
-            struct ApartmentGuard {
-                bool inited = false;
-                ApartmentGuard() {
-                    try {
-                        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                        inited = true;
-                    } catch (...) {
-                    }
-                }
-                ~ApartmentGuard() {
-                    if (inited) {
+        try {
+            m_saveThread = std::thread([this, notifyHwnd = m_renderHwnd]() {
+                struct ApartmentGuard {
+                    bool inited = false;
+                    ApartmentGuard() {
                         try {
-                            winrt::uninit_apartment();
+                            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                            inited = true;
                         } catch (...) {
+                            // The request receives ERROR_NOT_READY below.
                         }
                     }
-                }
-            } apt;
-            for (;;) {
-                std::optional<DockConfig> nextCfg;
-                {
+                    ~ApartmentGuard() {
+                        if (inited) winrt::uninit_apartment();
+                    }
+                } apt;
+                for (;;) {
                     std::unique_lock<std::mutex> ul(m_saveMutex);
-                    m_saveCv.wait(ul, [this]() { return m_saveStop || m_pendingSaveConfig.has_value(); });
-                    if (m_pendingSaveConfig.has_value()) {
-                        nextCfg = std::move(m_pendingSaveConfig);
-                        m_pendingSaveConfig.reset();
+                    m_saveCv.wait(ul, [this] { return m_saveStop || m_pendingSaveConfig.has_value(); });
+                    if (!m_pendingSaveConfig) break;
+                    auto next = std::move(*m_pendingSaveConfig);
+                    m_pendingSaveConfig.reset();
+                    const auto epoch = m_saveEpoch;
+                    for (unsigned retry = 0; ; ++retry) {
+                        // A synchronous edit may be attempting a commit while this
+                        // ticket is backing off. Retire it only after a successful
+                        // replacement, not on a refused or contended edit.
+                        m_saveDoneCv.wait(ul, [this] { return !m_saveInFlight; });
+                        if (epoch != m_saveEpoch) break;
                         m_saveInFlight = true;
-                    } else if (m_saveStop) {
-                        break;
-                    }
-                }
-                if (nextCfg.has_value()) {
-                    try {
-                        nextCfg->Save();
-                    } catch (...) {
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(m_saveMutex);
+                        const auto attempt = m_saveWarnings.Begin();
+                        ul.unlock();
+                        unsigned long error = ERROR_NOT_READY;
+                        const bool saved = apt.inited && next.SaveWithStatus(error);
+                        if (saved) m_saveWarnings.Saved(attempt,next);
+                        ul.lock();
+                        // A different revision or refused write requires an actionable warning.
+                        const bool warn = !saved && epoch == m_saveEpoch &&
+                                          (error != ERROR_BUSY || retry >= (m_saveStop ? 2u : 5u));
+                        if (warn) {
+                            ul.unlock();
+                            // Keep exclusive write admission until publication, not a locked UI mutex.
+                            PublishConfigSaveFailure(notifyHwnd, error, attempt, next);
+                            ul.lock();
+                        }
                         m_saveInFlight = false;
+                        m_saveDoneCv.notify_all();
+                        if (saved || warn || m_saveEpoch != epoch) break;
+                        const bool draining = m_saveStop;
+                        m_saveCv.wait_for(ul, std::chrono::milliseconds(8u << retry),
+                            [this,epoch,draining] { return m_saveEpoch != epoch || draining != m_saveStop; });
+                        if (m_saveEpoch != epoch) break;
                     }
-                    m_saveDoneCv.notify_all();
                 }
-            }
-        });
+            });
+        } catch (const std::system_error&) {
+            m_pendingSaveConfig.reset();
+            const auto attempt = m_saveWarnings.Begin();
+            lk.unlock();
+            PublishConfigSaveFailure(m_renderHwnd, ERROR_NOT_READY, attempt, cfg);
+            return;
+        }
     }
+    lk.unlock();
     m_saveCv.notify_one();
 }
 
-void DockWindow::SaveConfigSync(const DockConfig& cfg) {
-    {
-        std::unique_lock<std::mutex> lk(m_saveMutex);
-        m_pendingSaveConfig.reset();
-        m_saveDoneCv.wait(lk, [this]() { return !m_saveInFlight; });
+void DockWindow::PublishConfigSaveFailure(HWND hwnd, unsigned long error,
+                                          config_save_receipt::Warnings<DockConfig>::Ticket attempt,
+                                          const DockConfig& cfg) {
+    if (!hwnd) return;
+    const auto receipt = m_saveWarnings.Failed(attempt,cfg);
+    if (!PostMessageW(hwnd,kMsgConfigSaveFailed,error,static_cast<LPARAM>(receipt))) m_saveWarnings.Consume(receipt);
+}
+
+bool DockWindow::SaveConfigSync(const DockConfig& cfg) {
+    unsigned long error = ERROR_BUSY;
+    std::unique_lock<std::mutex> lk(m_saveMutex);
+    const bool mayWrite=m_saveDoneCv.wait_for(lk, std::chrono::milliseconds(600),
+                                             [this] { return !m_saveInFlight; });
+    const auto attempt=m_saveWarnings.Begin();
+    if (mayWrite) {
+        const auto epoch = m_saveEpoch;
+        m_saveInFlight = true;
+        lk.unlock();
+        // Neither disk I/O nor full snapshot comparisons hold m_saveMutex.
+        const bool saved = cfg.SaveWithStatus(error);
+        if (saved) m_saveWarnings.Saved(attempt,cfg);
+        else PublishConfigSaveFailure(m_renderHwnd,error,attempt,cfg);
+        lk.lock();
+        if (saved && epoch == m_saveEpoch) {
+            ++m_saveEpoch;
+            m_pendingSaveConfig.reset();
+        }
+        m_saveInFlight = false;
+        lk.unlock();
+        m_saveDoneCv.notify_all();
+        m_saveCv.notify_all();
+        return saved;
     }
-    try {
-        cfg.Save();
-    } catch (...) {
-    }
+    lk.unlock();
+    PublishConfigSaveFailure(m_renderHwnd,error,attempt,cfg);
+    return false;
 }
 
 void DockWindow::ShutdownConfigSaveThread() {
@@ -439,6 +615,7 @@ void DockWindow::ShutdownConfigSaveThread() {
     if (m_saveThread.joinable()) {
         m_saveThread.join();
     }
+    m_saveWarnings.Clear();
 }
 
 void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback onWake) {
@@ -477,16 +654,35 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     // 激活 DWM HostBackdrop 桌面/窗口像素透传，彻底修复深色系统下 Dock 毛玻璃变纯黑问题！
     EnableRenderHwndHostBackdrop(m_renderHwnd);
 
-    // 启动自愈：自动隐藏旧版本可能误唤醒的 ListaryPreviewPopup 空白预览层
-    if (HWND stuckPopup = FindWindowW(nullptr, L"ListaryPreviewPopup")) {
-        if (IsWindowVisible(stuckPopup)) {
-            ShowWindowAsync(stuckPopup, SW_HIDE);
-        }
-    }
-
     // 注册 Win32 ShellHook 接收后台软件 FlashWindowEx (HSHELL_FLASH) 消息，触发 macOS 弹跳与红点提醒
     m_shellHookMsg = RegisterWindowMessageW(L"SHELLHOOK");
+    m_secondInstanceWakeMsg = RegisterWindowMessageW(L"MacDock_SecondInstanceWake");
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+    if (m_secondInstanceWakeMsg && !instance_gate::Publish(m_inputHwnd))
+        LOG(L"Single instance: wake marker unavailable");
+#endif
     m_shellHookRegistered = (RegisterShellHookWindow(m_renderHwnd) != FALSE);
+
+    // 启动主进程 <-> 独立灵动岛双向命名管道 IPC（单真源串行落盘 config.json + FIFO 无丢事件通道）
+    island_ipc::HostPipeServer::Instance().Start(
+        [this](const std::wstring& key, bool val) {
+            {
+                std::lock_guard<std::mutex> lk(m_islandPipeCmdMutex);
+                m_pendingIslandBoolCmds.emplace_back(key, val);
+            }
+            if (m_renderHwnd && IsWindow(m_renderHwnd)) {
+                PostMessageW(m_renderHwnd, kMsgIslandPipeCommand, 0, 0);
+            }
+        },
+        [this](const std::wstring& key, const std::wstring& val) {
+            {
+                std::lock_guard<std::mutex> lk(m_islandPipeCmdMutex);
+                m_pendingIslandStrCmds.emplace_back(key, val);
+            }
+            if (m_renderHwnd && IsWindow(m_renderHwnd)) {
+                PostMessageW(m_renderHwnd, kMsgIslandPipeCommand, 0, 0);
+            }
+        });
 
     UpdateMonitorMetrics();
 
@@ -502,7 +698,9 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_reflectionsLayer.Clip(c.CreateGeometricClip(m_reflectionClipGeo));
     m_itemsLayer = c.CreateContainerVisual();
     m_dragLayer = c.CreateContainerVisual();
-    m_effects.Initialize(m_comp, m_dpiScale, m_theme);
+    const Theme initDockTheme =
+        m_theme.ResolveDockStyle(m_config.dockTheme, m_config.dockTintStyle, m_config.glassOpacity);
+    m_effects.Initialize(m_comp, QueryMaxMonitorDpiScale(m_dpiScale), initDockTheme);
     m_effects.SetIndicatorStyle(m_config.indicatorStyle);
     m_tooltip.Initialize(m_comp, m_gfx, m_plate.HostBackdrop(), m_plate.BackdropSupported());
     m_contextMenu.Initialize(hInst, m_comp, m_gfx);
@@ -511,10 +709,11 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         Wake();
     });
     m_genie.Initialize(hInst, m_comp, m_gfx, [this]() { Wake(); });
+    m_genie.SetDeviceLostCallback([this]() { HandleDeviceLost(); });
+    m_genie.SetDockPosition(m_config.dockPosition);
     m_genie.SetDurationSec(m_config.genieDurationSec);
 
     m_wallpaperMgr.SetNotifyTarget(m_renderHwnd, kUpdateCheckMessage);
-    m_wallpaperMgr.RefreshCatalog(m_config.customWallpaperDir);
     m_iphoneMirror.Initialize(hInst, m_comp, m_gfx, {
         [this](const DockConfig& updated, bool persist) {
             DockConfig merged = m_config;
@@ -546,13 +745,20 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             SetTimer(m_renderHwnd, kTimerWindowSync, 100, nullptr);
         },
         [this]() {
-            // UX-13：离开预览卡片时不立即暴力销毁，改交由 UpdatePreviewHover 220ms 缓冲平滑判定，
-            // 彻底消除鼠标往返 Dock 图标与缩略图卡片之间的缝隙时预览瞬间消失！
+            // UX-13 + Item 8(a)：离开预览卡片时同时检查主屏与所有副屏 Dock 热区，交由 220ms 缓冲平滑判定
             POINT cur{};
             RECT inRc{};
-            const bool overInput =
+            bool overAnyDock =
                 m_inputHwnd && GetCursorPos(&cur) && GetWindowRect(m_inputHwnd, &inRc) && PtInRect(&inRc, cur);
-            if (!overInput) {
+            if (!overAnyDock && GetCursorPos(&cur)) {
+                for (const auto& sd : m_secondaryDocks) {
+                    if (sd && sd->IsPointInInteractiveZone(cur)) {
+                        overAnyDock = true;
+                        break;
+                    }
+                }
+            }
+            if (!overAnyDock) {
                 if (m_dragPhase != DragPhase::Active && !m_extDropActive) {
                     m_pointerInside = false;
                     m_trackingLeave = false;
@@ -610,7 +816,25 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this](const DockConfig& updated, bool persist) { ApplyLiveConfig(updated, persist); },
         []() { Launcher::Launch(DockConfig::ConfigPath()); },
         [this]() {
-            ReloadConfig(DockConfig::ResetToDefault());
+            // Item 22：一键恢复全部默认设置（保留当前已生效系统自启与桌面收纳筐物理文件安全，立即全模块热刷新并原子落盘）
+            DockConfig def = DockConfig::Defaults();
+            // An explicit reset is still a transaction on this profile.
+            // Retain its revision and stamps, not an unchecked factory write.
+            def.runtimeRevision = m_config.runtimeRevision;
+            def.runtimeIslandView = m_config.runtimeIslandView;
+            def.lastAppliedAppVersion = m_config.lastAppliedAppVersion;
+            def.onboardingSeenVersion = m_config.onboardingSeenVersion;
+            def.launchAtLogin = AutoStart::IsEnabled(true);
+            def.launchAtLoginConfigured = true;
+            if (!SaveConfigSync(def)) return;
+            FontManager::SetUseAppleFont(m_gfx.DWriteFactory(), def.useAppleFont);
+            FontManager::ApplySystemWindowMetricsFont(false);
+            SystemControl::SetDesktopIconsVisible(true);
+            m_desktopIconHideRetries = 0;
+            ReloadConfig(def);
+            RefreshAllTypography();
+            m_launchpad.SyncConfig(m_config, m_theme);
+            m_notificationCenter.SyncQuickNote(m_config.quickNote);
             m_settings.SyncConfig(m_config);
         },
         [this]() { ToggleControlCenter(); },
@@ -625,9 +849,10 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this]() { ResetPreferredMusicApp(); },
         [this](HWND settingsHwnd) {
             if (m_config.enableMinimizeAnim) {
-                const int dstX = m_windowLeftPx + static_cast<int>(std::lround((m_layout.plateX + m_layout.plateWidth * 0.5f) * m_dpiScale));
-                const int dstY = m_windowTopPx + static_cast<int>(std::lround((m_layout.plateY + m_layout.plateHeight * 0.5f) * m_dpiScale));
-                if (m_genie.MinimizeWindowWithGenie(settingsHwnd, dstX, dstY, m_monitor)) {
+                HMONITOR dstMon = m_monitor;
+                int dstX = 0, dstY = 0;
+                ResolveDockTargetForHwnd(settingsHwnd, dstMon, dstX, dstY);
+                if (m_genie.MinimizeWindowWithGenie(settingsHwnd, dstX, dstY, dstMon)) {
                     Wake();
                 } else {
                     ShowWindow(settingsHwnd, SW_MINIMIZE);
@@ -649,7 +874,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             if (m_wallpaperMgr.ApplyByIndex(wpIdx)) {
                 m_config.wallpaperIndex = wpIdx;
                 if (m_config.wallpaperMode == L"off") m_config.wallpaperMode = L"fixed";
-                const auto entries = m_wallpaperMgr.Entries();
+                const auto entries = m_wallpaperMgr.EntriesMeta();
                 if (wpIdx >= 0 && static_cast<size_t>(wpIdx) < entries.size()) {
                     m_config.fixedWallpaperPath = entries[wpIdx].path;
                 }
@@ -671,23 +896,40 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this]() { ImportWallpapersInteractive(); },
         [this]() {
             m_desktopBoxes.CreateNewBox(m_config);
+            SaveConfigSync(m_config);
             if (!m_desktopBoxes.ActiveBoxCount()) ApplySuiteModules(kSuiteBoxes);
             m_settings.SyncConfig(m_config);
         },
         [this]() {
-            if (!m_config.desktopBoxesEnabled) {
+            // Persist a usable list before creating storage. Configure can suffix
+            // colliding titles, so the move itself must still check live targets.
+            if (!m_config.desktopBoxesEnabled || m_config.desktopBoxes.empty() || !m_desktopBoxes.ActiveBoxCount()) {
+                auto prepared = m_config;
+                prepared.desktopBoxesEnabled = true;
+                if (prepared.desktopBoxes.empty()) {
+                    const float width = std::max(640.f, static_cast<float>(m_monitorRightPx - m_monitorLeftPx) /
+                                                        std::max(1.f, m_dpiScale));
+                    prepared.desktopBoxes = DesktopBoxesWindow::DefaultBoxes(width);
+                }
+                if (!SaveConfigSync(prepared)) {
+                    m_settings.SyncConfig(m_config);
+                    return;
+                }
                 m_config.desktopBoxesEnabled = true;
-                SaveConfigSync(m_config);
+                m_config.desktopBoxes = std::move(prepared.desktopBoxes);
                 ApplySuiteModules(kSuiteBoxes);
             }
-            const size_t moved = m_desktopBoxes.AutoOrganizeDesktopFiles(m_config);
+            size_t failed = 0;
+            const size_t moved = m_desktopBoxes.AutoOrganizeDesktopFiles(m_config, failed);
             m_settings.SyncConfig(m_config);
-            const std::wstring msg =
-                moved > 0 ? (L"已将桌面上 " + std::to_wstring(moved) +
-                             L" 个散落文件安全归类移入对应的桌面收纳框！\n（桌面快捷方式已保留在原位）")
-                          : L"当前桌面没有需要归类的散落文件，或文件已在收纳框中。";
+            std::wstring msg = L"已将 " + std::to_wstring(moved) + L" 个项目移入桌面收纳筐。";
+            if (failed) {
+                msg += L"\n部分项目无法读取或移动。请检查桌面和收纳筐中的文件，关闭占用程序后重试。";
+            } else if (!moved) {
+                msg = L"当前桌面没有需要归类的散落文件。";
+            }
             MessageBoxW(m_settings.IsVisible() ? m_settings.Hwnd() : m_renderHwnd, msg.c_str(),
-                        L"桌面收纳框智能归类", MB_OK | MB_ICONINFORMATION);
+                        L"桌面收纳筐智能归类", MB_OK | (failed ? MB_ICONWARNING : MB_ICONINFORMATION));
         },
         [this]() {
             HWND owner = m_settings.IsVisible() ? m_settings.Hwnd() : m_renderHwnd;
@@ -723,11 +965,8 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             m_desktopWidgets.ChooseDocsMappedFolder(ownerHwnd ? ownerHwnd : m_renderHwnd);
         },
         [this]() {
-            m_desktopBoxes.DissolveAllBoxesToDesktop();
-            m_config.desktopBoxesEnabled = false;
-            m_config.desktopBoxes.clear();
-            SaveConfigSync(m_config);
-            m_settings.SyncConfig(m_config);
+            // #511: disabled boxes do not need windows, shell migration or icon loads.
+            m_desktopBoxes.DissolveAllBoxesToDesktop(m_config);
         },
         [this]() {
             m_wallpaperMgr.ReloadDynamicWallpaper();
@@ -735,6 +974,20 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this]() {
             return m_notificationFeed.KnownAppNames();
         },
+        [this]() {
+            ShowOnboardingGuide(1);
+        },
+        [this](const DockConfig& imported) { return ApplyLiveConfig(imported, true, true); },
+        [this](const DockConfig& proposed) {
+            auto failure = m_hotkeys.CommitSettings(m_config, proposed,
+                [this](const DockConfig& updated) { return SaveConfigSync(updated); });
+            if (failure.empty()) {
+                ApplySuiteModules(kSuiteHotkeys);
+                UpdateClipboardCaptureGate();
+            }
+            return failure;
+        },
+        [this]() { return m_hotkeys.RegistrationWarning(); },
     });
 
     m_bugService.Start(
@@ -765,32 +1018,37 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_taskbar.Initialize(hInst, m_inputHwnd);
     m_stageManager.Initialize(hInst, m_comp, m_gfx, [this]() { Wake(); });
     m_snapPopup.Initialize(hInst, m_comp, m_gfx, [this](HWND target, int tileMode) {
-        if (!target || !IsWindow(target)) return;
+        const auto proof = Launcher::CurrentWindowKey(target);
+        if (!proof || InputSuppressed() || !m_config.enableSnapHotkeys ||
+            Launcher::IsElevatedWindow(target) || GetForegroundWindow() != target) return;
         m_stageManager.RegisterSnappedWindowExempt(target);
+        if (InputSuppressed() || GetForegroundWindow() != target ||
+            !activation_policy::Same(proof, Launcher::CurrentWindowKey(target))) return;
         Launcher::TileWindow(target, tileMode);
         SetTimer(m_renderHwnd, kTimerWindowSync, 90, nullptr);
     });
     m_stageSwitcher.Initialize(hInst, m_comp, m_gfx, [this](const TrackedApp& chosen) {
-        if (m_config.stageManagerEnabled) {
-            m_stageManager.UpdateApps(m_windowTracker.Apps());
-            m_stageManager.ActivateAppGroup(chosen.key, false, /*skipFlyAnim=*/true);
-        } else {
+        if (chosen.windows.empty() || !chosen.windows.front().IsCurrent() || HotkeyInputSuppressed()) return;
+        auto fallbackActivate = [&]() {
             // Item 6 修复：先以非激活方式恢复副窗口（逆序），最后激活主窗口 chosen.windows[0]，避免主窗被副窗或置顶微信抢回！
             for (size_t idx = chosen.windows.size(); idx > 1; --idx) {
                 HWND sub = chosen.windows[idx - 1].hwnd;
-                if (sub && IsWindow(sub) && IsIconic(sub)) {
-                    WINDOWPLACEMENT wp{sizeof(wp)};
-                    const bool wasMax = GetWindowPlacement(sub, &wp) &&
-                                        ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
-                    ShowWindowAsync(sub, wasMax ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
+                if (sub && chosen.windows[idx - 1].IsCurrent() && IsIconic(sub)) {
+                    ShowWindowAsync(sub, SW_SHOWNOACTIVATE);
                 }
             }
-            for (const auto& w : chosen.windows) {
-                if (w.hwnd && IsWindow(w.hwnd)) {
-                    RestoreOrActivateWindow(w.hwnd, 0, 0, nullptr, chosen.key);
-                    break;
-                }
+            if (chosen.windows.front().IsCurrent() && !HotkeyInputSuppressed()) {
+                RestoreOrActivateWindow(chosen.windows.front().hwnd, 0, 0, nullptr, chosen.key);
             }
+        };
+        if (m_config.stageManagerEnabled) {
+            m_stageManager.UpdateApps(m_windowTracker.Apps());
+            if (!chosen.windows.front().IsCurrent() || HotkeyInputSuppressed()) return;
+            if (!m_stageManager.ActivateAppGroup(chosen.key, false, /*skipFlyAnim=*/true, chosen.windows.front().hwnd)) {
+                fallbackActivate();
+            }
+        } else {
+            fallbackActivate();
         }
     });
 
@@ -836,6 +1094,12 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             }
             m_desktopWidgets.RefreshBatteryWidgets();
         },
+        [this](float vol, bool muted) {
+            m_menuBar.SyncVolumeState(vol, muted);
+            for (auto& sb : m_secondaryMenuBars) {
+                if (sb) sb->SyncVolumeState(vol, muted);
+            }
+        },
     });
 
     m_missionControl.Initialize(hInst, m_comp, m_gfx, {
@@ -849,7 +1113,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     });
 
     m_launchpad.Initialize(hInst, m_comp, m_gfx, m_contextMenu, {
-        [this](const std::wstring& target) { return IsTargetPinned(target); },
+        [this](const std::wstring& target,const std::wstring& args) { return IsTargetPinned(target,&args); },
         [this](const DockItemConfig& cfg) { return TogglePinFromLaunchpad(cfg); },
         [this](bool windowed) {
             m_config.launchpadWindowed = windowed;
@@ -888,7 +1152,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         },
         [this](const std::wstring& targetLower) {
             if (!targetLower.empty()) {
-                m_config.launchpadUseCounts[targetLower] += 1;
+                spotlight_catalog::RecordUse(m_config.launchpadUseCounts,targetLower);
                 SaveConfigSync(m_config);
             }
         },
@@ -919,7 +1183,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         hInst, m_comp, m_gfx, m_notificationFeed,
         [this](const std::wstring& note) {
             m_config.quickNote = note;
-            SaveConfigSync(m_config);
+            EnqueueConfigSave(m_config);
             m_desktopWidgets.SyncQuickNote(note);
             m_settings.SyncConfig(m_config);
         },
@@ -970,8 +1234,17 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         });
     m_notificationCenter.SetSilenceCallbacks(
         [this]() {
-            m_config.notificationDndEnabled = !m_config.notificationDndEnabled;
-            SaveConfigSync(m_config);
+            // 模块7 #3：若当前正处于定时静默时段且手动免打扰未开，点击「静默时段中」立刻临时解除本次静默（时段结束后自动复原）
+            const auto rawSil = EvaluateCurrentNotifSilence(m_config, L"", L"", L"", false);
+            if (!m_config.notificationDndEnabled && rawSil.quietHoursActive && !m_quietHoursManuallyOverridden) {
+                m_quietHoursManuallyOverridden = true;
+            } else {
+                m_config.notificationDndEnabled = !m_config.notificationDndEnabled;
+                if (m_config.notificationDndEnabled) {
+                    m_quietHoursManuallyOverridden = false;
+                }
+                SaveConfigSync(m_config);
+            }
             ApplySuiteModules(kSuiteNotif);
             m_settings.SyncConfig(m_config);
         },
@@ -1000,20 +1273,22 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         m_desktopWidgets.RefreshClipboardWidgets();
         m_quickSearch.NotifyClipboardChanged();
     });
+    UpdateClipboardCaptureGate();
 
     m_quickSearch.Initialize(hInst, m_comp, m_gfx, &m_fileIndex, &m_clipboardService, {
         [this]() { m_doubleCtrl.ResetState(); },
     });
-    m_fileIndex.Start(1800, [this]() { m_quickSearch.NotifyIndexStatusChanged(); });
-    m_doubleCtrl.Initialize(hInst, [this]() { ToggleQuickSearch(); });
+    m_doubleCtrl.Initialize(hInst, [this]() { ToggleQuickSearch(); },
+                            [this](DWORD time) { m_quickSearch.OnPendingEscape(time); });
 
     m_desktopWidgets.Initialize(hInst, m_comp, m_gfx, m_weatherService, m_mediaSession, m_contextMenu, {
-        [this](const std::wstring& id, float xDip, float yDip) {
+        [this](const std::wstring& id, float xDip, float yDip, const std::wstring& monitorId) {
             std::wstring movedStackId;
             for (auto& w : m_config.widgets) {
                 if (w.id == id) {
                     w.x = xDip;
                     w.y = yDip;
+                    w.monitorId = monitorId;
                     movedStackId = w.stackId;
                     break;
                 }
@@ -1023,6 +1298,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
                     if (w.stackId == movedStackId) {
                         w.x = xDip;
                         w.y = yDip;
+                        w.monitorId = monitorId;
                     }
                 }
             }
@@ -1032,6 +1308,8 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this](const std::wstring& srcId, const std::wstring& dstId) {
             // 将拖拽源小组件合并进目标小组件的堆叠组 (Widget Stack)
             std::wstring targetStack;
+            std::wstring targetMonitorId;
+            std::wstring targetSize;
             float anchorX = 36.0f;
             float anchorY = 56.0f;
             int maxOrder = 0;
@@ -1042,6 +1320,8 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
                         w.stackOrder = 0;
                     }
                     targetStack = w.stackId;
+                    targetMonitorId = w.monitorId;
+                    targetSize = w.size;
                     anchorX = w.x;
                     anchorY = w.y;
                     break;
@@ -1064,6 +1344,8 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
                     w.stackOrder = maxOrder++;
                     w.x = anchorX;
                     w.y = anchorY;
+                    w.monitorId = targetMonitorId;
+                    if (!targetSize.empty()) w.size = targetSize;
                 }
             }
             SaveConfigSync(m_config);
@@ -1114,7 +1396,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
         [this]() { m_settings.Show(m_config, m_theme, m_dpiScale, 2); },
         [this](const std::wstring& note) {
             m_config.quickNote = note;
-            SaveConfigSync(m_config);
+            EnqueueConfigSave(m_config);
             m_notificationCenter.SyncQuickNote(note);
             m_settings.SyncConfig(m_config);
         },
@@ -1133,7 +1415,14 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
                 wkR = static_cast<float>(mi.rcWork.right - mi.rcMonitor.left) / m_dpiScale;
                 wkB = static_cast<float>(mi.rcWork.bottom - mi.rcMonitor.top) / m_dpiScale;
             }
-            widget_layout::AutoArrangeWidgets(m_config.widgets, wkL, wkT, wkR, wkB, true, 16.0f, 20.0f);
+            if (!widget_layout::AutoArrangeWidgets(m_config.widgets, wkL, wkT, wkR, wkB, true, 16.0f, 20.0f)) {
+                MessageBoxW(m_renderHwnd, L"当前工作区放不下所有组件，已保留原布局。请缩小、堆叠或减少组件后重试。",
+                            L"无法自动整理", MB_OK | MB_ICONINFORMATION);
+                return;
+            }
+            for (auto& w : m_config.widgets) {
+                if (w.enabled) w.monitorId.clear();
+            }
             EnqueueConfigSave(m_config);
             ApplySuiteModules(kSuiteWidgets);
             m_settings.SyncConfig(m_config);
@@ -1171,20 +1460,86 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             ApplySuiteModules(kSuiteWidgets);
             m_settings.SyncConfig(m_config);
         },
+        [this](const std::wstring& wid, const std::wstring& newSize) {
+            const std::wstring normSz = widget_layout::NormalizeWidgetSize(newSize);
+            std::wstring stackId;
+            for (auto& w : m_config.widgets) {
+                if (w.id == wid) {
+                    w.size = normSz;
+                    stackId = w.stackId;
+                    break;
+                }
+            }
+            if (!stackId.empty()) {
+                for (auto& w : m_config.widgets) {
+                    if (w.stackId == stackId) {
+                        w.size = normSz;
+                    }
+                }
+            }
+            SaveConfigSync(m_config);
+            ApplySuiteModules(kSuiteWidgets);
+            m_settings.SyncConfig(m_config);
+        },
     }, &m_clipboardService);
 
     m_desktopBoxes.Initialize(hInst, m_comp, m_gfx, m_contextMenu, {
-        [this](const std::vector<DesktopBoxConfig>& boxes) {
-            m_config.desktopBoxes = boxes;
-            SaveConfigSync(m_config);
+        [this](const std::vector<DesktopBoxConfig>& boxes, const std::wstring& addedId) {
+            basket::MergeCurrent(m_config.desktopBoxes, boxes, addedId);
+            EnqueueConfigSave(m_config);
             m_settings.SyncConfig(m_config);
         },
         [this]() { m_settings.Show(m_config, m_theme, m_dpiScale, 4); },
-        [this]() {
-            m_config.desktopBoxesEnabled = false;
-            m_config.desktopBoxes.clear();
-            SaveConfigSync(m_config);
-            m_settings.SyncConfig(m_config);
+        [this](const std::vector<basket::Request>& removed, size_t failed) {
+            // Only remove matching successful identities, not a stale copy of the full config.
+            if (basket::RemoveCompleted(m_config.desktopBoxes, removed)) {
+                if (m_config.desktopBoxes.empty()) m_config.desktopBoxesEnabled = false;
+                EnqueueConfigSave(m_config);
+                m_settings.SyncConfig(m_config);
+            }
+            if (failed) {
+                SystemNotificationItem notice;
+                notice.appId = L"macdock";
+                notice.appName = L"MacDock";
+                notice.title = std::to_wstring(failed) + L" 个收纳筐未能解散";
+                notice.body = L"已保留配置。部分文件可能已移回桌面。请检查两处文件，等待文件操作结束并解除占用后重试。";
+                m_notificationFeed.RecordHistoryItem(notice);
+                if (m_config.showNotificationBanners && Str::EnvVar(L"MACDOCK_TEST_BOXES") != L"1") {
+                    m_notificationCenter.ShowBanner(notice, m_monitor, m_dpiScale, m_theme);
+                }
+            }
+        },
+        [this](const std::wstring& usageKeyLower) {
+            if (usageKeyLower.empty()) return;
+            spotlight_catalog::RecordUse(m_config.launchpadUseCounts,usageKeyLower);
+            EnqueueConfigSave(m_config);
+        },
+        [this](const std::vector<DesktopBoxConfig>& targets) {
+            if (!m_config.desktopBoxesEnabled || targets.empty() || m_closingDisplays ||
+                m_sessionLocked || m_systemSleeping || !m_displayAvailable) return false;
+            const auto& boxes = m_config.desktopBoxes;
+            for (const auto& t : targets) {
+                const auto matchesId = [&](const auto& c) { return c.id == t.id; };
+                const auto saved = std::find_if(boxes.begin(), boxes.end(), matchesId);
+                if (t.id.empty() || t.title.empty() || saved == boxes.end() || saved->title != t.title ||
+                    std::count_if(boxes.begin(), boxes.end(), matchesId) != 1) return false;
+            }
+            return SaveConfigSync(m_config);
+        },
+        [this](const DesktopBoxConfig& before, const std::wstring& title, const std::wstring& ticket) {
+            if (title.empty() || before.id.empty() || !m_config.desktopBoxesEnabled ||
+                m_closingDisplays || m_sessionLocked || m_systemSleeping || !m_displayAvailable) return false;
+            auto prepared = m_config;
+            const auto matchesId = [&](const auto& b) { return b.id == before.id; };
+            auto& boxes = prepared.desktopBoxes;
+            const auto row = std::find_if(boxes.begin(), boxes.end(), matchesId);
+            if (row == boxes.end() || row->title != before.title ||
+                std::count_if(boxes.begin(), boxes.end(), matchesId) != 1) return false;
+            row->title = title;
+            row->pendingStorageRename = ticket;
+            if (!SaveConfigSync(prepared)) return false;
+            if (ticket.empty()) m_config.desktopBoxes = std::move(prepared.desktopBoxes);
+            return true;
         },
     });
 
@@ -1199,17 +1554,62 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_comp.Root().Children().InsertAtTop(m_effects.Root());
     m_comp.Root().Children().InsertAtTop(m_tooltip.Root());
 
-    m_recycleBin.Register(m_renderHwnd, kRecycleMessage);
+    m_recycleBin.Register(m_renderHwnd, kRecycleMessage, kRecycleReady);
     RegisterExternalDropTarget();
 
-    ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
-    ShowWindow(m_inputHwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // #501: begin reversible, nonblocking shell takeover once the renderer
+    // is ready and before our first windows, settings and startup enumeration.
+    const bool bootHide = ParseTaskbarMode(m_config.taskbarMode) == TaskbarMode::Hide;
+    if (bootHide && m_displayAvailable) m_taskbar.PrepareHiddenStartup();
+    LOG(L"BootGuard: surfaces ready at %llu ms; hide requested=%d, Explorer tray present=%d",
+        GetTickCount64(), bootHide ? 1 : 0, FindWindowW(L"Shell_TrayWnd", nullptr) ? 1 : 0);
+    if (m_displayAvailable) {
+        ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
+        // The first complete layout positions the hidden input before it can receive hits.
+    }
 
     FullscreenDetector::SetCustomGameExecutables(m_config.gameModeApps);
     RebuildVisuals();
-    ApplySuiteModules();
-    ApplyTaskbarMode();
+
+    // Windows and the installer own the current login choice. An earlier
+    // backup (or a portable copy) must not re-register an explicitly disabled
+    // task, remove another installation's task, or trigger UAC during startup.
+    {
+        wchar_t instTag[32]{};
+        wchar_t dataDirTag[64]{};
+        const bool isTestSandbox =
+            (GetEnvironmentVariableW(L"MACDOCK_INSTANCE_TAG", instTag, ARRAYSIZE(instTag)) != 0) ||
+            (GetEnvironmentVariableW(L"MACDOCK_DATA_DIR", dataDirTag, ARRAYSIZE(dataDirTag)) != 0);
+        if (!isTestSandbox) {
+            const bool sysAuto = AutoStart::IsEnabled(true);
+            if (!m_config.launchAtLoginConfigured || m_config.launchAtLogin != sysAuto) {
+                m_config.launchAtLogin = sysAuto;
+                m_config.launchAtLoginConfigured = true;
+                EnqueueConfigSave(m_config);
+            }
+        }
+    }
+
+    // Item 8 核心修复（图3）：开机自启时若 Explorer 桌面壳层 (Shell_TrayWnd / Progman / SHELLDLL_DefView / SysListView32)
+    // 尚未完全就绪，先仅启动非桌面侵入的核心 UI（程序坞 + 顶部菜单栏 + 灵动岛），延后桌面 Z-Order 锚定、壁纸接管、
+    // 工作区 SPI_SETWORKAREA 及 0x7402 桌面图标隐藏，待桌面壳层就绪后再平滑挂载并自愈刷新壁纸/右键层！
+    m_bootShellReady = IsExplorerDesktopShellReady();
+    LOG(L"BootGuard: shell probe at %llu ms; desktop ready=%d", GetTickCount64(), m_bootShellReady ? 1 : 0);
+    m_bootShellWaitTicks = 0;
+    if (m_bootShellReady) {
+        ApplySuiteModules();
+        ApplyTaskbarMode();
+    } else {
+        LOG(L"BootGuard: Explorer desktop shell not ready yet; deferring desktop layers & work-area mutation...");
+        ApplySuiteModules(kSuiteMenuBar | kSuiteIsland | kSuiteHub | kSuiteNotif | kSuiteHotkeys);
+        // BUG-15：在 Win10 IoT LTSC 等延迟或精简桌面视图环境下，只要 Shell_TrayWnd 已存在即先行接管隐藏任务栏，无需干等 12.25s！
+        if (ParseTaskbarMode(m_config.taskbarMode) == TaskbarMode::Hide) {
+            if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr); primary && !IsHungAppWindow(primary)) {
+                ApplyTaskbarMode();
+            }
+        }
+        SetTimer(m_renderHwnd, kTimerBootShellReady, 350, nullptr);
+    }
 
     m_mediaSession.RequestRefresh();
     m_notificationFeed.RequestRefresh();
@@ -1229,6 +1629,25 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     SetTimer(m_renderHwnd, kTimerSnapHover, 220, nullptr);
     // 冷启动 1.4 秒后在后台低优先级预扫描启动台应用列表与首屏图标，实现首次打开启动台 0ms 瞬开零掉帧
     SetTimer(m_renderHwnd, kTimerLpPrewarm, 1400, nullptr);
+    // Item 20：新下载或版本升级时在启动 1.2 秒后非阻塞弹出一次性引导弹窗（自动化测试实例自动跳过）
+    m_onboarding.Initialize(hInst, m_comp, m_gfx, [this](bool openSettings) {
+        if (m_config.onboardingSeenVersion != kMacDockVersionStr) {
+            m_config.onboardingSeenVersion = kMacDockVersionStr;
+            m_config.runtimeStartupOnboardingMode = 0;
+            SaveConfigSync(m_config);
+            if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
+        }
+        if (openSettings) {
+            m_settings.Show(m_config, m_theme, m_dpiScale, 0);
+        }
+    });
+    if (m_config.runtimeStartupOnboardingMode != 0) {
+        wchar_t instTag[32]{};
+        if (GetEnvironmentVariableW(L"MACDOCK_INSTANCE_TAG", instTag, ARRAYSIZE(instTag)) == 0) {
+            m_onboardingDeferCount = 0;
+            SetTimer(m_renderHwnd, kTimerOnboarding, 1200, nullptr);
+        }
+    }
     // 监听 Windows 节能模式与电源计划切换，插拔电源或开关节能模式时瞬间热切换毛玻璃、清透降级态与三端电池状态（杜绝变黑！）
     m_powerNotify = RegisterPowerSettingNotification(m_renderHwnd, &GUID_POWER_SAVING_STATUS,
                                                      DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -1236,43 +1655,98 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
                                                            DEVICE_NOTIFY_WINDOW_HANDLE);
     // 监听锁屏 / 解锁会话切换，锁屏或解锁瞬间立即清空低级键盘钩子 Win 修饰键缓存，杜绝解锁后按 1-9 / 输入法选词误触 Dock！
     m_wtsRegistered = RegisterSessionChangeNotification(m_renderHwnd);
-    // 开机自启动时严格恢复用户持久化的「隐藏桌面图标」偏好（含延迟重试防御 Explorer 桌面壳尚未就绪的竞态）
-    if (m_config.hideDesktopIcons) {
+    // 开机自启动时严格恢复用户持久化的「隐藏桌面图标」偏好（仅在 Explorer 桌面壳就绪后安全发送 0x7402，杜绝图3黑屏/右键无响应）
+    if (m_bootShellReady && m_config.hideDesktopIcons) {
         if (!SystemControl::SetDesktopIconsVisible(false)) {
-            m_desktopIconHideRetries = 30;
+            m_desktopIconHideRetries = 24;
         } else {
-            m_desktopIconHideRetries = 8;
+            m_desktopIconHideRetries = 6;
         }
     }
     CreateTrayIcon();
-    m_stopAudioPulseThread.store(false, std::memory_order_release);
-    HWND audioTargetHwnd = m_renderHwnd;
-    m_audioPulseThread = std::thread([this, audioTargetHwnd]() {
-        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        while (!m_stopAudioPulseThread.load(std::memory_order_acquire)) {
-            // 配合主输出静音快路径，100ms 采样几乎零 CPU 占用且绝不漏检微信/QQ 最短 140ms 提示音！
-            for (int sl = 0; sl < 5 && !m_stopAudioPulseThread.load(std::memory_order_acquire); ++sl) {
-                Sleep(20);
-            }
-            if (m_stopAudioPulseThread.load(std::memory_order_acquire)) break;
-            if (m_gameModeActive.load(std::memory_order_acquire) ||
-                m_fullscreenActive.load(std::memory_order_acquire)) {
-                continue;
-            }
-            try {
-                const auto pulsedPids = SystemAudio::PollBackgroundMessagingAudioPulses();
-                for (DWORD pulsedPid : pulsedPids) {
-                    if (pulsedPid != 0 && audioTargetHwnd && IsWindow(audioTargetHwnd)) {
-                        PostMessageW(audioTargetHwnd, kAttentionPopupMessage, static_cast<WPARAM>(pulsedPid), 0);
-                    }
+    try {
+        StartAudioPulseWatch();
+    } catch (const std::exception&) {
+        LOG(L"Audio hints are unavailable; continuing with the regular notification feed.");
+    }
+    m_shellCallbacksReady = true;
+    if (m_secondInstanceWakePending && !m_closingDisplays) {
+        m_secondInstanceWakePending=false;
+        HandleSecondInstanceWake();
+    }
+    if (m_shellRebindPending) QueueExplorerRebind();
+    if (m_displayRefreshPending) {
+        m_displayRefreshPending = false;
+        PostMessageW(m_renderHwnd, WM_DISPLAYCHANGE, 0, 0);
+    }
+    Wake();
+}
+
+// This worker owns only a cancellable watch. Neither a delayed audio provider
+// nor its COM cleanup can block destruction of the render window.
+void DockWindow::StartAudioPulseWatch() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    return;  // no audio providers on the offline entry
+#else
+    if (m_audioPulseWatch || !m_renderHwnd || m_closingDisplays) return;
+    struct Job {
+        std::shared_ptr<audio_pulse::Watch> watch;
+        HWND window;
+        DWORD thread;
+    };
+    auto execute = [](PTP_CALLBACK_INSTANCE instance, void* raw) noexcept {
+        const std::unique_ptr<Job> job(static_cast<Job*>(raw));
+        if (instance) CallbackMayRunLong(instance);
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) {
+            OutputDebugStringW(L"MacDock: notification audio monitor unavailable.\n");
+            return;
+        }
+        bool reported = false;
+        try {
+            std::uint64_t epoch = 0;
+            while (job->watch->Next(epoch)) {
+                try {
+                    const auto events = SystemAudio::PollBackgroundMessagingAudioPulses();
+                    reported = false;
+                    if (events.empty()) continue;
+                    job->watch->Publish(epoch, [&](std::uintptr_t ticket) {
+                        DWORD pid = 0;
+                        return GetWindowThreadProcessId(job->window, &pid) == job->thread &&
+                               pid == GetCurrentProcessId() &&
+                               PostMessageW(job->window, kAudioPulseReady, ticket, 0);
+                    });
+                } catch (...) {
+                    SystemAudio::ReleaseThreadAudioCache();
+                    if (!reported) OutputDebugStringW(L"MacDock: reset unavailable notification audio source.\n");
+                    reported = true;
                 }
-            } catch (...) {
             }
+        } catch (...) {
+            OutputDebugStringW(L"MacDock: notification audio monitor stopped.\n");
         }
         SystemAudio::ReleaseThreadAudioCache();
-        if (SUCCEEDED(hrCo)) CoUninitialize();
-    });
-    Wake();
+        CoUninitialize();
+    };
+    auto watch = std::make_shared<audio_pulse::Watch>(
+        m_sessionLocked || m_systemSleeping || m_gameModeActive || m_fullscreenActive);
+    auto task = std::make_unique<Job>(Job{watch, m_renderHwnd, GetCurrentThreadId()});
+    if (!TrySubmitThreadpoolCallback(execute, task.get(), nullptr)) {
+        LOG(L"Could not schedule audio hints: %lu", GetLastError());
+        return;
+    }
+    task.release();
+    m_audioPulseWatch = std::move(watch);
+#endif
+}
+
+void DockWindow::PauseAudioPulseIfNeeded() {
+    if (m_audioPulseWatch)
+        m_audioPulseWatch->Pause(m_sessionLocked || m_systemSleeping || m_gameModeActive || m_fullscreenActive);
+}
+
+void DockWindow::StopAudioPulseWatch() {
+    if (auto watch = std::exchange(m_audioPulseWatch, {})) watch->Close();
 }
 
 void DockWindow::ReloadConfig(const DockConfig& config) {
@@ -1281,11 +1755,14 @@ void DockWindow::ReloadConfig(const DockConfig& config) {
     m_preview.Hide();
     m_musicPopup.Hide();
     m_trayPopup.Hide();
+    m_calendarPopup.Hide();
     m_stackPopup.Hide();
     m_spotlight.Hide();
     m_tooltip.HideImmediately();
     m_config = config;
+    m_genie.SetDockPosition(m_config.dockPosition);
     FullscreenDetector::SetCustomGameExecutables(m_config.gameModeApps);
+    UpdateClipboardCaptureGate();
     UpdateMonitorMetrics(m_monitor);
     RebuildVisuals();
     ApplySuiteModules();
@@ -1298,12 +1775,17 @@ void DockWindow::ReloadConfig(const DockConfig& config) {
 }
 
 void DockWindow::HandleDeviceLost() {
+    if (m_closingDisplays || m_recoveringDevice) return;
+    m_recoveringDevice = true;
+    struct ResetRecovery { bool& flag; ~ResetRecovery() { flag = false; } } reset{m_recoveringDevice};
     LOG(L"Handling D3D11/D2D device lost...");
     const bool settingsWasVisible = m_settings.IsVisible();
     m_preview.Hide();
     m_musicPopup.Hide();
     m_trayPopup.Hide();
+    m_calendarPopup.Hide();
     m_stackPopup.Hide();
+    m_stageSwitcher.Cancel();
     m_contextMenu.Hide();
     m_contextMenu.ReleaseSurfaces();
     m_controlCenter.Hide();
@@ -1315,18 +1797,37 @@ void DockWindow::HandleDeviceLost() {
     for (auto& sb : m_secondaryMenuBars) {
         if (sb) sb->ReleaseSurfaces();
     }
-    m_secondaryDocks.clear();
+    // The last release can synchronously dispatch ABM_REMOVE. Retire the
+    // whole list before the first callback, including externally held docks.
+    {
+        const auto retiring = std::exchange(m_secondaryDocks, {});
+        for (const auto& sd : retiring) if (sd) sd->Shutdown();
+    }
+    if (m_closingDisplays) return;
     m_stageManager.ReleaseSurfaces();
     m_snapPopup.ReleaseSurfaces();
     m_genie.OnDeviceLost();
     m_settings.ReleaseSurfaces();
+    m_onboarding.Hide(false, false);
     m_iphoneMirror.ReleaseSurfaces();
+    m_effects.ReleaseSurfaces();
+    LiquidGlass::ClearBrushCache();
 
     m_comp.ClearDeviceLost();
-    m_gfx.Create();
-    m_comp.SetRenderingDevice(m_gfx);
+    try {
+        m_gfx.Create();
+        m_comp.SetRenderingDevice(m_gfx);
+    } catch (const winrt::hresult_error& e) {
+        LOG(L"DockWindow: HandleDeviceLost recovery deferred (0x%08X)",
+            static_cast<unsigned>(e.code().value));
+        m_comp.MarkDeviceLost();
+        if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 250, nullptr);
+        return;
+    }
     m_plate.Redraw();
-    m_effects.RebuildResources(m_dpiScale, m_theme);
+    const Theme lostDockTheme =
+        m_theme.ResolveDockStyle(m_config.dockTheme, m_config.dockTintStyle, m_config.glassOpacity);
+    m_effects.RebuildResources(QueryMaxMonitorDpiScale(m_dpiScale), lostDockTheme);
     m_tooltip.RebuildResources(m_dpiScale, m_theme, m_plate.HostBackdrop(), m_plate.BackdropSupported());
     m_launchpad.InvalidateGpuIcons();
     m_notificationCenter.InvalidateGpuResources();
@@ -1336,6 +1837,9 @@ void DockWindow::HandleDeviceLost() {
     for (auto& item : m_items) {
         if (item->kind != DockSlotKind::Separator) {
             UploadItemSurface(*item);
+            if (item->indicatorVisual) {
+                item->indicatorVisual.Brush(m_effects.IndicatorBrush());
+            }
             item->badgeSurface = nullptr;
             item->badgeSurfaceBrush = nullptr;
             item->renderedBadgeCount = -1;
@@ -1346,21 +1850,131 @@ void DockWindow::HandleDeviceLost() {
             }
         }
     }
-    if (m_draggedItem) UploadItemSurface(*m_draggedItem);
-    ApplySuiteModules();
-    if (settingsWasVisible) {
-        if (m_settings.IsWindowMinimized()) {
-            m_settings.Hide();
-        } else {
-            m_settings.Show(m_config, m_theme, m_dpiScale);
+    // 模块7 #5：GPU 设备重建后同步重传副屏独立槽位 (m_offPrimaryItems) 表面，彻底消灭副屏图标全白！
+    for (auto& off : m_offPrimaryItems) {
+        if (off && off->kind != DockSlotKind::Separator) {
+            UploadItemSurface(*off);
+            off->badgeSurface = nullptr;
+            off->badgeSurfaceBrush = nullptr;
+            off->renderedBadgeCount = -1;
+            if (off->unreadCount > 0) {
+                UpdateItemUnreadBadgeSurface(*off);
+            }
         }
+    }
+    if (m_draggedItem) UploadItemSurface(*m_draggedItem);
+    if (m_closingDisplays) return;
+    m_recoveringDevice = false;
+    ApplySuiteModules();
+    if (m_closingDisplays) return;
+    if (settingsWasVisible) {
+        m_settings.RebuildAfterDeviceLoss(m_theme);
     }
     m_wallpaperMgr.OnDisplayOrDeviceChanged();
     Wake();
 }
 
 void DockWindow::UpdateMonitorMetrics(HMONITOR preferredMonitor) {
+    if (m_updatingMonitor) {
+        m_displayRefreshPending = true;
+        return;
+    }
+    m_updatingMonitor = true;
+    struct Reset { bool& flag; ~Reset(){ flag = false; } } reset{m_updatingMonitor};
+    const HotkeyTransitionScope shortcuts{*this};
+    const auto unavailable = [this]() {
+        // A handle may expire between enumeration, DPI lookup and placement.
+        // Never commit a synthetic 0x0 monitor or leave a stale clickable window.
+        const bool wasAvailable = m_displayAvailable;
+        m_displayAvailable = false;
+        m_displayRefreshPending = true;
+        if (wasAvailable && m_shellCallbacksReady) ResetInteractionAfterTransition();
+        if (m_inputHwnd) ShowWindow(m_inputHwnd, SW_HIDE);
+        if (m_renderHwnd) ShowWindow(m_renderHwnd, SW_HIDE);
+        SetEdgePolling(false);
+    };
     const auto allMons = multi_monitor_logic::EnumerateAllMonitorsSorted();
+    const auto assign = multi_monitor_logic::AssignMonitors(allMons, m_config.dockMonitorMode);
+    const HMONITOR monitor = assign.mainDockMonitor ? assign.mainDockMonitor :
+        (preferredMonitor ? preferredMonitor : MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY));
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!monitor || !GetMonitorInfoW(monitor, &mi) || mi.rcMonitor.right <= mi.rcMonitor.left ||
+        mi.rcMonitor.bottom <= mi.rcMonitor.top) {
+        unavailable();
+        return;
+    }
+    UINT dpiX = 96;
+    UINT dpiY = 96;
+    if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) || dpiX == 0) {
+        dpiX = GetDpiForWindow(m_renderHwnd);
+        if (dpiX == 0) dpiX = 96;
+    }
+    const float dpiScale = static_cast<float>(dpiX) / 96.0f;
+    const int monitorLeftPx = mi.rcMonitor.left;
+    const int monitorTopPx = mi.rcMonitor.top;
+    const int monitorRightPx = mi.rcMonitor.right;
+    const int monitorBottomPx = mi.rcMonitor.bottom;
+    int windowLeftPx{}, windowTopPx{}, windowWidthPx{}, windowHeightPx{};
+    const int monW = monitorRightPx - monitorLeftPx;
+    const int monH = monitorBottomPx - monitorTopPx;
+
+    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
+    const float thickDip = ComputeContainerThicknessDip(m_config);
+    const int thickPx = std::max(120, static_cast<int>(std::ceil(thickDip * dpiScale)));
+
+    if (ori == DockOrientation::Bottom) {
+        windowLeftPx = monitorLeftPx;
+        windowWidthPx = monW;
+        windowHeightPx = std::min(monH, thickPx);
+        windowTopPx = monitorBottomPx - windowHeightPx;
+    } else if (ori == DockOrientation::Top) {
+        const int topMenuOffset =
+            (m_config.menuBarEnabled && !m_config.menuBarAutoHide)
+                ? (m_menuBar.HeightPx() > 0 ? m_menuBar.HeightPx()
+                                            : static_cast<int>(std::ceil(28.0f * dpiScale)))
+                : 0;
+        windowLeftPx = monitorLeftPx;
+        windowWidthPx = monW;
+        windowHeightPx = std::min(monH, thickPx);
+        windowTopPx = monitorTopPx + std::clamp(topMenuOffset, 0, monH - windowHeightPx);
+    } else if (ori == DockOrientation::Left) {
+        windowLeftPx = monitorLeftPx;
+        windowTopPx = monitorTopPx;
+        windowWidthPx = std::min(monW, thickPx);
+        windowHeightPx = monH;
+    } else {
+        windowWidthPx = std::min(monW, thickPx);
+        windowLeftPx = monitorRightPx - windowWidthPx;
+        windowTopPx = monitorTopPx;
+        windowHeightPx = monH;
+    }
+
+    const float containerDipW = static_cast<float>(windowWidthPx) / dpiScale;
+    const float containerDipH = static_cast<float>(windowHeightPx) / dpiScale;
+
+    const bool recover = !m_displayAvailable;
+    const UINT flags = SWP_NOACTIVATE | (m_shellCallbacksReady ? SWP_NOZORDER : 0U) |
+        ((recover && m_shellCallbacksReady) ? SWP_SHOWWINDOW : 0U);
+    if (!SetWindowPos(m_renderHwnd, HWND_TOPMOST, windowLeftPx, windowTopPx,
+                      windowWidthPx, windowHeightPx, flags)) {
+        unavailable();
+        return;
+    }
+    // Commit the transform only after Win32 accepts the move.
+    m_monitor = monitor;
+    m_dpiScale = dpiScale;
+    m_monitorLeftPx = monitorLeftPx;
+    m_monitorTopPx = monitorTopPx;
+    m_monitorRightPx = monitorRightPx;
+    m_monitorBottomPx = monitorBottomPx;
+    m_windowLeftPx = windowLeftPx;
+    m_windowTopPx = windowTopPx;
+    m_windowWidthPx = windowWidthPx;
+    m_windowHeightPx = windowHeightPx;
+    m_containerDipW = containerDipW;
+    m_containerDipH = containerDipH;
+    m_displayAvailable = true;
     {
         uint64_t topoSig = 14695981039346656037ULL;
         for (const auto& md : allMons) {
@@ -1373,73 +1987,111 @@ void DockWindow::UpdateMonitorMetrics(HMONITOR preferredMonitor) {
         }
         m_lastMonitorTopologySig = topoSig;
     }
-    const auto assign = multi_monitor_logic::AssignMonitors(allMons, m_config.dockMonitorMode);
-    if (assign.mainDockMonitor) {
-        m_monitor = assign.mainDockMonitor;
-    } else {
-        POINT anchor{0, 0};
-        m_monitor = preferredMonitor ? preferredMonitor : MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY);
-    }
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(m_monitor, &mi);
-
-    UINT dpiX = 96;
-    UINT dpiY = 96;
-    if (FAILED(GetDpiForMonitor(m_monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) {
-        dpiX = GetDpiForWindow(m_renderHwnd);
-        if (dpiX == 0) dpiX = 96;
-    }
-    m_dpiScale = static_cast<float>(dpiX) / 96.0f;
-
-    m_monitorLeftPx = mi.rcMonitor.left;
-    m_monitorTopPx = mi.rcMonitor.top;
-    m_monitorRightPx = mi.rcMonitor.right;
-    m_monitorBottomPx = mi.rcMonitor.bottom;
-    const int monW = std::max(320, m_monitorRightPx - m_monitorLeftPx);
-    const int monH = std::max(240, m_monitorBottomPx - m_monitorTopPx);
-
-    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
-    const float thickDip = ComputeContainerThicknessDip(m_config);
-    const int thickPx = std::max(120, static_cast<int>(std::ceil(thickDip * m_dpiScale)));
-
-    if (ori == DockOrientation::Bottom) {
-        m_windowLeftPx = m_monitorLeftPx;
-        m_windowWidthPx = monW;
-        m_windowHeightPx = std::min(monH, thickPx);
-        m_windowTopPx = m_monitorBottomPx - m_windowHeightPx;
-    } else if (ori == DockOrientation::Top) {
-        const int topMenuOffset =
-            (m_config.menuBarEnabled && !m_config.menuBarAutoHide)
-                ? (m_menuBar.HeightPx() > 0 ? m_menuBar.HeightPx()
-                                            : static_cast<int>(std::ceil(28.0f * m_dpiScale)))
-                : 0;
-        m_windowLeftPx = m_monitorLeftPx;
-        m_windowWidthPx = monW;
-        m_windowHeightPx = std::min(monH, thickPx);
-        m_windowTopPx = m_monitorTopPx + topMenuOffset;
-    } else if (ori == DockOrientation::Left) {
-        m_windowLeftPx = m_monitorLeftPx;
-        m_windowTopPx = m_monitorTopPx;
-        m_windowWidthPx = std::min(monW, thickPx);
-        m_windowHeightPx = monH;
-    } else {
-        m_windowWidthPx = std::min(monW, thickPx);
-        m_windowLeftPx = m_monitorRightPx - m_windowWidthPx;
-        m_windowTopPx = m_monitorTopPx;
-        m_windowHeightPx = monH;
-    }
-
-    m_containerDipW = static_cast<float>(m_windowWidthPx) / m_dpiScale;
-    m_containerDipH = static_cast<float>(m_windowHeightPx) / m_dpiScale;
-
-    SetWindowPos(m_renderHwnd, HWND_TOPMOST, m_windowLeftPx, m_windowTopPx, m_windowWidthPx,
-                 m_windowHeightPx, SWP_NOACTIVATE);
     m_lastInputRectPx = {};
     m_dockForceLayoutPass = true;
 }
 
+void DockWindow::RefreshDisplayTopology() {
+    if (!m_shellCallbacksReady || m_updatingMonitor || m_changingDisplays ||
+        m_checkingOcclusion || m_syncingTopology || m_routingScreenshots || m_recoveringDevice ||
+        m_sessionLocked || m_systemSleeping) {
+        m_displayRefreshPending = true;
+        return;
+    }
+    m_changingDisplays = true;
+    struct Reset { bool& flag; ~Reset(){ flag = false; } } reset{m_changingDisplays};
+    const HotkeyTransitionScope shortcuts{*this};
+    m_displayRefreshPending = false;
+    m_workAreaRepairRetries = 0;
+    ResetInteractionAfterTransition();
+    m_contextMenu.Hide();
+    m_preview.Hide();
+    m_musicPopup.Hide();
+    m_trayPopup.Hide();
+    m_calendarPopup.Hide();
+    m_stackPopup.Hide();
+    m_stageSwitcher.Cancel();
+    m_tooltip.HideImmediately();
+    UpdateMonitorMetrics(m_monitor);
+    if (!m_displayAvailable) return;
+    RebuildVisuals();
+    ApplySuiteModules();
+    if (m_closingDisplays) return;
+    ApplyTaskbarMode();
+    if (m_closingDisplays) return;
+    m_wallpaperMgr.OnDisplayOrDeviceChanged();
+    m_windowTracker.Refresh();
+    SyncRunningApps();
+    m_effects.EnsureSurfacesHealthy(true);
+    for (auto& sd : m_secondaryDocks) {
+        if (sd) sd->EnsureIndicatorHealthy();
+    }
+    m_dockForceLayoutPass = true;
+    Wake();
+}
+
+// Route screenshot input per display. A primary overlay may cover none,
+// some, or all secondary monitors. Keep each dock and its menu in sync.
+bool DockWindow::SyncScreenshotPassThrough(HWND candidate, bool temporaryTaskbar, bool patrol) {
+    if (m_routingScreenshots || m_closingDisplays) return true;
+    m_routingScreenshots = true;
+    struct ResetRouting { bool& flag; ~ResetRouting() { flag = false; } } reset{m_routingScreenshots};
+    const auto current = [this] {
+        return !m_closingDisplays && m_displayAvailable && !m_displayRefreshPending &&
+               !m_sessionLocked && !m_systemSleeping;
+    };
+    const HWND primary = workarea_logic::ScreenshotOverlayForMonitor(candidate, m_monitor);
+    if (m_previewOwnerMon && m_previewOwnerMon != m_monitor &&
+        workarea_logic::ScreenshotOverlayForMonitor(candidate, m_previewOwnerMon)) {
+        DismissPreview(false);
+    }
+    if (primary) {
+        const bool changed = !m_screenshotPassThroughActive || m_screenshotOverlayHwnd != primary;
+        m_screenshotPassThroughActive = true;
+        if (changed) ResetInteractionAfterTransition(m_previewOwnerMon && m_previewOwnerMon != m_monitor);
+        m_screenshotOverlayHwnd = primary;
+        if (!m_previewOwnerMon || m_previewOwnerMon == m_monitor) m_preview.Hide();
+        m_tooltip.HideImmediately();
+        if (m_renderHwnd) dock_display::RepairDockLayer(m_renderHwnd, primary, true);
+        if (changed) m_lastInputRectPx = {};
+        SyncInputWindowBounds(m_layout);
+        if (m_inputHwnd && IsWindowVisible(m_inputHwnd))
+            dock_display::RepairDockLayer(m_inputHwnd, primary, true);
+        m_menuBar.SetTemporaryInputPassThrough(true, primary);
+    } else if (m_screenshotPassThroughActive) {
+        const HotkeyTransitionScope shortcuts{*this};
+        m_screenshotPassThroughActive = false;
+        m_screenshotOverlayHwnd = nullptr;
+        m_menuBar.SetTemporaryInputPassThrough(false);
+        m_lastInputRectPx = {};
+        SyncInputWindowBounds(m_layout);
+    }
+    if (!current()) return true;
+    for (size_t i = 0; i < m_secondaryMenuBars.size(); ++i) {
+        const auto bar = m_secondaryMenuBars[i];
+        if (!bar) continue;
+        const HWND local = workarea_logic::ScreenshotOverlayForMonitor(candidate, bar->Monitor());
+        if (local || bar->TemporaryInputPassThrough())
+            bar->SetTemporaryInputPassThrough(local != nullptr, local);
+        if (!current()) return true;
+    }
+    // The regular patrol visits secondary docks below when primary is clear.
+    if (!patrol || primary) {
+        for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
+            const auto sd = m_secondaryDocks[i];
+            if (!sd) continue;
+            const HWND local = workarea_logic::ScreenshotOverlayForMonitor(candidate, sd->Monitor());
+            if (primary || local || sd->ScreenshotPassThrough())
+                sd->CheckOcclusion(m_gameModeActive, temporaryTaskbar, local);
+            if (!current()) return true;
+        }
+        RefreshEdgePolling();
+    }
+    return primary != nullptr;
+}
+
 void DockWindow::ApplyTaskbarMode() {
+    if (m_closingDisplays || !m_displayAvailable) return;
     const int reservePx = static_cast<int>(
         std::ceil((m_config.iconSize + m_config.paddingY * 2.0f + m_config.bottomMargin + 4.0f) * m_dpiScale));
     const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
@@ -1449,10 +2101,17 @@ void DockWindow::ApplyTaskbarMode() {
     else if (ori == DockOrientation::Right) edge = ABE_RIGHT;
 
     // 当开启「总是自动隐藏程序坞」或「窗口最大化时隐藏程序坞（含仅隐藏Dock / 双栏同隐）」时不强占边缘工作区，让软件最大化纵向铺满到底边！
+    const HWND captureCandidate = workarea_logic::FindActiveScreenshotOverlayWindow();
+    const bool tempTaskbarVis = m_taskbar.IsSystemTaskbarTemporaryVisible();
+    if (SyncScreenshotPassThrough(captureCandidate, tempTaskbarVis, false)) return;
+
     const bool effDockHideMax = dock_hide_logic::EffectiveDockHideOnMaximized(
         m_config.hideOnMaximized, m_config.dockHideOnMaximized);
     const bool effReserve = m_config.dockReserveWorkArea && !m_config.alwaysAutoHide && !effDockHideMax;
-    const int menuReservePx = m_menuBar.IsOccupyingWorkArea() ? m_menuBar.ThicknessPx() : 0;
+    // BUG-1 修复：切分辨率瞬间若仍处于全屏态（m_fullscreenHidden == true），仍传入顶栏真实配置预留厚度，
+    // 绝不因瞬态全屏把 TaskbarController::m_menuReservePx 覆写为脏值 0！
+    const int menuReservePx =
+        m_menuBar.ShouldOccupyWorkAreaWhenNotFullscreen() ? m_menuBar.ThicknessPx() : 0;
     const UINT menuEdge = m_menuBar.Edge();
     m_taskbar.Apply(ParseTaskbarMode(m_config.taskbarMode), effReserve, m_renderHwnd, m_monitor, reservePx,
                     edge, menuReservePx, menuEdge);
@@ -1463,6 +2122,7 @@ void DockWindow::ApplyTaskbarMode() {
 }
 
 void DockWindow::ApplySuiteModules(uint32_t mask) {
+    if (m_closingDisplays) return;
     const bool effMenuReserveTop = dock_hide_logic::EffectiveMenuBarReserveOnMaximized(
         m_config.menuBarReserveTop, m_config.hideOnMaximized, m_config.dockHideOnMaximized);
     const bool menuOccupyingTop = m_config.menuBarEnabled && !m_config.menuBarAutoHide &&
@@ -1472,6 +2132,13 @@ void DockWindow::ApplySuiteModules(uint32_t mask) {
     }
 
     if ((mask & kSuiteMenuBar) != 0) {
+        const menu_clock::MenuBarClockOptions clockOpt{
+            m_config.menuBarClockDateStyle, m_config.menuBarClockWeekdayStyle,
+            m_config.menuBarClockUse24Hour, m_config.menuBarClockAmPmStyle,
+            m_config.menuBarClockShowSeconds, m_config.menuBarClockCustomFormat};
+        m_menuBar.SetVisualPersonalization(m_config.menuBarBlurRadius, m_config.menuBarTextColorMode,
+                                           m_config.menuBarCustomTextColor, m_config.menuBarBorderOpacity);
+        m_menuBar.SetClockFormat(clockOpt);
         m_menuBar.Configure(m_config.menuBarEnabled, effMenuReserveTop,
                             m_monitor, m_dpiScale, m_theme, m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps,
                             m_config.menuBarOpacity, m_config.menuBarAutoHide, m_config.menuBarStyle,
@@ -1481,7 +2148,7 @@ void DockWindow::ApplySuiteModules(uint32_t mask) {
         float islandExclDip = 0.0f;
         if (m_config.dynamicIslandEnabled && m_config.menuBarPosition == L"top") {
             bool dockedAtBottom = false;
-            if (HWND hIsl = FindWindowW(L"MacDockStandaloneIslandWindow", nullptr); hIsl && IsWindowVisible(hIsl)) {
+            if (HWND hIsl = island_ipc::FindManagedIslandWindow(); hIsl && IsWindowVisible(hIsl)) {
                 RECT islRc{};
                 if (GetWindowRect(hIsl, &islRc) && islRc.top > m_monitorTopPx + static_cast<int>(120 * m_dpiScale)) {
                     dockedAtBottom = true;
@@ -1496,7 +2163,9 @@ void DockWindow::ApplySuiteModules(uint32_t mask) {
             UpdateMonitorMetrics(m_monitor);
         }
     }
-    SyncMultiMonitorTopology();
+    // A game-mode transition changes only hotkey policy, not monitor ownership.
+    if (mask != kSuiteHotkeys || !m_checkingOcclusion) SyncMultiMonitorTopology();
+    if (m_closingDisplays) return;
 
     if ((mask & kSuiteHub) != 0) {
         m_islandHub.Configure(m_config, m_renderHwnd, kIslandHubMessage);
@@ -1523,13 +2192,14 @@ void DockWindow::ApplySuiteModules(uint32_t mask) {
     }
     if ((mask & kSuiteNotif) != 0) {
         m_notificationFeed.SetMutedApps(m_config.notificationMutedApps);
-        const auto sil = EvaluateCurrentNotifSilence(m_config, L"");
+        const auto sil = EvaluateCurrentNotifSilence(m_config, L"", L"", L"", m_quietHoursManuallyOverridden);
         m_notificationCenter.SetSilenceState(m_config.notificationDndEnabled, sil.quietHoursActive);
         m_notificationFeed.ConfigureNativeToastSuppression(
             m_config.suppressNativeToast, m_renderHwnd, kToastInterceptedMessage,
             m_gameModeActive ? false : m_config.relocateThirdPartyPopups, menuOccupyingTop,
             kAttentionPopupMessage, kWindowShakeAlertMessage);
     }
+    UpdateClipboardCaptureGate();
     if ((mask & kSuiteWallpaper) != 0) {
         m_wallpaperMgr.SetRotationSelection(m_config.wallpaperRotateSelectionCustom,
                                             m_config.wallpaperRotateSelectedIds);
@@ -1537,28 +2207,16 @@ void DockWindow::ApplySuiteModules(uint32_t mask) {
                                  m_config.wallpaperRotateMinutes, m_config.customWallpaperDir);
     }
     if ((mask & kSuiteHotkeys) != 0) {
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::Launchpad, m_config.launchpadHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::Spotlight, m_config.spotlightHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::MissionControl, m_config.missionControlHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::ToggleStageManager, m_config.stageManagerHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::ControlCenter, m_config.controlCenterHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::NotificationCenter, m_config.notificationCenterHotkey);
-        m_hotkeys.ConfigureActionHotkey(HotkeyAction::ToggleTaskbar, m_config.toggleTaskbarHotkey);
-        m_hotkeys.SetSnapHotkeysEnabled(m_gameModeActive ? false : m_config.enableSnapHotkeys);
+        m_hotkeys.ConfigureBindings(m_config);
+        RefreshWinDigitTargets();
         m_hotkeys.SetWinDigitSwitchEnabled(m_gameModeActive ? false : m_config.enableWinDigitHotkeys);
         m_hotkeys.SetMouseSideButtonSnapEnabled(m_gameModeActive ? false : m_config.enableMouseSideSnap);
-        m_hotkeys.SetHotkeysEnabled(m_gameModeActive ? false : m_config.enableGlobalHotkeys);
         m_hotkeys.SetHotCornersEnabled(m_gameModeActive ? false : m_config.enableHotCorners);
-        m_hotkeys.ConfigureStageSwitcher(m_gameModeActive ? false : m_config.replaceAltTabWithStage,
-                                         m_config.stageSwitcherHotkey);
         m_doubleCtrl.SetGameModeSuspended(m_gameModeActive);
         const bool useDoubleCtrlMode =
             m_config.enableDoubleCtrlSearch &&
             (m_config.quickSearchHotkey.empty() || m_config.quickSearchHotkey == L"double_ctrl");
         m_doubleCtrl.SetEnabled(m_gameModeActive ? false : useDoubleCtrlMode);
-        m_hotkeys.ConfigureQuickSearchHotkey(
-            m_gameModeActive ? false : (m_config.enableDoubleCtrlSearch && !useDoubleCtrlMode),
-            m_config.quickSearchHotkey);
     }
 }
 
@@ -1580,7 +2238,8 @@ void DockWindow::RebuildPlate() {
     m_effects.SetIndicatorStyle(m_config.indicatorStyle);
 }
 
-void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
+bool DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist, bool importingPreset) {
+    m_workAreaRepairRetries = 0;
     const bool structuralChanged = (updated.showLaunchpadIcon != m_config.showLaunchpadIcon) ||
                                    (updated.showDockMusic != m_config.showDockMusic) ||
                                    (updated.showDockIPhoneMirror != m_config.showDockIPhoneMirror) ||
@@ -1594,8 +2253,9 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                    (updated.useMacSystemIcons != m_config.useMacSystemIcons);
     const bool unpinnedChanged = (updated.showRunningUnpinned != m_config.showRunningUnpinned) ||
                                  (updated.enableMinimizeAnim != m_config.enableMinimizeAnim) ||
-                                 (updated.minimizeToAppIcon != m_config.minimizeToAppIcon);
-    const bool taskbarChanged = (updated.taskbarMode != m_config.taskbarMode) ||
+                                 (updated.minimizeToAppIcon != m_config.minimizeToAppIcon) ||
+                                 (updated.dockPerMonitorApps != m_config.dockPerMonitorApps);
+    const bool taskbarModeChanged = (updated.taskbarMode != m_config.taskbarMode) ||
                                 (updated.dockReserveWorkArea != m_config.dockReserveWorkArea) ||
                                 (updated.alwaysAutoHide != m_config.alwaysAutoHide) ||
                                 (updated.hideOnMaximized != m_config.hideOnMaximized) ||
@@ -1603,9 +2263,13 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                 (updated.menuBarEnabled != m_config.menuBarEnabled) ||
                                 (updated.menuBarAutoHide != m_config.menuBarAutoHide) ||
                                 (updated.menuBarReserveTop != m_config.menuBarReserveTop) ||
-                                (updated.menuBarPosition != m_config.menuBarPosition) ||
-                                (std::fabs(updated.menuBarScale - m_config.menuBarScale) > 0.005f) ||
-                                (std::fabs(updated.bottomMargin - m_config.bottomMargin) > 0.05f);
+                                (updated.menuBarPosition != m_config.menuBarPosition);
+    const bool menuScaleChanged = updated.menuBarScale != m_config.menuBarScale;
+    const bool taskbarGeometryChanged = menuScaleChanged || updated.bottomMargin != m_config.bottomMargin;
+    // Configure 会重新注册顶部 AppBar。拖动期间设置面板仍显示当前比例，松手时统一更新桌面。
+    if (!persist && menuScaleChanged) m_pendingMenuScaleCommit = true;
+    const bool commitMenuScale = persist && (menuScaleChanged || m_pendingMenuScaleCommit);
+    if (persist) m_pendingMenuScaleCommit = false;
     const bool gameAppsChanged = (updated.gameModeApps != m_config.gameModeApps);
     const bool hideChanged = (updated.smartHide != m_config.smartHide) ||
                              (updated.alwaysAutoHide != m_config.alwaysAutoHide) ||
@@ -1620,7 +2284,10 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                     (updated.musicSizeMode != m_config.musicSizeMode) ||
                                     (updated.musicShowLyrics != m_config.musicShowLyrics) ||
                                     (updated.musicShowEqualizer != m_config.musicShowEqualizer);
-    const bool plateChanged = (std::fabs(updated.iconSize - m_config.iconSize) > 0.01f) ||
+    const bool plateChanged = (std::fabs(updated.iconSpacing - m_config.iconSpacing) > 0.01f) ||
+                              (std::fabs(updated.paddingX - m_config.paddingX) > 0.01f) ||
+                              (std::fabs(updated.paddingY - m_config.paddingY) > 0.01f) ||
+                              (std::fabs(updated.iconSize - m_config.iconSize) > 0.01f) ||
                               (std::fabs(updated.bottomMargin - m_config.bottomMargin) > 0.05f) ||
                               (std::fabs(updated.cornerRadius - m_config.cornerRadius) > 0.01f) ||
                               (std::fabs(updated.magnification - m_config.magnification) > 0.01f) ||
@@ -1662,14 +2329,27 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                  (updated.menuBarReserveTop == m_config.menuBarReserveTop) &&
                                  (updated.menuBarPosition == m_config.menuBarPosition) &&
                                  (std::fabs(updated.menuBarScale - m_config.menuBarScale) <= 0.005f);
+    const bool menuPersonalizationChanged =
+        (std::fabs(updated.menuBarBlurRadius - m_config.menuBarBlurRadius) > 0.05f) ||
+        (updated.menuBarTextColorMode != m_config.menuBarTextColorMode) ||
+        (updated.menuBarCustomTextColor != m_config.menuBarCustomTextColor) ||
+        (std::fabs(updated.menuBarBorderOpacity - m_config.menuBarBorderOpacity) > 0.004f);
+    const bool menuClockChanged =
+        (updated.menuBarClockDateStyle != m_config.menuBarClockDateStyle) ||
+        (updated.menuBarClockWeekdayStyle != m_config.menuBarClockWeekdayStyle) ||
+        (updated.menuBarClockUse24Hour != m_config.menuBarClockUse24Hour) ||
+        (updated.menuBarClockAmPmStyle != m_config.menuBarClockAmPmStyle) ||
+        (updated.menuBarClockShowSeconds != m_config.menuBarClockShowSeconds) ||
+        (updated.menuBarClockCustomFormat != m_config.menuBarClockCustomFormat);
     uint32_t suiteMask = 0;
+    const bool closeManualIsland = persist && m_config.dynamicIslandEnabled && !updated.dynamicIslandEnabled;
     const bool menuBarChanged = (updated.menuBarEnabled != m_config.menuBarEnabled) ||
                                 (updated.menuBarAutoHide != m_config.menuBarAutoHide) ||
                                 (updated.hideOnMaximized != m_config.hideOnMaximized) ||
                                 (updated.dockHideOnMaximized != m_config.dockHideOnMaximized) ||
                                 (updated.menuBarReserveTop != m_config.menuBarReserveTop) ||
                                 (updated.menuBarPosition != m_config.menuBarPosition) ||
-                                (std::fabs(updated.menuBarScale - m_config.menuBarScale) > 0.005f);
+                                commitMenuScale;
     if (menuBarChanged) {
         suiteMask |= kSuiteMenuBar | kSuiteNotif;
         if (updated.stageManagerEnabled || m_config.stageManagerEnabled) suiteMask |= kSuiteStage;
@@ -1757,30 +2437,75 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
         suiteMask |= kSuiteWidgets;
     }
 
-    if (structuralChanged) {
-        m_config = updated;
-        if (persist) SaveConfigSync(m_config);
-        ReloadConfig(m_config);
-        m_launchpad.SyncConfig(m_config, m_theme);
-        return;
+    // Item 9 核心防线：SettingsWindow 不编辑程序坞固定项与自定义图标，严禁其陈旧配置快照覆盖用户已保存的 customIcon 与 moduleCustomIcons！
+    DockConfig safeUpdated = updated;
+    safeUpdated.pinned = m_config.pinned;
+    // The settings snapshot does not own tray pins. Only the explicit
+    // sanitized-preset path may import a new collapsed state.
+    safeUpdated.pinnedTrayApps = m_config.pinnedTrayApps;
+    if (!importingPreset) safeUpdated.menuBarTrayCollapsed = m_config.menuBarTrayCollapsed;
+    const bool trayCollapseChanged = safeUpdated.menuBarTrayCollapsed != m_config.menuBarTrayCollapsed;
+    // 设置面板不编辑便签或应用使用计数。切换选项时不得把较旧的快照写回。
+    safeUpdated.quickNote = m_config.quickNote;
+    safeUpdated.launchpadUseCounts = m_config.launchpadUseCounts;
+    safeUpdated.moduleCustomIcons = m_config.moduleCustomIcons;
+    if (safeUpdated.onboardingSeenVersion.empty() && !m_config.onboardingSeenVersion.empty()) {
+        safeUpdated.onboardingSeenVersion = m_config.onboardingSeenVersion;
     }
 
-    m_config = updated;
+    if (structuralChanged) {
+        m_pendingPlateCommit = m_pendingTaskbarCommit = m_pendingMenuScaleCommit = false;
+        m_config = std::move(safeUpdated);
+        const bool saved = !persist || SaveConfigSync(m_config);
+        ReloadConfig(m_config);
+        m_launchpad.SyncConfig(m_config, m_theme);
+        return saved;
+    }
+
+    m_config = std::move(safeUpdated);
     if (gameAppsChanged) {
         FullscreenDetector::SetCustomGameExecutables(m_config.gameModeApps);
     }
     m_genie.SetDurationSec(m_config.genieDurationSec);
+    m_genie.SetDockPosition(m_config.dockPosition);
     m_iphoneMirror.SyncConfig(m_config);
+    UpdateClipboardCaptureGate();
     if (menuStyleOnly && m_config.menuBarEnabled) {
         m_menuBar.SetBarStyle(m_config.menuBarStyle);
         for (auto& sb : m_secondaryMenuBars) {
             if (sb) sb->SetBarStyle(m_config.menuBarStyle);
         }
     }
+    if (menuPersonalizationChanged) {
+        m_menuBar.SetVisualPersonalization(m_config.menuBarBlurRadius, m_config.menuBarTextColorMode,
+                                           m_config.menuBarCustomTextColor, m_config.menuBarBorderOpacity);
+        for (auto& sb : m_secondaryMenuBars) {
+            if (sb) {
+                sb->SetVisualPersonalization(m_config.menuBarBlurRadius, m_config.menuBarTextColorMode,
+                                             m_config.menuBarCustomTextColor, m_config.menuBarBorderOpacity);
+            }
+        }
+    }
+    if (menuClockChanged) {
+        const menu_clock::MenuBarClockOptions clockOpt{
+            m_config.menuBarClockDateStyle, m_config.menuBarClockWeekdayStyle,
+            m_config.menuBarClockUse24Hour, m_config.menuBarClockAmPmStyle,
+            m_config.menuBarClockShowSeconds, m_config.menuBarClockCustomFormat};
+        m_menuBar.SetClockFormat(clockOpt);
+        for (auto& sb : m_secondaryMenuBars) {
+            if (sb) sb->SetClockFormat(clockOpt);
+        }
+    }
     if (menuOpacityOnly && m_config.menuBarEnabled) {
         m_menuBar.SetOpacity(m_config.menuBarOpacity);
         for (auto& sb : m_secondaryMenuBars) {
             if (sb) sb->SetOpacity(m_config.menuBarOpacity);
+        }
+    }
+    if (trayCollapseChanged && m_config.menuBarEnabled) {
+        m_menuBar.SyncTrayPreferences(m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps);
+        for (auto& sb : m_secondaryMenuBars) {
+            if (sb) sb->SyncTrayPreferences(m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps);
         }
     }
     if (menuHiddenItemsChanged && m_config.menuBarEnabled) {
@@ -1812,9 +2537,7 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                     item->separatorBrush.Color(effDockTheme.separator.ToWinRT());
                 }
             }
-            for (auto& sd : m_secondaryDocks) {
-                if (sd) sd->UpdateConfigAndTheme(m_config, m_theme, QuerySecondaryTopMenuReservePx(sd->Monitor()));
-            }
+            RefreshSecondaryDockConfig();
             if (m_config.desktopBoxesEnabled) {
                 m_desktopBoxes.ApplyTheme(m_config, m_theme);
             }
@@ -1837,9 +2560,8 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
     }
     // 关键修复（Item 2 灵动岛样式实时切换）：必须在通知 MacDockIsland.exe 重载前先同步落盘 config.json，
     // 等待任何后台 in-flight 异步写盘完成并取消待写快照后再同步写入，彻底消除磁盘乱序竞态！
-    if (persist && (suiteMask & kSuiteIsland) != 0) {
-        SaveConfigSync(m_config);
-    }
+    const bool saveNow = persist && (importingPreset || (suiteMask & kSuiteIsland) != 0);
+    const bool saved = !saveNow || SaveConfigSync(m_config);
     // 关键顺序修复：必须先更新菜单栏/灵动岛等模块状态（使 m_menuBar.IsOccupyingTopWorkArea() 反映最新开关值），
     // 再更新底部 AppBar 与工作区，彻底根除顶部 28px 旧值残存引发的 ABN_POSCHANGED 死循环卡死！
     if (widgetStyleOnlyChanged && (suiteMask & kSuiteWidgets) == 0 && m_config.desktopWidgetsEnabled) {
@@ -1849,18 +2571,28 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
         m_desktopWidgets.ApplyTheme(widgetTheme, m_config.widgetTransparent, m_config.widgetOpacity,
                                     m_config.dockTheme == L"lume_liquid");
     }
+    if (closeManualIsland && saved) m_islandProcess.RequestManualClose();
     if (suiteMask != 0) ApplySuiteModules(suiteMask);
-    // 性能优化：拖动滑块实时预览 (persist == false) 时不触发重型 ApplyTaskbarMode (AppBar + 全系统窗口遍历)，
-    // 待松手 persist == true 时再一次性校准工作区，彻底消除滑块拖动卡顿！
-    if (taskbarChanged || (persist && plateChanged && (m_config.dockReserveWorkArea || m_config.taskbarMode == L"appbar"))) {
+    // 拖动时仅预览尺寸。松开时即使与最后预览值相同，也要校准一次工作区。
+    if (!persist && plateChanged) m_pendingPlateCommit = true;
+    if (!persist && taskbarGeometryChanged) m_pendingTaskbarCommit = true;
+    const bool commitPlate = persist && (plateChanged || m_pendingPlateCommit);
+    const bool commitTaskbar = persist && (taskbarGeometryChanged || m_pendingTaskbarCommit);
+    if (persist) m_pendingPlateCommit = m_pendingTaskbarCommit = false;
+    if (taskbarModeChanged || commitTaskbar ||
+        (commitPlate && (m_config.dockReserveWorkArea || m_config.taskbarMode == L"appbar"))) {
         ApplyTaskbarMode();
     }
     if (unpinnedChanged) SyncRunningApps();
-    if (hideChanged) CheckOcclusion();
-    if (persist && (suiteMask & kSuiteIsland) == 0) {
-        EnqueueConfigSave(m_config);
+    if ((hideChanged || taskbarModeChanged || commitTaskbar) && !plateChanged) {
+        RefreshSecondaryDockConfig();
     }
+    if (hideChanged) CheckOcclusion();
+    m_genie.UpdatePreSuppressedForegroundWindow(
+        GetForegroundWindow(), m_config.enableMinimizeAnim && !m_gameModeActive && !m_fullscreenActive);
+    if (persist && !saveNow) EnqueueConfigSave(m_config);
     Wake();
+    return saved;
 }
 
 IconBitmap DockWindow::ExtractItemIcon(const DockItemConfig& cfg, int extractPx) {
@@ -1889,6 +2621,7 @@ std::unique_ptr<DockWindow::ItemEntry> DockWindow::CreateIconEntry(DockSlotKind 
                                                                    IconBitmap bmp) {
     const auto& c = m_comp.GetCompositor();
     auto entry = std::make_unique<ItemEntry>();
+    entry->activationId = ++m_nextActivationId;
     entry->kind = kind;
     entry->config = cfg;
     if (kind == DockSlotKind::Pinned || kind == DockSlotKind::Recent) {
@@ -2007,8 +2740,11 @@ void DockWindow::RenderBuiltinIconSurface(ItemEntry& item) {
         return;
     }
 
-    const int sz = 160;
-    const float fSz = static_cast<float>(sz);
+    const float maxMonDpi = QueryMaxMonitorDpiScale(m_dpiScale);
+    const int sz = mathx::Clamp(
+        static_cast<int>(std::lround(std::max(160.0f, m_config.iconSize * m_config.magnification * maxMonDpi))),
+        160, 320);
+    const float fSz = 160.0f;
     if (!item.surface) {
         item.surface = m_comp.CreateDrawingSurface(sz, sz);
     } else {
@@ -2016,6 +2752,8 @@ void DockWindow::RenderBuiltinIconSurface(ItemEntry& item) {
     }
 
     m_comp.Draw(item.surface, sz, sz, [&](ID2D1DeviceContext* ctx) {
+        const float kUnitScale = static_cast<float>(sz) / 160.0f;
+        CompositionHost::ScopedTransform unitScaleGuard(ctx, D2D1::Matrix3x2F::Scale(kUnitScale, kUnitScale));
         // 与 macOS HIG 统一 85% 超椭圆光学网格严格对齐 (pad = 7.5% = 12/160)
         const float pad = 12.0f;
         const float r = 32.0f;
@@ -2192,7 +2930,8 @@ void DockWindow::RenderClockSlotSurface(ItemEntry& item) {
     const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
     const float wDip = vertical ? m_config.iconSize : CurrentClockSlotWidthDip();
     const float hDip = m_config.iconSize;
-    const float s = std::max(2.0f, m_dpiScale * 2.0f);
+    const float maxMonDpi = QueryMaxMonitorDpiScale(m_dpiScale);
+    const float s = std::max(2.0f, maxMonDpi * 2.0f);
     const int surfW = std::max(96, static_cast<int>(std::lround(wDip * s)));
     const int surfH = std::max(96, static_cast<int>(std::lround(hDip * s)));
 
@@ -2292,13 +3031,17 @@ void DockWindow::RefreshDockClockSurfaceIfNeeded(bool force) {
 void DockWindow::RenderMusicSlotSurface(ItemEntry& item, const MediaSnapshot& snap) {
     const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
     const bool minimalIcon = vertical || (m_config.musicSkin == L"minimal_icon");
-    const float s = m_dpiScale;
+    const float s = QueryMaxMonitorDpiScale(m_dpiScale);
 
     if (minimalIcon) {
-        const int sz = 160;
+        const int sz = mathx::Clamp(
+            static_cast<int>(std::lround(std::max(160.0f, m_config.iconSize * m_config.magnification * s))),
+            160, 320);
         if (!item.surface) item.surface = m_comp.CreateDrawingSurface(sz, sz);
         else item.surface.Resize({sz, sz});
         m_comp.Draw(item.surface, sz, sz, [&](ID2D1DeviceContext* ctx) {
+            const float kUnitScale = static_cast<float>(sz) / 160.0f;
+            CompositionHost::ScopedTransform unitScaleGuard(ctx, D2D1::Matrix3x2F::Scale(kUnitScale, kUnitScale));
             const D2D1_ROUNDED_RECT rr =
                 D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 150.0f, 150.0f), 34.0f, 34.0f);
             bool drewArt = false;
@@ -2509,7 +3252,7 @@ void DockWindow::RenderMusicSlotSurface(ItemEntry& item, const MediaSnapshot& sn
         const float tx0 = artRc.right + 8.5f * s;
         const float tx1 = fw - (showEq ? 22.0f : 9.0f) * s;
         const std::wstring title =
-            (snap.hasSession && !snap.title.empty()) ? snap.title : L"点击打开音乐软件";
+            (snap.hasSession && !snap.title.empty()) ? snap.title : L"尚未播放";
         std::wstring line2;
         if (m_config.musicShowLyrics && !snap.currentLyric.empty()) {
             line2 = L"♪ " + snap.currentLyric;
@@ -2518,7 +3261,7 @@ void DockWindow::RenderMusicSlotSurface(ItemEntry& item, const MediaSnapshot& sn
         } else if (snap.hasSession && !snap.sourceApp.empty()) {
             line2 = snap.sourceApp;
         } else {
-            line2 = L"右键可自由搭配胶囊材质与强调色";
+            line2 = L"点按打开播放器";
         }
 
         if (m_musicTitleFmt) {
@@ -2574,21 +3317,29 @@ void DockWindow::RefreshMusicSlotIfChanged() {
 }
 
 void DockWindow::RebuildVisuals() {
+    ++m_trashEpoch;
+    m_trashImages.Cancel();
     m_reflectionsLayer.Children().RemoveAll();
     m_itemsLayer.Children().RemoveAll();
     m_dragLayer.Children().RemoveAll();
     m_items.clear();
+    m_offPrimaryItems.clear();
+    m_secHoverMon = nullptr;
+    m_secHoverToken = -1;
     m_musicTitleFmt = nullptr;
     m_musicLyricFmt = nullptr;
     m_lastMusicSig.clear();
 
     RebuildPlate();
 
-    m_effects.RebuildResources(m_dpiScale, m_theme);
+    const float maxMonDpi = QueryMaxMonitorDpiScale(m_dpiScale);
+    const Theme effDockTheme =
+        m_theme.ResolveDockStyle(m_config.dockTheme, m_config.dockTintStyle, m_config.glassOpacity);
+    m_effects.RebuildResources(maxMonDpi, effDockTheme);
     m_tooltip.RebuildResources(m_dpiScale, m_theme, m_plate.HostBackdrop(), m_plate.BackdropSupported());
 
     const int extractPx = mathx::Clamp(
-        static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
+        static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * maxMonDpi)), 160, 256);
 
     // 1. 最左侧固定启动台图标
     if (m_config.showLaunchpadIcon) {
@@ -2607,7 +3358,9 @@ void DockWindow::RebuildVisuals() {
     auto loadModCustomIcon = [&](const std::wstring& modId) -> IconBitmap {
         auto it = m_config.moduleCustomIcons.find(modId);
         if (it != m_config.moduleCustomIcons.end() && !it->second.empty()) {
-            return IconExtractor::ExtractFileImage(it->second, extractPx);
+            IconBitmap bmp = IconExtractor::ExtractFileImage(it->second, extractPx);
+            if (bmp.Empty()) bmp = IconExtractor::ExtractFromIconResource(it->second, extractPx);
+            return bmp;
         }
         return {};
     };
@@ -2662,15 +3415,7 @@ void DockWindow::RebuildVisuals() {
         } else if (modId == L"trash" && m_config.showRecycleBin) {
             const bool hasTrash = m_recycleBin.HasItems();
             DockItemConfig trashCfg{L"废纸篓", L"shell:RecycleBinFolder", L"", L""};
-            IconBitmap trashBmp = loadModCustomIcon(L"trash");
-            if (trashBmp.Empty()) {
-                trashBmp = m_config.useMacSystemIcons
-                               ? MacAppIcons::Render(
-                                     hasTrash ? MacSystemIconKind::TrashFull : MacSystemIconKind::TrashEmpty,
-                                     extractPx)
-                               : IconExtractor::ExtractStock(hasTrash ? SIID_RECYCLERFULL : SIID_RECYCLER,
-                                                             extractPx);
-            }
+            auto trashBmp = PrepareTrashIcon(hasTrash, extractPx);
             auto trash = CreateIconEntry(DockSlotKind::Trash, trashCfg, std::move(trashBmp));
             m_items.push_back(std::move(trash));
         }
@@ -2708,8 +3453,9 @@ void DockWindow::UploadItemSurface(ItemEntry& item) {
     if (item.bitmap.Empty()) return;
 
     if (item.kind == DockSlotKind::Minimized && !item.bitmap.Empty()) {
+        const float maxMonDpi = QueryMaxMonitorDpiScale(m_dpiScale);
         const int drawPx = mathx::Clamp(
-            static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 96, 256);
+            static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * maxMonDpi)), 128, 320);
         if (!item.surface) {
             item.surface = m_comp.CreateDrawingSurface(drawPx, drawPx);
         } else {
@@ -2997,24 +3743,128 @@ void DockWindow::UpdateItemUnreadBadgeSurface(ItemEntry& item) {
     item.badgeVisual.Brush(item.badgeSurfaceBrush);
 }
 
+IconBitmap DockWindow::PrepareTrashIcon(bool hasItems, int extractPx) {
+    ++m_trashEpoch;
+    struct Preparing {
+        bool& active;
+        bool previous;
+        ~Preparing() { active = previous; }
+    } guard{m_preparingTrashImage, std::exchange(m_preparingTrashImage, true)};
+    const auto it = m_config.moduleCustomIcons.find(L"trash");
+    const auto path = it == m_config.moduleCustomIcons.end() ? std::wstring{} : it->second;
+    if (path.empty() && m_config.useMacSystemIcons) {
+        m_trashImages.Cancel();
+    } else {
+        trash_image::Request key{path, IconCache::CaptureDirectory(), extractPx, hasItems, m_config.useMacSystemIcons};
+        m_trashImages.RequestImage(key, LoadTrashImage, SubmitTrashImage);
+        if (const auto* previous = m_trashImages.Cached(key)) return *previous;
+    }
+    // Immediate local image; the original configured image retains priority.
+    return MacAppIcons::Render(hasItems ? MacSystemIconKind::TrashFull : MacSystemIconKind::TrashEmpty, extractPx);
+}
+
+void DockWindow::CollectTrashIcon() {
+    if (m_preparingTrashImage || m_closingDisplays || m_recoveringDevice || m_displayRefreshPending ||
+        m_sessionLocked || m_systemSleeping || !m_displayAvailable || !m_config.showRecycleBin) return;
+    const auto* result = m_trashImages.Collect(SubmitTrashImage);
+    if (!result) return;
+    if (result->image.bitmap.Empty()) {
+        LOG(L"Trash icon unavailable; keeping the local fallback");
+        return;
+    }
+    const auto& key = result->request;
+    const auto it = m_config.moduleCustomIcons.find(L"trash");
+    if (key.full != m_recycleBin.HasItems() || key.mac != m_config.useMacSystemIcons ||
+        (it == m_config.moduleCustomIcons.end() ? !key.custom.empty() : it->second != key.custom)) return;
+    for (auto& item : m_items) {
+        if (item->kind != DockSlotKind::Trash) continue;
+        item->bitmap = result->image.bitmap;
+        UploadItemSurface(*item);
+        SyncSecondaryDockSlots();
+        Wake();
+        break;
+    }
+}
+
 void DockWindow::RefreshTrashIcon(bool hasItems) {
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
 
+    if (!m_config.showRecycleBin || m_closingDisplays) return;
+    const auto epoch = m_trashEpoch + 1;
+    auto image = PrepareTrashIcon(hasItems, extractPx);
+    // A local graphics callback can pump a settings or display transition.
+    // Never keep an item reference across that work.
+    if (epoch != m_trashEpoch || m_closingDisplays || !m_config.showRecycleBin) return;
     for (auto& item : m_items) {
-        if (item->kind == DockSlotKind::Trash) {
-            item->bitmap =
-                m_config.useMacSystemIcons
-                    ? MacAppIcons::Render(hasItems ? MacSystemIconKind::TrashFull : MacSystemIconKind::TrashEmpty,
-                                          extractPx)
-                    : IconExtractor::ExtractStock(hasItems ? SIID_RECYCLERFULL : SIID_RECYCLER, extractPx);
-            UploadItemSurface(*item);
-            SyncSecondaryDockSlots();
-            Wake();
-            break;
-        }
+        if (item->kind != DockSlotKind::Trash) continue;
+        item->bitmap = std::move(image);
+        UploadItemSurface(*item);
+        SyncSecondaryDockSlots();
+        Wake();
+        break;
     }
 }
+
+namespace {
+// A desktop image says nothing about the account, document or profile
+// requested by a parameterized pin. A PWA has its own matching app ID.
+bool UsesOriginalDockEntry(const ResolvedAppIdentity& identity, DockSlotKind kind,
+                           const std::wstring& args) {
+    return kind == DockSlotKind::Pinned && (identity.hasEntryArguments || !args.empty()) &&
+           !AppResolver::IsBrowserProxyExe(identity.exeNameLower) &&
+           !AppResolver::IsBrowserPwaAumid(identity.aumidLower, identity.exeNameLower);
+}
+
+bool IsDockPrimaryPanel(const ResolvedAppIdentity& identity, DockSlotKind kind, const TrackedWindow& window) {
+    if (kind != DockSlotKind::Pinned) return true;
+    if (!activation_tray::IsMainPanelTitle(identity.exeNameLower, window.title)) return false;
+    if (window.exePathLower.empty()) return true;
+    const auto slash = window.exePathLower.find_last_of(L"\\/");
+    const auto name = window.exePathLower.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    return activation_tray::IsMainPanelTitle(name, window.title);
+}
+
+// Generic restore must not fall through to a detached conversation. The
+// explicitly named window commands below still act on the chosen window.
+const TrackedWindow* DockRestoreWindow(const ResolvedAppIdentity& identity, DockSlotKind kind,
+                                        const std::vector<TrackedWindow>& windows, size_t preferred) {
+    if (preferred < windows.size() && IsDockPrimaryPanel(identity, kind, windows[preferred]))
+        return &windows[preferred];
+    for (const auto& window : windows) {
+        if (IsDockPrimaryPanel(identity, kind, window)) return &window;
+    }
+    return nullptr;
+}
+
+// A UI group can have several installations. Never extend a click, a
+// window menu or a close command from the group's first image to a sibling.
+bool MatchesDockActivationTarget(const ResolvedAppIdentity& identity, DockSlotKind kind,
+                                 const TrackedWindow& window) {
+    if (!window.host) return false;
+    if (window.exePathLower.empty() && window.aumidLower.empty()) {
+        // A running Recent item can designate its own host/content keys.
+        // A generic pin cannot inherit the group's display-only PID fallback.
+        return kind == DockSlotKind::Recent;
+    }
+    if (kind == DockSlotKind::Recent && !identity.exePathLower.empty() &&
+        window.exePathLower == identity.exePathLower && window.aumidLower == identity.aumidLower) {
+        return true;  // Includes a running generic host, not a pinned script.
+    }
+    return AppResolver::MatchesActivationTarget(identity, window.exePathLower, window.aumidLower);
+}
+
+std::vector<TrackedWindow> DockActivationWindows(const ResolvedAppIdentity& identity, DockSlotKind kind,
+                                                 const std::wstring& args, const std::vector<TrackedWindow>& windows) {
+    if (UsesOriginalDockEntry(identity, kind, args)) return {};
+    std::vector<TrackedWindow> selected;
+    selected.reserve(windows.size());
+    for (const auto& window : windows) {
+        if (MatchesDockActivationTarget(identity, kind, window)) selected.push_back(window);
+    }
+    return selected;
+}
+}  // namespace
 
 void DockWindow::SyncRunningApps() {
     const auto& tracked = m_windowTracker.Apps();
@@ -3038,6 +3888,8 @@ void DockWindow::SyncRunningApps() {
         }
     }
     m_stageManager.UpdateApps(tracked);
+    m_genie.UpdatePreSuppressedForegroundWindow(
+        GetForegroundWindow(), m_config.enableMinimizeAnim && !m_gameModeActive && !m_fullscreenActive);
     // 性能优化：移除每次切换/开关软件时在 UI 线程同步执行 1600x1600 GDI BitBlt 全屏回读（曾造成 DWM 管线 Stall 卡顿），
     // 神奇沙漏最小化前会即时捕获单帧，彻底消除开关软件时的主线程冻结！
 
@@ -3064,22 +3916,28 @@ void DockWindow::SyncRunningApps() {
 
     const uint64_t nowMs = GetTickCount64();
 
+    const bool perMonMode = m_config.dockPerMonitorApps && (m_monitor != nullptr);
     auto matchPinned = [&](ItemEntry& item) {
         const bool wasRunning = item.running;
         item.windows.clear();
+        item.allWindows.clear();
         item.pids.clear();
         bool hasFg = false;
+        const bool originalEntry = UsesOriginalDockEntry(item.identity, item.kind, item.config.args);
 
-        for (size_t t = 0; t < tracked.size(); ++t) {
+        for (size_t t = 0; !originalEntry && t < tracked.size(); ++t) {
             const auto& app = tracked[t];
-            if (AppResolver::Matches(item.identity, app.exePathLower, app.aumidLower, app.displayName)) {
+            if (!AppResolver::MatchesActivationTarget(item.identity, app.exePathLower, app.aumidLower)) continue;
+            for (const auto& window : app.windows) {
+                if (!MatchesDockActivationTarget(item.identity, item.kind, window)) continue;
                 claimed[t] = true;
-                if (app.HasForeground()) hasFg = true;
-                item.windows.insert(item.windows.end(), app.windows.begin(), app.windows.end());
-                for (DWORD pid : app.pids) {
-                    if (std::find(item.pids.begin(), item.pids.end(), pid) == item.pids.end()) {
-                        item.pids.push_back(pid);
-                    }
+                hasFg |= window.foreground;
+                item.allWindows.push_back(window);
+                if (!perMonMode || !window.monitor || window.monitor == m_monitor) {
+                    item.windows.push_back(window);
+                }
+                if (std::find(item.pids.begin(), item.pids.end(), window.pid) == item.pids.end()) {
+                    item.pids.push_back(window.pid);
                 }
             }
         }
@@ -3087,10 +3945,16 @@ void DockWindow::SyncRunningApps() {
         const bool isWeChat =
             (item.identity.canonicalKey == L"wechat" || item.identity.exeNameLower == L"weixin.exe" ||
              item.identity.exeNameLower == L"wechat.exe");
+        const bool isQqFamily =
+            (item.identity.canonicalKey == L"qq" || item.identity.canonicalKey == L"tim" ||
+             item.identity.exeNameLower == L"qq.exe" || item.identity.exeNameLower == L"tim.exe");
         const HWND fgNow = GetForegroundWindow();
         if (hasFg && item.needsAttention) {
             bool shouldClear = false;
-            if (item.lastAttentionHwnd != nullptr) {
+            if (!isWeChat) {
+                // Item 10D 修复：QQ 等单主窗应用任一窗口切到前台即刻清除红点，绝不被陈旧次窗口 lastAttentionHwnd 锁死！
+                shouldClear = true;
+            } else if (item.lastAttentionHwnd != nullptr) {
                 shouldClear = !IsWindow(item.lastAttentionHwnd) || !IsWindowVisible(item.lastAttentionHwnd) ||
                               (fgNow == item.lastAttentionHwnd);
             } else if (!item.lastAttentionSession.empty()) {
@@ -3101,8 +3965,6 @@ void DockWindow::SyncRunningApps() {
                         break;
                     }
                 }
-            } else if (!isWeChat) {
-                shouldClear = true;
             } else {
                 for (const auto& w : item.windows) {
                     if (w.foreground || (fgNow && w.hwnd == fgNow)) {
@@ -3119,7 +3981,9 @@ void DockWindow::SyncRunningApps() {
                 ClearAttentionForItem(item);
             }
         } else if (!item.windows.empty()) {
-            const bool allowParen = IsMessagingOrMailIdentity(item.identity);
+            // Item 10C 核心修复：QQ 群聊窗口标题尾部的 "(8)" 为群人数/会话数而非未读消息数！
+            // 点击桌面图标失焦瞬间绝不可把 QQ 标题括号数字误判成未读红点！
+            const bool allowParen = !isQqFamily && IsMessagingOrMailIdentity(item.identity);
             int titleUnread = 0;
             HWND titleAttnHwnd = nullptr;
             for (const auto& w : item.windows) {
@@ -3143,7 +4007,7 @@ void DockWindow::SyncRunningApps() {
         }
 
         item.running = !item.windows.empty();
-        item.backgroundAlive = !item.running && IsBackgroundTrayAliveForIdentity(item.identity);
+        item.backgroundAlive = !originalEntry && !item.running && IsBackgroundTrayAliveForIdentity(item.identity);
         if (item.running) item.lastActiveTickMs = nowMs;
         if (!wasRunning && item.running) {
             if (!item.needsAttention && item.bouncesRemaining > 1) item.bouncesRemaining = 1;
@@ -3196,14 +4060,18 @@ void DockWindow::SyncRunningApps() {
     };
     {
         constexpr size_t kMaxRecent = 24;
-        std::unordered_map<std::wstring, std::wstring> dedupAliasToPrimaryKey;
+        // A canonical alias may describe several installations. Keep a
+        // small bucket of actual candidates (bounded by kMaxRecent).
+        std::unordered_map<std::wstring, std::vector<TrackedApp*>> aliasGroups;
         for (size_t t = 0; t < tracked.size(); ++t) {
             const auto& app = tracked[t];
             if (!m_config.showRunningUnpinned && !isAlwaysVisibleGameApp(app)) continue;
             if (claimed[t] || m_suppressedRecentKeys.count(app.key) > 0) continue;
             if (minDecisions[t].suppressRecentDuplicate) continue;
             std::wstring dedupAlias;
-            if (!app.isBrowserPwa) {
+            if (app.aumidLower.find(L'!') != std::wstring::npos) {
+                dedupAlias = L"aumid:" + app.aumidLower;
+            } else if (!app.isBrowserPwa) {
                 if (!app.exePathLower.empty()) {
                     const std::wstring canon = AppResolver::CanonicalAppKey(app.exePathLower);
                     if (!canon.empty()) {
@@ -3227,10 +4095,16 @@ void DockWindow::SyncRunningApps() {
                 }
             }
             if (!dedupAlias.empty()) {
-                auto aliasIt = dedupAliasToPrimaryKey.find(dedupAlias);
-                if (aliasIt != dedupAliasToPrimaryKey.end()) {
-                    // 合并同一未固定应用被拆分的多个 TrackedApp 窗口，彻底消灭双 Recent 重复图标
-                    auto& primary = mergedUnpinnedStorage[aliasIt->second];
+                TrackedApp* match = nullptr;
+                if (auto it = aliasGroups.find(dedupAlias); it != aliasGroups.end()) {
+                    for (auto* candidate : it->second) {
+                        if (AppResolver::DifferentInstallations(candidate->exePathLower, app.exePathLower)) continue;
+                        match = candidate;
+                        break;
+                    }
+                }
+                if (match) {
+                    auto& primary = *match;
                     primary.windows.insert(primary.windows.end(), app.windows.begin(), app.windows.end());
                     for (DWORD pid : app.pids) {
                         if (std::find(primary.pids.begin(), primary.pids.end(), pid) == primary.pids.end()) {
@@ -3244,12 +4118,57 @@ void DockWindow::SyncRunningApps() {
             auto [insIt, inserted] = mergedUnpinnedStorage.emplace(app.key, app);
             if (!inserted) continue;
             if (!dedupAlias.empty()) {
-                dedupAliasToPrimaryKey.emplace(dedupAlias, app.key);
+                aliasGroups[dedupAlias].push_back(&insIt->second);
             }
             activeUnpinned.emplace(app.key, &insIt->second);
             orderedUnpinned.push_back(&insIt->second);
         }
     }
+
+    // Item 8(b)：当开启「各屏幕 Dock 仅显示当前屏幕已打开应用」时，将未固定应用的窗口按显示器拆分：
+    // 主屏 m_items 仅显示归属 m_monitor 的 Recent；其他屏幕的 Recent 归入 m_offPrimaryItems 供对应副屏 Dock 显示！
+    std::unordered_map<std::wstring, TrackedApp> primaryUnpinnedStorage;
+    std::unordered_map<std::wstring, const TrackedApp*> primaryActiveUnpinned;
+    std::vector<const TrackedApp*> primaryOrderedUnpinned;
+    struct OffMonAppRec {
+        HMONITOR mon = nullptr;
+        TrackedApp app;
+    };
+    std::vector<OffMonAppRec> offPrimaryRecentApps;
+    if (perMonMode) {
+        for (const TrackedApp* app : orderedUnpinned) {
+            TrackedApp onPrimary = *app;
+            onPrimary.windows.clear();
+            std::unordered_map<HMONITOR, TrackedApp> bySecMon;
+            for (const auto& w : app->windows) {
+                HMONITOR wm = w.monitor ? w.monitor : m_monitor;
+                if (wm == m_monitor) {
+                    onPrimary.windows.push_back(w);
+                } else {
+                    auto& secApp = bySecMon[wm];
+                    if (secApp.key.empty()) {
+                        secApp = *app;
+                        secApp.windows.clear();
+                    }
+                    secApp.windows.push_back(w);
+                }
+            }
+            if (!onPrimary.windows.empty()) {
+                auto [it, ok] = primaryUnpinnedStorage.emplace(onPrimary.key, std::move(onPrimary));
+                if (ok) {
+                    primaryActiveUnpinned.emplace(it->first, &it->second);
+                    primaryOrderedUnpinned.push_back(&it->second);
+                }
+            }
+            for (auto& kv : bySecMon) {
+                if (!kv.second.windows.empty()) {
+                    offPrimaryRecentApps.push_back({kv.first, std::move(kv.second)});
+                }
+            }
+        }
+    }
+    const auto& effActiveUnpinned = perMonMode ? primaryActiveUnpinned : activeUnpinned;
+    const auto& effOrderedUnpinned = perMonMode ? primaryOrderedUnpinned : orderedUnpinned;
 
     auto matchesAnyPinned = [&](const ItemEntry& recentItem) -> bool {
         for (const auto& p : m_items) {
@@ -3269,8 +4188,8 @@ void DockWindow::SyncRunningApps() {
         if (!item || item->kind != DockSlotKind::Recent) continue;
         recentIndices.push_back(i);
 
-        auto it = activeUnpinned.find(item->recentKey);
-        const bool hasWin = (it != activeUnpinned.end());
+        auto it = effActiveUnpinned.find(item->recentKey);
+        const bool hasWin = (it != effActiveUnpinned.end());
         const bool isAlwaysVisGame =
             (item->recentKey == L"canon:leagueoflegends_game" ||
              item->identity.canonicalKey == L"leagueoflegends_game" ||
@@ -3302,10 +4221,11 @@ void DockWindow::SyncRunningApps() {
             changed = true;
             continue;
         }
-        auto it = activeUnpinned.find(item->recentKey);
+        auto it = effActiveUnpinned.find(item->recentKey);
         const bool wasRunning = item->running;
-        if (it != activeUnpinned.end()) {
+        if (it != effActiveUnpinned.end()) {
             item->windows = it->second->windows;
+            item->allWindows = it->second->windows;
             item->pids = it->second->pids;
             item->running = true;
             item->backgroundAlive = false;
@@ -3329,12 +4249,14 @@ void DockWindow::SyncRunningApps() {
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
 
-    for (const TrackedApp* app : orderedUnpinned) {
+    for (const TrackedApp* app : effOrderedUnpinned) {
         if (existingKeys.count(app->key) > 0) continue;
 
         DockItemConfig cfg;
         cfg.name = app->displayName;
-        cfg.target = !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
+        const bool preferPath = !app->isBrowserPwa &&
+            AppResolver::UseDesktopPath(app->exePathLower, app->aumidLower);
+        cfg.target = !preferPath && !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
         // Steam 子进程 steamwebhelper.exe 与 Windhawk 子目录 UI\windhawk.exe 归一至稳定主程序路径，确保固定到 Dock 后点击可正常启动与匹配！
         if (!cfg.target.empty() && _wcsnicmp(cfg.target.c_str(), L"shell:AppsFolder\\", 17) != 0) {
             const std::wstring steamFixed = tray_wake::NormalizeSteamExePath(cfg.target);
@@ -3381,6 +4303,7 @@ void DockWindow::SyncRunningApps() {
             entry->identity.canonicalKey.clear();
         }
         entry->windows = app->windows;
+        entry->allWindows = app->windows;
         entry->pids = app->pids;
         entry->running = true;
         entry->lastActiveTickMs = nowMs;
@@ -3400,6 +4323,12 @@ void DockWindow::SyncRunningApps() {
     // 仅当用户主动关闭「将窗口最小化到应用程序图标」时，才按 DecideMinimizedSlotBehavior 在右侧显示独立缩略卡片）：
     std::unordered_map<HWND, std::pair<const TrackedApp*, const TrackedWindow*>> activeMinimized;
     std::vector<HWND> orderedMinimized;
+    struct OffMonMinRec {
+        HMONITOR mon = nullptr;
+        const TrackedApp* app = nullptr;
+        const TrackedWindow* win = nullptr;
+    };
+    std::vector<OffMonMinRec> offPrimaryMinimized;
     if (!m_config.stageManagerEnabled && !m_config.minimizeToAppIcon) {
         for (size_t t = 0; t < tracked.size(); ++t) {
             if (!minDecisions[t].createMinimizedTiles) continue;
@@ -3407,19 +4336,24 @@ void DockWindow::SyncRunningApps() {
             if (m_suppressedRecentKeys.count(app.key) > 0) continue;
             for (const auto& w : app.windows) {
                 if (w.minimized && w.hwnd && IsWindow(w.hwnd) && IsIconic(w.hwnd)) {
-                    activeMinimized.emplace(w.hwnd, std::make_pair(&app, &w));
-                    orderedMinimized.push_back(w.hwnd);
-                    if (orderedMinimized.size() >= 6) break;
+                    HMONITOR wm = w.monitor ? w.monitor : m_monitor;
+                    if (perMonMode && wm != m_monitor) {
+                        if (offPrimaryMinimized.size() < 12) {
+                            offPrimaryMinimized.push_back({wm, &app, &w});
+                        }
+                    } else if (orderedMinimized.size() < 6) {
+                        activeMinimized.emplace(w.hwnd, std::make_pair(&app, &w));
+                        orderedMinimized.push_back(w.hwnd);
+                    }
                 }
             }
-            if (orderedMinimized.size() >= 6) break;
         }
     }
 
     std::unordered_set<HWND> existingMin;
     for (size_t i = m_items.size(); i > 0; --i) {
         auto& item = m_items[i - 1];
-        if (item->kind != DockSlotKind::Minimized) continue;
+        if (!item || item->kind != DockSlotKind::Minimized) continue;
         auto it = activeMinimized.find(item->minimizedHwnd);
         if (it == activeMinimized.end()) {
             m_items.erase(m_items.begin() + static_cast<ptrdiff_t>(i - 1));
@@ -3435,7 +4369,9 @@ void DockWindow::SyncRunningApps() {
         const auto [app, win] = activeMinimized[h];
         DockItemConfig cfg;
         cfg.name = L"已最小化：" + win->title;
-        cfg.target = !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
+        const bool preferPath = !app->isBrowserPwa &&
+            AppResolver::UseDesktopPath(app->exePathLower, app->aumidLower);
+        cfg.target = !preferPath && !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
         IconBitmap bmp;
         if (m_config.useMacSystemIcons && !app->isBrowserPwa) {
             bmp = MacAppIcons::TryRenderForTarget(cfg.target, app->displayName, extractPx);
@@ -3448,6 +4384,11 @@ void DockWindow::SyncRunningApps() {
         }
         auto entry = CreateIconEntry(DockSlotKind::Minimized, cfg, std::move(bmp));
         entry->minimizedHwnd = h;
+        entry->identity = AppResolver::ResolveConfigTarget(cfg.target, app->displayName);
+        if (entry->identity.canonicalKey.empty()) {
+            entry->identity.canonicalKey = app->key;
+        }
+        entry->windows.push_back(*win);
         entry->running = false;
         entry->appearance.Snap(0.05f);
 
@@ -3458,6 +4399,92 @@ void DockWindow::SyncRunningApps() {
             m_items.push_back(std::move(entry));
         }
         changed = true;
+    }
+
+    // Item 8(b)：构建/复用非主屏独立 Recent 与 Minimized 槽位（共享 GPU 表面，不挂入主屏视觉树）
+    if (!perMonMode) {
+        m_offPrimaryItems.clear();
+    } else {
+        std::vector<std::unique_ptr<ItemEntry>> nextOff;
+        nextOff.reserve(offPrimaryRecentApps.size() + offPrimaryMinimized.size());
+        auto findExistingOffRecent = [&](HMONITOR mon, const std::wstring& rKey) -> std::unique_ptr<ItemEntry> {
+            for (auto& up : m_offPrimaryItems) {
+                if (up && up->kind == DockSlotKind::Recent && up->ownedMonitor == mon && up->recentKey == rKey) {
+                    return std::move(up);
+                }
+            }
+            return nullptr;
+        };
+        auto findExistingOffMin = [&](HMONITOR mon, HWND mh) -> std::unique_ptr<ItemEntry> {
+            for (auto& up : m_offPrimaryItems) {
+                if (up && up->kind == DockSlotKind::Minimized && up->ownedMonitor == mon && up->minimizedHwnd == mh) {
+                    return std::move(up);
+                }
+            }
+            return nullptr;
+        };
+        for (const auto& rec : offPrimaryRecentApps) {
+            auto entry = findExistingOffRecent(rec.mon, rec.app.key);
+            if (!entry) {
+                DockItemConfig cfg;
+                cfg.name = rec.app.displayName;
+                cfg.target = !rec.app.aumid.empty() ? (L"shell:AppsFolder\\" + rec.app.aumid) : rec.app.exePath;
+                IconBitmap bmp;
+                if (m_config.useMacSystemIcons && !rec.app.isBrowserPwa) {
+                    bmp = MacAppIcons::TryRenderForTarget(cfg.target, cfg.name, extractPx);
+                }
+                if (bmp.Empty() && !rec.app.relaunchIconResource.empty()) {
+                    bmp = IconExtractor::ExtractFromIconResource(rec.app.relaunchIconResource, extractPx);
+                }
+                if (bmp.Empty()) {
+                    bmp = IconExtractor::ExtractForWindow(rec.app.PrimaryHwnd(), rec.app.exePath, rec.app.aumid,
+                                                          extractPx);
+                }
+                entry = CreateIconEntry(DockSlotKind::Recent, cfg, std::move(bmp));
+                entry->recentKey = rec.app.key;
+                entry->identity = AppResolver::ResolveConfigTarget(cfg.target, cfg.name);
+                if (rec.app.isBrowserPwa && !rec.app.aumidLower.empty() && entry->identity.aumidLower.empty()) {
+                    entry->identity.aumidLower = rec.app.aumidLower;
+                    entry->identity.canonicalKey.clear();
+                }
+            }
+            entry->ownedMonitor = rec.mon;
+            entry->windows = rec.app.windows;
+            entry->allWindows = rec.app.windows;
+            entry->pids = rec.app.pids;
+            entry->running = true;
+            entry->lastActiveTickMs = nowMs;
+            nextOff.push_back(std::move(entry));
+        }
+        for (const auto& rec : offPrimaryMinimized) {
+            auto entry = findExistingOffMin(rec.mon, rec.win->hwnd);
+            if (!entry) {
+                DockItemConfig cfg;
+                cfg.name = L"已最小化：" + rec.win->title;
+                cfg.target = !rec.app->aumid.empty() ? (L"shell:AppsFolder\\" + rec.app->aumid) : rec.app->exePath;
+                IconBitmap bmp;
+                if (m_config.useMacSystemIcons && !rec.app->isBrowserPwa) {
+                    bmp = MacAppIcons::TryRenderForTarget(cfg.target, rec.app->displayName, extractPx);
+                }
+                if (bmp.Empty() && !rec.app->relaunchIconResource.empty()) {
+                    bmp = IconExtractor::ExtractFromIconResource(rec.app->relaunchIconResource, extractPx);
+                }
+                if (bmp.Empty()) {
+                    bmp = IconExtractor::ExtractForWindow(rec.win->hwnd, rec.app->exePath, rec.app->aumid, extractPx);
+                }
+                entry = CreateIconEntry(DockSlotKind::Minimized, cfg, std::move(bmp));
+                entry->minimizedHwnd = rec.win->hwnd;
+                entry->identity = AppResolver::ResolveConfigTarget(cfg.target, rec.app->displayName);
+                if (entry->identity.canonicalKey.empty()) entry->identity.canonicalKey = rec.app->key;
+            }
+            entry->ownedMonitor = rec.mon;
+            entry->config.name = L"已最小化：" + rec.win->title;
+            entry->windows.assign(1, *rec.win);
+            entry->allWindows = entry->windows;
+            entry->running = false;
+            nextOff.push_back(std::move(entry));
+        }
+        m_offPrimaryItems = std::move(nextOff);
     }
 
     EnsureSeparator();
@@ -3483,6 +4510,12 @@ void DockWindow::ClearAttentionForItem(ItemEntry& item) {
     }
     IslandHubService::NotifyIslandAppHandled(
         item.identity.canonicalKey.empty() ? item.config.name : item.identity.canonicalKey);
+    if (item.lastAttentionHwnd) {
+        m_latchedFlashHwnds.erase(reinterpret_cast<uintptr_t>(item.lastAttentionHwnd));
+    }
+    for (const auto& w : item.windows) {
+        if (w.hwnd) m_latchedFlashHwnds.erase(reinterpret_cast<uintptr_t>(w.hwnd));
+    }
     if (!item.needsAttention && item.unreadCount <= 0 && item.badgeOpacity.target <= 0.0f &&
         item.lastAttentionHwnd == nullptr && item.lastAttentionSession.empty()) {
         return;
@@ -3503,9 +4536,10 @@ void DockWindow::ClearAttentionForItem(ItemEntry& item) {
 }
 
 void DockWindow::TriggerAttentionForApp(const std::wstring& appName, const std::wstring& appId, int unreadHint,
-                                        HWND targetHwnd, const std::wstring& sessionHint) {
+                                        HWND targetHwnd, const std::wstring& sessionHint,
+                                        const std::wstring& notifTitle, const std::wstring& notifBody) {
     if (appName.empty() && appId.empty()) return;
-    if (EvaluateCurrentNotifSilence(m_config, appName, appId).suppressDockAttention) {
+    if (EvaluateCurrentNotifSilence(m_config, appName, appId, L"", m_quietHoursManuallyOverridden).suppressDockAttention) {
         return;
     }
     HWND fg = GetForegroundWindow();
@@ -3570,16 +4604,19 @@ void DockWindow::TriggerAttentionForApp(const std::wstring& appName, const std::
         for (auto& sb : m_secondaryMenuBars) {
             if (sb) sb->TriggerTrayAppAttention(appName, appId);
         }
-        if (m_config.islandWeChatAlert) {
+        if (m_config.dynamicIslandEnabled && m_config.islandWeChatAlert) {
             const std::wstring dispName = appName.empty() ? appId : appName;
             std::wstring normKey = AppResolver::CanonicalAppKey(appId);
             if (normKey.empty()) normKey = AppResolver::CanonicalAppKey(matchedExePath);
             if (normKey.empty()) normKey = AppResolver::CanonicalAppKey(dispName);
+            if (appId == L"mail") normKey = L"mail";
+            // Item 11A 核心修复：透传来自 WPN Toast / UIA 的真实消息标题与正文，绝不再用占位文案覆盖！
+            const std::wstring effTitle = !notifTitle.empty() ? notifTitle : (dispName + L"新消息");
+            const std::wstring effBody =
+                !notifBody.empty() ? notifBody : (sessionHint.empty() ? L"点击查看最新消息" : sessionHint);
             IslandHubService::WriteIslandLiveEventJson(
                 L"im", !normKey.empty() ? normKey : (appId.empty() ? dispName : appId), dispName,
-                matchedExePath.empty() ? appId : matchedExePath,
-                dispName + L"新消息",
-                sessionHint.empty() ? L"点击灵动岛查看最新消息" : sessionHint,
+                notification_activation::SourceHint(appId, matchedExePath), effTitle, effBody,
                 reinterpret_cast<uintptr_t>(targetHwnd));
         }
     }
@@ -3612,170 +4649,177 @@ void DockWindow::ActivateNotificationSource(const SystemNotificationItem& item) 
         }
     };
 
-    // 1. 优先响应 MacDock 自有协议跳转或 Toast 携带的协议 URI / HTTPS 链接
-    if (!item.launchUri.empty()) {
-        clearMatchingAttention(nullptr);
-        if (item.launchUri == L"macdock://updates") {
-            m_settings.Show(m_config, m_theme, m_dpiScale, 7);
-            return;
+    // 来源与正文分离。兼容历史中明确的应用内导航，但不执行正文、猜测的 URL 或任意协议。
+    namespace na = notification_activation;
+    const bool own = na::Same(item.appId, L"macdock") ||
+                     (item.appId.empty() && na::Same(item.appName, L"MacDock"));
+    if (own) {
+        int tab = -1;
+        if (item.launchUri == L"macdock://updates") tab = 7;
+        if (item.launchUri == L"macdock://bugs") tab = 9;
+        if (item.launchUri == L"macdock://settings") tab = 0;
+        if (tab >= 0) {
+            clearMatchingAttention(nullptr);
+            m_settings.Show(m_config, m_theme, m_dpiScale, tab);
         }
-        if (item.launchUri == L"macdock://bugs") {
-            m_settings.Show(m_config, m_theme, m_dpiScale, 9);
-            return;
-        }
-        if (item.launchUri.rfind(L"macdock://settings", 0) == 0) {
-            m_settings.Show(m_config, m_theme, m_dpiScale, 0);
-            return;
-        }
-        if (Launcher::Launch(item.launchUri)) {
-            return;
-        }
+        return;
+    }
+    auto source = na::Source(na::SourceHint(item.appId, item.exePath));
+    if (item.declaredLaunch && na::SupportedProtocol(item.launchUri) &&
+        !na::Same(item.launchUri, L"ms-screenclip:")) {
+        source = na::Source(item.launchUri);
+    }
+    // 应用标识优先于模糊标题或同名图标，截图工具打开来源本身而非发起一次新截图。
+    if (source.kind == na::Kind::Package || source.kind == na::Kind::Protocol) {
+        na::OpenAsync(m_renderHwnd, std::move(source));
+        return;
     }
 
-    // 2. 已绑定的真实消息窗口（过滤掉早已销毁的 Toast 气泡或内部托盘窗）
-    if (item.targetHwnd != 0) {
+    // A notification carries at most one intent. Resolve its exact executable, window
+    // generation and account first. A rejected activation is not a second launch request.
+    const auto& targetExe = source.kind == na::Kind::Executable ? source.value : item.exePath;
+    const bool byPath = na::IsExecutable(targetExe);
+    const auto unavailable = [this](bool ambiguous = false) {
+        PostMessageW(m_renderHwnd, notification_activation::kFailed, ambiguous ? 3 : 2, 0);
+    };
+    const auto activate = [&](activation_policy::WindowKey expected) {
+        const auto hwnd = reinterpret_cast<HWND>(expected.hwnd);
+        if (!activation_policy::Same(expected, Launcher::CurrentWindowKey(hwnd))) return unavailable();
+        if (IsHungAppWindow(hwnd)) {
+            PostMessageW(m_renderHwnd, notification_activation::kFailed, 4, 0);
+            return;
+        }
+        const auto intent = Launcher::BeginIntent();
+        if (Launcher::ActivateTrayIfCurrent(expected, intent)) {
+            clearMatchingAttention(hwnd);
+        } else if (!activation_policy::Same(expected, Launcher::CurrentWindowKey(hwnd))) {
+            unavailable();
+        }
+        // The launcher owns foreground denial, pending and completion receipts.
+    };
+
+    // A notification for a concrete window must not be reinterpreted as the
+    // first same-name window. A hidden, still-current target may use its own tray.
+    if (item.targetHwnd) {
         HWND target = reinterpret_cast<HWND>(item.targetHwnd);
-        if (IsWindow(target) && IsWindowVisible(target)) {
+        if (item.targetProof.hwnd != item.targetHwnd ||
+            !activation_policy::Same(item.targetProof, Launcher::CurrentWindowKey(target))) return unavailable();
+        if (IsWindowVisible(target)) {
+            if (!na::MatchesWindow(target, targetExe)) return unavailable();
             wchar_t cls[96]{};
             wchar_t ttl[160]{};
             GetClassNameW(target, cls, ARRAYSIZE(cls));
             InternalGetWindowText(target, ttl, ARRAYSIZE(ttl));
-            if (!notif_layout::IsInternalTrayOrAuxiliaryWindow(cls, ttl, true)) {
-                clearMatchingAttention(target);
-                Launcher::ActivateWindow(target);
-                return;
-            }
+            if (notif_layout::IsInternalTrayOrAuxiliaryWindow(cls, ttl, true)) return unavailable();
+            return activate(item.targetProof);
         }
+        if (!byPath) return unavailable();
     }
 
-    const std::wstring sessionHint = notif_layout::ExtractWeChatSessionHint(item.title);
-
-    auto pickBestTrackedWindow = [&](const std::vector<TrackedWindow>& wins, bool isWeChat) -> HWND {
-        HWND bestHwnd = nullptr;
-        HWND mainHwnd = nullptr;
-        for (const auto& w : wins) {
-            if (!w.hwnd || !IsWindow(w.hwnd) || !IsWindowVisible(w.hwnd)) continue;
-            if (!bestHwnd) bestHwnd = w.hwnd;
-            if (!sessionHint.empty() && w.title.find(sessionHint) != std::wstring::npos) {
-                return w.hwnd;
+    const auto sessionHint = notif_layout::ExtractWeChatSessionHint(item.title);
+    activation_policy::WindowKey best{};
+    DWORD selectedPid = 0;
+    int rank = 0;
+    bool stale = false;
+    bool ambiguous = false;
+    auto consider = [&](const std::vector<TrackedWindow>& windows, bool isWeChat) {
+        for (const auto& w : windows) {
+            if (byPath && !w.exePathLower.empty() && !na::Same(targetExe, w.exePathLower)) continue;
+            if (!w.IsCurrent() || !IsWindowVisible(w.hwnd)) { stale = true; continue; }
+            if (byPath && w.exePathLower.empty() && !na::MatchesWindow(w.hwnd, targetExe)) {
+                stale = true;
+                continue;
             }
-            if (isWeChat && !mainHwnd) {
+            const DWORD pid = w.pid ? w.pid : w.host.pid;
+            if (selectedPid && pid != selectedPid) ambiguous = true;
+            selectedPid = pid;
+            int score = 1;
+            if (!sessionHint.empty() && w.title.find(sessionHint) != std::wstring::npos) {
+                score = 3;
+            } else if (isWeChat) {
                 wchar_t cls[96]{};
                 GetClassNameW(w.hwnd, cls, ARRAYSIZE(cls));
-                if (dock_sync::IsWeChatMainWindowCandidate(cls, w.title)) {
-                    mainHwnd = w.hwnd;
-                }
+                if (dock_sync::IsWeChatMainWindowCandidate(cls, w.title)) score = 2;
+                else if (sessionHint.empty()) { stale = true; continue; }
             }
+            if (score > rank) { best = w.host; rank = score; }
         }
-        return mainHwnd ? mainHwnd : bestHwnd;
     };
-
-    // 3. 在底部 Dock 已固定/近期应用槽位中查找并聚焦现有窗口或唤醒托盘主窗
-    for (auto& entryPtr : m_items) {
-        if (!entryPtr || (entryPtr->kind != DockSlotKind::Pinned && entryPtr->kind != DockSlotKind::Recent)) {
-            continue;
+    if (!item.targetHwnd) {
+        for (const auto& ptr : m_items) {
+            if (!ptr || (ptr->kind != DockSlotKind::Pinned && ptr->kind != DockSlotKind::Recent)) continue;
+            const auto& id = ptr->identity;
+            if (!(byPath && na::Same(targetExe, id.exePathLower)) &&
+                !AppResolver::MatchesNotificationApp(id, item.appName, item.appId)) continue;
+            consider(ptr->windows, id.canonicalKey == L"wechat" || id.exeNameLower == L"weixin.exe" ||
+                                   id.exeNameLower == L"wechat.exe");
         }
-        if (!AppResolver::MatchesNotificationApp(entryPtr->identity, item.appName, item.appId)) continue;
-        ClearAttentionForItem(*entryPtr);
-        const bool isWeChat =
-            (entryPtr->identity.canonicalKey == L"wechat" ||
-             entryPtr->identity.exeNameLower == L"weixin.exe" ||
-             entryPtr->identity.exeNameLower == L"wechat.exe");
-        if (!entryPtr->windows.empty()) {
-            if (HWND bestHwnd = pickBestTrackedWindow(entryPtr->windows, isWeChat)) {
-                // 若微信主窗口被收起在托盘且没有匹配具体子会话，优先唤醒主窗口而非只切到一个独立聊天窗
-                if (isWeChat && sessionHint.empty()) {
-                    wchar_t cls[96]{};
-                    wchar_t ttl[160]{};
-                    GetClassNameW(bestHwnd, cls, ARRAYSIZE(cls));
-                    InternalGetWindowText(bestHwnd, ttl, ARRAYSIZE(ttl));
-                    if (!dock_sync::IsWeChatMainWindowCandidate(cls, ttl) &&
-                        TryWakeBackgroundTrayApp(*entryPtr)) {
-                        return;
-                    }
-                }
-                if (Launcher::ActivateWindow(bestHwnd)) return;
-            }
+        for (const auto& app : m_windowTracker.Apps()) {
+            const auto id = AppResolver::ResolveConfigTarget(app.exePath, app.displayName);
+            const bool byId = !item.appId.empty() && !app.aumidLower.empty() &&
+                              AppResolver::NormalizeLower(item.appId) == app.aumidLower;
+            if (!(byPath && na::Same(targetExe, app.exePath)) && !byId &&
+                !AppResolver::MatchesNotificationApp(id, item.appName, item.appId)) continue;
+            consider(app.windows, id.canonicalKey == L"wechat" || id.exeNameLower == L"weixin.exe" ||
+                                  id.exeNameLower == L"wechat.exe");
         }
-        if (TryWakeBackgroundTrayApp(*entryPtr)) {
-            return;
-        }
+        if (ambiguous) return unavailable(true);
+        if (best) return activate(best);
     }
 
-    // 4. 在全局运行窗口列表 WindowTracker 中查找未固定在 Dock 的现有应用窗口
-    for (const auto& app : m_windowTracker.Apps()) {
-        const auto ident = AppResolver::ResolveConfigTarget(app.exePath, app.displayName);
-        const bool aumidMatch =
-            (!item.appId.empty() && !app.aumidLower.empty() &&
-             AppResolver::NormalizeLower(item.appId) == app.aumidLower);
-        if (!aumidMatch && !AppResolver::MatchesNotificationApp(ident, item.appName, item.appId)) continue;
-        const bool isWeChat =
-            (ident.canonicalKey == L"wechat" || ident.exeNameLower == L"weixin.exe" ||
-             ident.exeNameLower == L"wechat.exe");
-        if (HWND bestHwnd = pickBestTrackedWindow(app.windows, isWeChat)) {
-            clearMatchingAttention(bestHwnd);
-            if (Launcher::ActivateWindow(bestHwnd)) return;
-        }
-    }
-
-    // 5. 查找收起在系统托盘后台运行的对应程序并安全唤醒
-    auto tryWakeTrayList = [&](const std::vector<BackgroundTrayApp>& list) {
+    // Only use the selected application's unambiguous live tray slot.
+    // Menu and worker snapshots are alternate views, not two dispatch attempts.
+    std::optional<BackgroundTrayApp> choice;
+    const auto collect = [&](const std::vector<BackgroundTrayApp>& list) {
         for (const auto& bg : list) {
-            const auto ident = AppResolver::ResolveConfigTarget(bg.exePath, bg.name);
-            if (AppResolver::MatchesNotificationApp(ident, item.appName, item.appId)) {
-                clearMatchingAttention(nullptr);
-                if (TrayBridge::ActivateOrLaunchBackgroundApp(bg)) return true;
+            if (item.targetHwnd && bg.pid != item.targetProof.pid &&
+                !activation_policy::Same(bg.mainProof, item.targetProof)) continue;
+            if (byPath) {
+                if (!na::Same(targetExe, bg.exePath)) continue;
+            } else {
+                const auto id = AppResolver::ResolveConfigTarget(bg.exePath, bg.name);
+                if (!AppResolver::MatchesNotificationApp(id, item.appName, item.appId)) continue;
             }
+            if (!bg.pid || bg.exePath.empty()) { stale = true; continue; }
+            if (item.targetHwnd &&
+                (bg.mainProof || bg.isMultiInstanceAccount || bg.pinKey.find(L'#') != std::wstring::npos) &&
+                !activation_policy::Same(bg.mainProof, item.targetProof)) {
+                // The same host can serve several windows or account slots.
+                // A stale peer must not shadow a subsequent exact binding.
+                stale = true;
+                continue;
+            }
+            if (choice && (bg.pid != choice->pid || bg.pinKey != choice->pinKey ||
+                           !na::Same(bg.exePath, choice->exePath) ||
+                           (bg.processBirth && choice->processBirth && bg.processBirth != choice->processBirth) ||
+                           bg.notifyUid != choice->notifyUid || bg.notifyUidKnown != choice->notifyUidKnown ||
+                           (bg.mainProof && choice->mainProof &&
+                            !activation_policy::Same(bg.mainProof, choice->mainProof)) ||
+                           (bg.callbackProof && choice->callbackProof &&
+                            !activation_policy::Same(bg.callbackProof, choice->callbackProof)))) {
+                ambiguous = true;
+                break;
+            }
+            choice = bg;
         }
-        return false;
     };
-    if (tryWakeTrayList(m_menuBar.BackgroundApps()) || tryWakeTrayList(TrayBridge::GetCachedBackgroundApps())) {
+    collect(m_menuBar.BackgroundApps());
+    collect(TrayBridge::GetCachedBackgroundApps());
+    if (ambiguous) return unavailable(true);
+    if (item.targetHwnd && !activation_policy::Same(item.targetProof, Launcher::CurrentWindowKey(
+            reinterpret_cast<HWND>(item.targetHwnd)))) return unavailable();
+    if (choice) {
+        if (TrayBridge::ActivateOrLaunchBackgroundApp(*choice)) clearMatchingAttention(nullptr);
         return;
     }
-
-    // 6. 直接按 appId / 系统协议 / 通知正文 URL 启动目标应用或打开链接，行为与 Windows 原生通知点击一致
-    clearMatchingAttention(nullptr);
-    if (!item.appId.empty()) {
-        const std::wstring idLow = AppResolver::NormalizeLower(item.appId);
-        if (idLow.find(L"windowsupdate") != std::wstring::npos) {
-            Launcher::Launch(L"ms-settings:windowsupdate");
-            return;
-        }
-        if (idLow.find(L"securityandmaintenance") != std::wstring::npos ||
-            idLow.find(L"windowsdefender") != std::wstring::npos) {
-            Launcher::Launch(L"windowsdefender:");
-            return;
-        }
-        if (idLow.find(L"screensketch") != std::wstring::npos) {
-            Launcher::Launch(L"ms-screenclip:");
-            return;
-        }
-        if (idLow.find(L"systemsettings") != std::wstring::npos) {
-            Launcher::Launch(L"ms-settings:");
-            return;
-        }
-        if (idLow == L"windows.explorer" || idLow == L"explorer") {
-            Launcher::Launch(L"shell:MyComputerFolder");
-            return;
-        }
-        if (item.appId.find(L'\\') != std::wstring::npos ||
-            idLow.find(L".exe") != std::wstring::npos) {
-            if (Launcher::Launch(item.appId)) return;
-        }
-        if (item.appId.find(L'!') != std::wstring::npos ||
-            item.appId.find(L'.') != std::wstring::npos) {
-            if (Launcher::Launch(L"shell:AppsFolder\\" + item.appId)) return;
-        }
-    }
-
-    std::wstring fallbackUrl = notif_layout::ExtractHttpUrlFromText(item.body);
-    if (fallbackUrl.empty()) fallbackUrl = notif_layout::ExtractHttpUrlFromText(item.title);
-    if (!fallbackUrl.empty()) {
-        Launcher::Launch(fallbackUrl);
-    }
+    if (stale || item.targetHwnd) return unavailable();
+    na::OpenAsync(m_renderHwnd, std::move(source));
 }
 
 void DockWindow::ClearAttentionForHwndOrPid(HWND hwnd, DWORD pid) {
+    if (hwnd) {
+        m_latchedFlashHwnds.erase(reinterpret_cast<uintptr_t>(hwnd));
+    }
     if (pid == 0 && hwnd && IsWindow(hwnd)) {
         GetWindowThreadProcessId(hwnd, &pid);
     }
@@ -3837,7 +4881,11 @@ void DockWindow::ReconcileRemoteReadAttention() {
             if (pid == 0) return TRUE;
             wchar_t wTitle[256]{};
             if (InternalGetWindowText(h, wTitle, ARRAYSIZE(wTitle)) > 0) {
-                const int cnt = notif_layout::ExtractUnreadCountFromText(wTitle, true);
+                // Item 23：QQ/TIM 群聊窗口标题尾部的 "(8)" 为群成员人数而非未读消息数，严禁开启宽松括号解析！
+                const std::wstring exeLow =
+                    AppResolver::NormalizeLower(workarea_logic::QueryProcessExeNameSafe(pid));
+                const bool isQqProc = (exeLow == L"qq.exe" || exeLow == L"tim.exe");
+                const int cnt = notif_layout::ExtractUnreadCountFromText(wTitle, !isQqProc);
                 if (cnt > 0) {
                     auto& cur = (*mapPtr)[pid];
                     if (cnt > cur) cur = cnt;
@@ -3965,7 +5013,13 @@ void DockWindow::ReconcileRemoteReadAttention() {
     }
 }
 
-void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake) {
+void DockWindow::ShowOnboardingGuide(int mode) {
+    float actDpi = m_dpiScale;
+    HMONITOR actMon = ResolveActiveCursorMonitor(actDpi);
+    m_onboarding.Show(mode, m_theme, actMon, actDpi, m_config.useAppleFont);
+}
+
+void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake, bool fromShellFlash) {
     // 用户刚点击或右击顶部 Finder 栏后台托盘图标时，彻底屏蔽由跨进程焦点切换派生的虚假 HSHELL_FLASH 闪烁与假通知！
     if (TrayBridge::IsWithinUserTrayClickSuppressionWindow()) {
         return;
@@ -3976,11 +5030,15 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
         GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
         wchar_t wTitle[256]{};
         InternalGetWindowText(hwnd, wTitle, ARRAYSIZE(wTitle));
-        // 彻底拦截不可见的后台托盘消息回调窗（如微信 WxTrayIconMessageWindow、Clash tray_icon_app）及右键菜单弹窗；
-        // 但若为最小化到托盘的具名主窗/聊天窗（非托盘/辅助类且标题非空）触发 HSHELL_FLASH，仍放行以防漏报微信消息！
+        // 彻底拦截不可见的后台托盘消息回调窗、隐藏的 NTQQ Chrome_WidgetWin_1 壳窗及右键菜单弹窗；
+        // 但显式放行微信自绘通知卡片 ToastWnd / WeChatNotifyWndForPC。
+        const bool isExplicitToast = (wcscmp(cls, L"ToastWnd") == 0 || wcscmp(cls, L"WeChatNotifyWndForPC") == 0);
         const bool visibleNow = (IsWindowVisible(hwnd) != FALSE);
-        const bool isAuxEvenIfVisible = notif_layout::IsInternalTrayOrAuxiliaryWindow(cls, wTitle, true);
-        if (isAuxEvenIfVisible || (!visibleNow && wTitle[0] == L'\0')) {
+        const bool isHiddenChromeShell =
+            !visibleNow && (wcscmp(cls, L"Chrome_WidgetWin_1") == 0 || wcscmp(cls, L"Chrome_WidgetWin_0") == 0);
+        const bool isAuxEvenIfVisible =
+            !isExplicitToast && notif_layout::IsInternalTrayOrAuxiliaryWindow(cls, wTitle, true);
+        if (isAuxEvenIfVisible || isHiddenChromeShell || (!visibleNow && wTitle[0] == L'\0')) {
             return;
         }
     }
@@ -4000,6 +5058,39 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
                 exeLower = AppResolver::NormalizeLower(std::wstring(buf, len));
             }
             CloseHandle(hProc);
+        }
+    }
+    if (notif_layout::IsWeChatProcessPath(exeLower) && GetTickCount64() < m_wechatDetailUntil) return;
+    const bool isQqFamily =
+        (exeLower.find(L"\\qq.exe") != std::wstring::npos || exeLower == L"qq.exe" ||
+         exeLower.find(L"\\tim.exe") != std::wstring::npos || exeLower == L"tim.exe" ||
+         exeLower.find(L"qqnt") != std::wstring::npos);
+
+    // Item 23 核心防线（图9/图10）：
+    // 1) 按住鼠标左键拖动任意其他软件窗口期间，彻底拦截针对 QQ/TIM 派生的重排闪烁与假注意事件；
+    if (!isShake && isQqFamily && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) {
+        return;
+    }
+    // 2) Windows FlashWindowEx 每次闪烁周期都会重复发送 HSHELL_FLASH(0x8006)；对同一闪烁会话闩锁去重，
+    //    直到该窗口进入前台或已读归零前绝不重复累加角标（根治单条消息或拖窗后角标从 1 累加到 8）！
+    if (fromShellFlash && hwnd != nullptr) {
+        const uintptr_t hKey = reinterpret_cast<uintptr_t>(hwnd);
+        if (m_latchedFlashHwnds.count(hKey) > 0) {
+            return;
+        }
+        if (m_latchedFlashHwnds.size() > 128) {
+            m_latchedFlashHwnds.clear();
+        }
+        m_latchedFlashHwnds.insert(hKey);
+    }
+
+    // Item 10C 修复：补齐免打扰/静默时段/黑名单拦截，与 TriggerAttentionForApp 保持一致！
+    if (!exeLower.empty()) {
+        const auto identChk = AppResolver::ResolveConfigTarget(exeLower, L"");
+        const auto silChk = EvaluateCurrentNotifSilence(m_config, identChk.displayName, identChk.canonicalKey,
+                                                        exeLower, m_quietHoursManuallyOverridden);
+        if (silChk.suppressDockAttention) {
+            return;
         }
     }
 
@@ -4045,7 +5136,7 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
             InternalGetWindowText(hwnd, attnTitle, ARRAYSIZE(attnTitle));
             const std::wstring cleanSession = notif_layout::NormalizePreviewBody(attnTitle, true);
             if (!cleanSession.empty() && cleanSession != L"微信" && cleanSession != L"WeChat" &&
-                cleanSession != L"Weixin") {
+                cleanSession != L"Weixin" && cleanSession != L"QQ" && cleanSession != L"TIM") {
                 ptr->lastAttentionSession = cleanSession;
             }
         }
@@ -4053,7 +5144,23 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
         if (nowTick - ptr->nextAttentionBounceTickMs < 2000) continue;
         ptr->nextAttentionBounceTickMs = nowTick;
 
-        ptr->unreadCount = std::clamp(ptr->unreadCount + 1, 1, 99999);
+        if (isQqFamily) {
+            // Item 23：QQ/TIM 在窗口闪烁事件中不盲目 +1 累加，仅提取严格未读数（禁用宽松括号防群人数 (8) 误判）或置首条提醒为 1；
+            // 多条真实新消息的数字累加统一由 WPN Toast (DispatchPendingNotifications) 精确驱动！
+            int strictTitleUnread = 0;
+            if (hwnd && IsWindow(hwnd)) {
+                wchar_t flashTitle[256]{};
+                InternalGetWindowText(hwnd, flashTitle, ARRAYSIZE(flashTitle));
+                strictTitleUnread = notif_layout::ExtractUnreadCountFromText(flashTitle, false);
+            }
+            if (strictTitleUnread > 0) {
+                ptr->unreadCount = std::clamp(std::max(ptr->unreadCount, strictTitleUnread), 1, 99999);
+            } else if (ptr->unreadCount <= 0) {
+                ptr->unreadCount = 1;
+            }
+        } else {
+            ptr->unreadCount = std::clamp(ptr->unreadCount + 1, 1, 99999);
+        }
         ptr->needsAttention = true;
         ptr->badgeOpacity.target = 1.0f;
         UpdateItemUnreadBadgeSurface(*ptr);
@@ -4063,7 +5170,7 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
             ptr->bouncesRemaining = std::max(ptr->bouncesRemaining, 2);
             if (ptr->bounceElapsed < 0.0f) ptr->bounceElapsed = 0.0f;
         }
-        if (m_config.islandWeChatAlert && !sentIslandEvent) {
+        if (m_config.dynamicIslandEnabled && m_config.islandWeChatAlert && !sentIslandEvent) {
             sentIslandEvent = true;
             const std::wstring dispName = ptr->config.name.empty() ? ptr->identity.displayName : ptr->config.name;
             const std::wstring keyId =
@@ -4079,7 +5186,7 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
     }
 
     // 若该通讯软件未固定在 Dock 上（仅驻留在后台托盘），来消息时同样同步点亮灵动岛提醒与旁侧圆形应用图标！
-    if (m_config.islandWeChatAlert && !sentIslandEvent && !exeLower.empty() &&
+    if (m_config.dynamicIslandEnabled && m_config.islandWeChatAlert && !sentIslandEvent && !exeLower.empty() &&
         (isShake || pid == 0 || pid != fgPid)) {
         const auto ident = AppResolver::ResolveConfigTarget(exeLower, L"");
         if (IsMessagingOrMailIdentity(ident)) {
@@ -4115,8 +5222,12 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
                     if (validWindowTarget) InternalGetWindowText(hwnd, wTitle, ARRAYSIZE(wTitle));
 
                     SystemNotificationItem winAlert;
-                    winAlert.id = (nowMs << 12) ^ (key & 0xFFFull);
+                    winAlert.id = NotificationFeed::AllocateLocalId();
                     winAlert.targetHwnd = validWindowTarget ? reinterpret_cast<uintptr_t>(hwnd) : 0;
+                    if (validWindowTarget) {
+                        const auto keyAtCapture = Launcher::CurrentWindowKey(hwnd);
+                        if (keyAtCapture.pid == pid) winAlert.targetProof = keyAtCapture;
+                    }
                     winAlert.exePath = exeLower;
                     FILETIME ft{};
                     GetSystemTimeAsFileTime(&ft);
@@ -4124,6 +5235,7 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
                         static_cast<int64_t>((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
                     if (isWeChatWin) {
                         winAlert.appId = L"wechat";
+                        winAlert.previewUnavailable = true;
                         notif_layout::FormatWeChatWindowNotification(wTitle, isShake, winAlert.appName,
                                                                      winAlert.title, winAlert.body);
                     } else {
@@ -4148,6 +5260,11 @@ void DockWindow::TriggerAttentionForHwndOrPid(HWND hwnd, DWORD pid, bool isShake
     }
 }
 
+namespace {
+bool ShouldBypassGenieMinimize(HWND hwnd, const std::wstring& appKey = L"");
+bool ShouldBypassGenieRestore(HWND hwnd, const std::wstring& appKey = L"");
+}  // namespace
+
 bool DockWindow::IsBackgroundTrayAliveForIdentity(const ResolvedAppIdentity& identity) const {
     auto matchesList = [&](const std::vector<BackgroundTrayApp>& list) {
         for (const auto& bg : list) {
@@ -4158,14 +5275,21 @@ bool DockWindow::IsBackgroundTrayAliveForIdentity(const ResolvedAppIdentity& ide
         return false;
     };
     const auto& mbApps = m_menuBar.BackgroundApps();
-    if (!mbApps.empty()) return matchesList(mbApps);
+    if (!mbApps.empty() && matchesList(mbApps)) return true;
     return matchesList(TrayBridge::GetCachedBackgroundApps());
 }
 
 bool DockWindow::TryWakeBackgroundTrayApp(const ItemEntry& item) {
+    // 飞书 / 豆包 / 豆包工作等 Chromium/Electron 单实例应用不走托盘消息轰炸与隐藏壳窗强显，
+    // 返回 false 交由 Launcher::Launch 通过原生单实例引导器干净恢复，彻底杜绝打开卡死！
+    if (tray_wake::IsElectronSingleInstanceRelaunchPreferred(item.identity.exeNameLower,
+                                                             item.identity.canonicalKey)) {
+        return false;
+    }
+    const auto identity = item.identity;
     auto tryWakeFrom = [&](const std::vector<BackgroundTrayApp>& list) {
         for (const auto& bg : list) {
-            if (AppResolver::MatchesTrayApp(item.identity, bg.exePath, bg.name, bg.pinKey)) {
+            if (AppResolver::MatchesTrayApp(identity, bg.exePath, bg.name, bg.pinKey)) {
                 if (TrayBridge::ActivateOrLaunchBackgroundApp(bg)) {
                     return true;
                 }
@@ -4173,7 +5297,7 @@ bool DockWindow::TryWakeBackgroundTrayApp(const ItemEntry& item) {
         }
         return false;
     };
-    const auto& mbApps = m_menuBar.BackgroundApps();
+    const auto mbApps = m_menuBar.BackgroundApps();
     if (!mbApps.empty() && tryWakeFrom(mbApps)) return true;
     // 严禁在 UI 主线程同步调用 TrayBridge::EnumerateBackgroundApps()（跨进程 UIA 扫描会导致 1~2 秒卡死）！
     // 仅查询零阻塞内存缓存；未命中则交由后续 Launcher::Launch 异步通道处理。
@@ -4187,16 +5311,35 @@ void DockWindow::DispatchPendingNotifications() {
     int dispatched = 0;
     while (dispatched < 3 && m_notificationFeed.PopNewBanner(banner)) {
         ++dispatched;
-        const auto sil = EvaluateCurrentNotifSilence(m_config, banner.appName, banner.appId, banner.exePath);
+        const auto sil = EvaluateCurrentNotifSilence(m_config, banner.appName, banner.appId, banner.exePath,
+                                                     m_quietHoursManuallyOverridden);
         if (sil.suppressBanner) {
             m_menuBar.RefreshStatus();
             continue;
         }
+        const bool wechat = banner.appName == L"微信" || AppResolver::CanonicalAppKey(banner.appId) == L"wechat";
+        if (wechat) {
+            const auto now = GetTickCount64();
+            const bool generic = message_preview::IsFallback(banner.body);
+            banner.previewUnavailable = generic;
+            if (banner.appId.empty()) banner.appId = L"wechat";
+            if (now < m_wechatDetailUntil && (generic ||
+                (banner.title == m_lastWeChatTitle && banner.body == m_lastWeChatBody))) continue;
+            if (!generic) {
+                m_wechatDetailUntil = now + 4800;
+                m_lastWeChatTitle = banner.title;
+                m_lastWeChatBody = banner.body;
+            }
+        }
+        if (banner.fromPopup && !sil.suppressListAndHistory) m_notificationFeed.RecordHistoryItem(banner);
         const int hint = std::max(notif_layout::ExtractUnreadCountFromText(banner.title, false),
                                   notif_layout::ExtractUnreadCountFromText(banner.body, false));
         const std::wstring sessionHint = notif_layout::ExtractWeChatSessionHint(banner.title);
-        TriggerAttentionForApp(banner.appName, banner.appId, hint,
-                               reinterpret_cast<HWND>(banner.targetHwnd), sessionHint);
+        const auto& sourceId = banner.appId.empty() && notification_activation::IsExecutable(banner.exePath)
+                                   ? banner.exePath : banner.appId;
+        TriggerAttentionForApp(banner.appName, sourceId, hint,
+                               reinterpret_cast<HWND>(banner.targetHwnd), sessionHint,
+                               banner.title, banner.body);
         if (m_config.showNotificationBanners) {
             m_notificationCenter.ShowBanner(banner, m_monitor, m_dpiScale, m_theme);
         }
@@ -4205,7 +5348,13 @@ void DockWindow::DispatchPendingNotifications() {
 }
 
 void DockWindow::PollBackgroundFeeds() {
+    m_settings.PollInstallerStatus();
     ++m_bgPollTick;
+    if (m_bgPollTick % 20 == 0) {
+        m_recycleBin.RetryUnavailable();
+        m_shellMaintenancePending = true;
+        Wake();
+    }
     const bool genieActive = m_genie.IsAnimating();
     const bool pauseDistractions = m_gameModeActive || m_fullscreenActive;
 
@@ -4219,8 +5368,8 @@ void DockWindow::PollBackgroundFeeds() {
             SystemNotificationItem upg;
             upg.appName = L"MacDock";
             upg.launchUri = L"macdock://settings";
-            upg.title = L"已无缝升级至最新 MacDock";
-            upg.body = L"点击此通知即可打开 MacDock 偏好设置查看新特性。";
+            upg.title = std::wstring(L"MacDock 已更新至 ") + kMacDockVersionStr;
+            upg.body = L"点此通知打开偏好设置，查看本次更新。";
             m_notificationFeed.RecordHistoryItem(upg);
             m_notificationCenter.ShowBanner(upg, m_monitor, m_dpiScale, m_theme);
         }
@@ -4261,15 +5410,39 @@ void DockWindow::PollBackgroundFeeds() {
         }
     }
     if (m_bgPollTick % 20 == 0) {
-        const auto sil = EvaluateCurrentNotifSilence(m_config, L"");
+        const auto rawSil = EvaluateCurrentNotifSilence(m_config, L"", L"", L"", false);
+        if (!rawSil.quietHoursActive && m_quietHoursManuallyOverridden) {
+            m_quietHoursManuallyOverridden = false;
+        }
+        const auto sil = EvaluateCurrentNotifSilence(m_config, L"", L"", L"", m_quietHoursManuallyOverridden);
         m_notificationCenter.SetSilenceState(m_config.notificationDndEnabled, sil.quietHoursActive);
     }
 
-    // 2. 媒体与低延迟同步歌词（每 260ms 刷新）；通讯软件新消息音频脉冲已下沉至独立 120ms MTA 线程（UI 主线程 0ms 开销，且不漏检短促提示音！）
-    if (m_config.showDockMusic && !pauseDistractions && !genieActive) {
+    // 2. 媒体与低延迟同步歌词（每 260ms 刷新）；同时通过命名管道将最新媒体快照单真源推送给独立灵动岛，消灭双进程重复轮询 SMTC！
+    const bool islandPipeConnected = island_ipc::HostPipeServer::Instance().IsClientConnected();
+    if ((m_config.showDockMusic || islandPipeConnected) && !pauseDistractions && !genieActive) {
         m_mediaSession.RequestRefresh();
-        if (!dockAnimBusy) {
+        if (m_config.showDockMusic && !dockAnimBusy) {
             RefreshMusicSlotIfChanged();
+        }
+        if (islandPipeConnected) {
+            const MediaSnapshot ms = m_mediaSession.Snapshot();
+            const ULONGLONG nowPipeMs = GetTickCount64();
+            const std::wstring sig =
+                (ms.hasSession ? L"1|" : L"0|") + std::wstring(ms.playing ? L"1|" : L"0|") + ms.title + L"|" +
+                ms.artist + L"|" + ms.sourceApp + L"|" + ms.currentLyric + L"|" + ms.nextLyric + L"|" +
+                std::to_wstring(static_cast<int>(ms.positionSec)) + L"|" +
+                std::to_wstring(static_cast<int>(ms.durationSec)) + L"|" +
+                std::to_wstring(ms.artRevision);
+            if (sig != m_lastPipeMediaSig || (ms.playing && nowPipeMs - m_lastPipeMediaPushMs >= 1000)) {
+                m_lastPipeMediaSig = sig;
+                m_lastPipeMediaPushMs = nowPipeMs;
+                island_ipc::HostPipeServer::Instance().EnqueueFrame(
+                    island_ipc::BuildMediaFrame(ms.hasSession, ms.playing, ms.title, ms.artist, ms.sourceApp,
+                                                ms.positionSec, ms.durationSec, ms.currentLyric, ms.nextLyric,
+                                                ms.hasSyncedLyrics, ms.artRevision),
+                    /*coalesceMedia=*/true);
+            }
         }
     }
 
@@ -4307,17 +5480,26 @@ void DockWindow::PollBackgroundFeeds() {
                 continue;
             }
             if (alert.kind == IslandHubAlert::Kind::WeChatMessage) {
-                TriggerAttentionForApp(L"微信", L"wechat", hubSnap.wechatUnreadHint);
+                if (alert.popup && m_notificationFeed.QueueWeChatPopup(alert.popup, alert.popupPid)) continue;
+                if (alert.popup || GetTickCount64() < m_wechatDetailUntil) continue;
+                TriggerAttentionForApp(L"微信", L"wechat", hubSnap.wechatUnreadHint, nullptr, L"",
+                                       alert.title, alert.body);
             } else if (alert.kind == IslandHubAlert::Kind::NewEmail) {
-                TriggerAttentionForApp(L"邮件", L"mail", hubSnap.unreadEmails);
+                TriggerAttentionForApp(L"邮件", L"mail", hubSnap.unreadEmails, nullptr, L"",
+                                       alert.title, alert.body);
             }
             SystemNotificationItem hubNotif;
             hubNotif.appName = (alert.kind == IslandHubAlert::Kind::WeChatMessage)
                                    ? L"微信"
                                    : ((alert.kind == IslandHubAlert::Kind::NewEmail) ? L"新邮件提醒" : L"MacDock 提醒");
+            if (alert.kind == IslandHubAlert::Kind::WeChatMessage) {
+                hubNotif.appId = L"wechat";
+                hubNotif.previewUnavailable = true;
+            }
             hubNotif.title = alert.title;
             hubNotif.body = alert.body;
-            const auto hubSil = EvaluateCurrentNotifSilence(m_config, hubNotif.appName);
+            const auto hubSil = EvaluateCurrentNotifSilence(m_config, hubNotif.appName, L"", L"",
+                                                            m_quietHoursManuallyOverridden);
             if (!hubSil.suppressListAndHistory) {
                 m_notificationFeed.RecordHistoryItem(hubNotif);
             }
@@ -4343,11 +5525,7 @@ void DockWindow::PollBackgroundFeeds() {
         if (m_lastMonitorTopologySig == 0) {
             m_lastMonitorTopologySig = topoSig;
         } else if (topoSig != m_lastMonitorTopologySig) {
-            m_lastMonitorTopologySig = topoSig;
-            UpdateMonitorMetrics(m_monitor);
-            SyncMultiMonitorTopology();
-            CheckOcclusion();
-            Wake();
+            RefreshDisplayTopology();
         }
     }
 
@@ -4361,7 +5539,7 @@ void DockWindow::PollBackgroundFeeds() {
             if (m_wallpaperMgr.TickRotation(newWpIdx) && newWpIdx >= 0) {
                 m_config.wallpaperIndex = newWpIdx;
                 m_config.fixedWallpaperPath = m_wallpaperMgr.CurrentWallpaperPath();
-                SaveConfigSync(m_config);
+                EnqueueConfigSave(m_config);
                 if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
             }
         }
@@ -4371,7 +5549,9 @@ void DockWindow::PollBackgroundFeeds() {
     if (m_config.enableMinimizeAnim && !genieActive && !stageFlying && !pauseDistractions &&
         !dockHoverOrAnimBusy && !m_launchpad.IsVisible() && (m_bgPollTick % 12 == 0)) {
         if (HWND fg = m_windowTracker.ForegroundWindow()) {
-            m_genie.CacheWindowSnapshot(fg);
+            if (!(ShouldBypassGenieMinimize(fg) && ShouldBypassGenieRestore(fg))) {
+                m_genie.CacheWindowSnapshot(fg);
+            }
         }
     }
 
@@ -4388,30 +5568,233 @@ void DockWindow::PollBackgroundFeeds() {
         }
     }
     if (m_bgPollTick % 18 == 0) {
-        const bool islandAlive = m_islandProcess.IsRunning();
-        const bool aliveChanged = (islandAlive != m_lastIslandAlive);
-        if (!m_config.dynamicIslandEnabled && islandAlive) {
-            // 用户从 Dock 图标启动了独立灵动岛，同步开启主程序状态
-            m_config.dynamicIslandEnabled = true;
-            SaveConfigSync(m_config);
-            ApplySuiteModules(kSuiteMenuBar);
-            if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
-        } else if (m_config.dynamicIslandEnabled && m_lastIslandAlive && !islandAlive) {
-            // 用户在独立灵动岛右键菜单中主动点击了「关闭灵动岛」退出子进程，同步主程序开关状态
-            m_config.dynamicIslandEnabled = false;
-            SaveConfigSync(m_config);
-            ApplySuiteModules(kSuiteMenuBar);
-            if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
-        } else if (aliveChanged) {
-            ApplySuiteModules(kSuiteMenuBar);
+        // A stop/restart in flight is not a user-requested shutdown inside the companion.
+        if (!m_islandProcess.IsTransitioning()) {
+            const bool islandAlive = m_islandProcess.IsRunning();
+            const bool aliveChanged = (islandAlive != m_lastIslandAlive);
+            if (!m_config.dynamicIslandEnabled && islandAlive) {
+                // 用户从 Dock 图标启动了独立灵动岛，同步开启主程序状态
+                m_config.dynamicIslandEnabled = true;
+                SaveConfigSync(m_config);
+                ApplySuiteModules(kSuiteMenuBar);
+                if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
+            } else if (m_config.dynamicIslandEnabled && m_lastIslandAlive && !islandAlive) {
+                // 用户在独立灵动岛右键菜单中主动点击了「关闭灵动岛」退出子进程，同步主程序开关状态
+                m_config.dynamicIslandEnabled = false;
+                SaveConfigSync(m_config);
+                ApplySuiteModules(kSuiteMenuBar);
+                if (m_settings.IsVisible()) m_settings.SyncConfig(m_config);
+            } else if (aliveChanged) {
+                ApplySuiteModules(kSuiteMenuBar);
+            }
+            m_lastIslandAlive = islandAlive;
         }
-        m_lastIslandAlive = islandAlive;
         m_notificationFeed.RequestRefresh();
     }
     DispatchPendingNotifications();
 }
 
+bool DockWindow::ReadDockButton(int vk) const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    if (m_internalProbe) return vk == VK_LBUTTON && m_probeButtonDown;
+#endif
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+bool DockWindow::ReadPrimaryButton() const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    if (m_internalProbe) return m_probeButtonDown;
+#endif
+    return ReadDockButton(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON);
+}
+
+bool DockWindow::ReadDockCursor(POINT& cursor) const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    if (m_internalProbe) {
+        cursor = m_probeCursor;
+        return true;
+    }
+#endif
+    return GetCursorPos(&cursor) != FALSE;
+}
+
+bool DockWindow::CanWakeDockAtEdge() const {
+    return m_occludedHide && !m_revealState.revealActive && !m_gameModeActive &&
+           !m_screenshotPassThroughActive && !m_taskbar.IsSystemTaskbarTemporaryVisible() &&
+           !m_sessionLocked && !m_systemSleeping && m_displayAvailable && !m_updatingMonitor && !m_changingDisplays;
+}
+
+void DockWindow::WakeDockAtEdge(const POINT* queuedOrigin) {
+    if (!CanWakeDockAtEdge()) return;
+    const dock_hide_logic::DockScreenMetrics sm{
+        DockLayout::ParseOrientation(m_config.dockPosition), m_dpiScale,
+        m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx,
+        m_windowLeftPx, m_windowTopPx};
+    // An edge guard belongs to Explorer, not necessarily this Dock's monitor.
+    // Recheck both endpoints: the cursor can move while the event is queued.
+    POINT live{};
+    if ((queuedOrigin && !dock_hide_logic::IsPointAtDockWakeEdge(*queuedOrigin, sm)) ||
+        !ReadDockCursor(live) || !dock_hide_logic::IsPointAtDockWakeEdge(live, sm)) {
+        return;
+    }
+    m_pointerDipX = static_cast<float>(live.x - m_windowLeftPx) / m_dpiScale;
+    m_pointerDipY = static_cast<float>(live.y - m_windowTopPx) / m_dpiScale;
+    m_pointerInside = true;
+    if (m_revealState.revealPending) return;
+    m_revealState.revealPending = true;
+    // SyncInputWindowBounds restores a retracted fullscreen input on demand.
+    // Do not reorder all topmost windows on every posted hover or timer tick.
+    m_dockForceLayoutPass = true;
+    Wake();
+}
+
+void DockWindow::SetEdgePolling(bool enabled) {
+    if (enabled == m_edgePollArmed) return;
+    if (enabled) {
+        // Repeated SetTimer on this id resets its deadline and can starve a
+        // legitimate edge wake during a stream of occlusion notifications.
+        m_edgePollArmed = m_renderHwnd && SetTimer(m_renderHwnd, kTimerEdgeReveal, 60, nullptr) != 0;
+    } else {
+        if (m_renderHwnd) KillTimer(m_renderHwnd, kTimerEdgeReveal);
+        m_edgePollArmed = false;
+    }
+}
+
+void DockWindow::RefreshEdgePolling() {
+    const bool available = m_shellCallbacksReady && !m_sessionLocked && !m_systemSleeping &&
+        !m_taskbar.IsSystemTaskbarTemporaryVisible();
+    SetEdgePolling(available && (CanWakeDockAtEdge() ||
+        std::any_of(m_secondaryDocks.begin(), m_secondaryDocks.end(),
+                    [](const auto& sd) { return sd && sd->NeedsEdgePoll(); })));
+}
+
+bool DockWindow::InputSuppressed() const {
+    return m_gameModeActive || m_screenshotPassThroughActive || m_sessionLocked || m_systemSleeping ||
+           !m_displayAvailable || m_updatingMonitor || m_changingDisplays;
+}
+
+bool DockWindow::HotkeyInputSuppressed() const {
+    return m_hotkeyTransitionDepth != 0 || InputSuppressed();
+}
+
+void DockWindow::EndHotkeyTransition() {
+    // The exit boundary matters: key messages posted while the UI was still
+    // restoring its state must not become eligible once the guard drops.
+    m_hotkeyTransitionTick = GetTickCount64();
+    m_hotkeys.CancelQueuedWinDigitRequests();
+    --m_hotkeyTransitionDepth;
+}
+
+bool DockWindow::CanDeliverQueuedHotkey(HWND hwnd, DWORD queuedAt) const {
+    if (hwnd != m_renderHwnd || !m_shellCallbacksReady || HotkeyInputSuppressed()) return false;
+    if (!m_hotkeyTransitionTick) return true;
+    const uint64_t now = GetTickCount64();
+    const DWORD queuedAge = static_cast<DWORD>(now) - queuedAt;
+    // Message time is a DWORD uptime clock. Compare bounded ages across wrap,
+    // and cancel equal-tick messages when their order cannot be proven.
+    return now >= *m_hotkeyTransitionTick && queuedAge < 0x80000000u &&
+           static_cast<uint64_t>(queuedAge) < now - *m_hotkeyTransitionTick;
+}
+
+void DockWindow::ResetInteractionAfterTransition(bool preserveOtherPreview) {
+    const HotkeyTransitionScope shortcuts{*this};
+    ++m_inputEpoch;
+    m_sizeDrag.reset();
+    m_dividerTap=0;
+    m_inputSurface.passive = {};
+    m_hotkeyTransitionTick = GetTickCount64();
+    m_hotkeys.CancelQueuedWinDigitRequests();
+    m_stageSwitcher.Cancel();
+    if (m_dropTarget) m_dropTarget->CancelDragSession();
+    SetEdgePolling(false);
+    for (auto& sd : m_secondaryDocks) {
+        if (sd) sd->ResetInteractionAfterTransition(m_sessionLocked || m_systemSleeping);
+    }
+    if (m_dragPhase == DragPhase::Active || m_draggedItem) CancelDrag();
+    if (m_extDropActive) HandleExternalDragLeave();
+    m_dragPhase = DragPhase::None;
+    m_pressedIndex = -1;
+    m_pressedId = 0;
+    m_middlePressedId = 0;
+    m_rightPressedId = 0;
+    m_rightPressedBlank = false;
+    if (m_inputHwnd && GetCapture() == m_inputHwnd) {
+        m_releasingCapture = true;
+        ReleaseCapture();
+        m_releasingCapture = false;
+    }
+    m_pointerInside = false;
+    m_trackingLeave = false;
+    m_revealState = {};
+    m_lastInputRectPx = {};
+    m_dockForceLayoutPass = true;
+    if (!preserveOtherPreview) DismissPreview(false);
+    m_tooltip.HideImmediately();
+}
+
+// The 220 ms occlusion patrol is slower than edge polling but can be
+// faster than the user's requested reveal delay. A stationary edge outside
+// the plate is a valid pending contact, not a missing mouse-leave event.
+bool DockWindow::ApplyDockHideState(bool wantHide, bool effectiveFullscreen, const RECT& dockVisualRect) {
+    const auto liveContact = [&](POINT cursor) {
+        if ((!m_revealState.revealPending && !m_revealState.revealActive) || InputSuppressed() ||
+            m_taskbar.IsSystemTaskbarTemporaryVisible()) return false;
+        const dock_hide_logic::DockScreenMetrics sm{
+            DockLayout::ParseOrientation(m_config.dockPosition), m_dpiScale,
+            m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx,
+            m_windowLeftPx, m_windowTopPx};
+        return dock_hide_logic::IsPointAtDockWakeEdge(cursor, sm);
+    };
+    if (wantHide != m_occludedHide || effectiveFullscreen != m_fullscreenActive) {
+        m_occludedHide = wantHide;
+        m_fullscreenActive = effectiveFullscreen;
+        if (!wantHide) {
+            m_revealState = {};
+            m_dockForceLayoutPass = true;
+            // Never expose the transparent visual host before its input.
+            if (!effectiveFullscreen && m_renderHwnd && !m_layout.items.empty()) SyncInputWindowBounds(m_layout);
+        } else if (m_dragPhase != DragPhase::Active && !m_extDropActive && m_pressedIndex < 0) {
+            POINT cursor{};
+            const bool present = ReadDockCursor(cursor);
+            if (!present || !liveContact(cursor)) {
+                m_revealState = {};
+                if (present && !PtInRect(&dockVisualRect, cursor)) {
+                    m_pointerInside = false;
+                    m_trackingLeave = false;
+                }
+            }
+            m_dockForceLayoutPass = true;
+        }
+        return true;
+    }
+    if (wantHide && m_pointerInside && m_dragPhase != DragPhase::Active && !m_extDropActive &&
+        m_pressedIndex < 0 && !m_contextMenu.IsVisibleFor(ContextMenuSource::Dock) &&
+        !m_preview.IsVisible() && !m_musicPopup.IsVisible() && !m_trayPopup.IsDockAnchored() &&
+        !m_stackPopup.IsVisible()) {
+        POINT cursor{};
+        if (ReadDockCursor(cursor) && !PtInRect(&dockVisualRect, cursor) && !liveContact(cursor)) {
+            m_pointerInside = false;
+            m_trackingLeave = false;
+            Wake();
+        }
+    }
+    return false;
+}
+
 void DockWindow::CheckOcclusion() {
+    // Appbar and focus callbacks may synchronously redispatch window messages.
+    // The outer pass reads the live state; the regular timer covers later changes.
+    if (m_checkingOcclusion || m_syncingTopology || m_routingScreenshots || m_recoveringDevice || m_changingDisplays ||
+        m_closingDisplays || m_displayRefreshPending || m_sessionLocked || m_systemSleeping ||
+        !m_displayAvailable || m_updatingMonitor) return;
+    m_checkingOcclusion = true;
+    struct ResetCheck { bool& flag; ~ResetCheck() { flag = false; } } reset{m_checkingOcclusion};
+    // Hold the active child across callbacks. Session teardown can clear the
+    // owning vectors immediately; a hotplug must cancel this stale pass too.
+    const auto current = [this] {
+        return !m_closingDisplays && m_displayAvailable && !m_displayRefreshPending &&
+               !m_sessionLocked && !m_systemSleeping;
+    };
     const int plateThick =
         static_cast<int>(std::ceil((m_config.iconSize + m_config.paddingY * 2.0f) * m_dpiScale));
     const int margin = static_cast<int>(std::ceil(m_config.bottomMargin * m_dpiScale));
@@ -4475,6 +5858,10 @@ void DockWindow::CheckOcclusion() {
                     std::min<LONG>(m_monitorBottomPx, b + sidePadPx)};
     }
 
+    const HWND captureCandidate = workarea_logic::FindActiveScreenshotOverlayWindow();
+    const bool tempTaskbarVis = m_taskbar.IsSystemTaskbarTemporaryVisible();
+    if (SyncScreenshotPassThrough(captureCandidate, tempTaskbarVis, true)) return;
+
     const bool effDockHideMax = dock_hide_logic::EffectiveDockHideOnMaximized(
         m_config.hideOnMaximized, m_config.dockHideOnMaximized);
     const bool effMenuReserveTop = dock_hide_logic::EffectiveMenuBarReserveOnMaximized(
@@ -4487,8 +5874,16 @@ void DockWindow::CheckOcclusion() {
     const bool effectiveFullscreen = st.fullscreen || wantGameMode;
 
     if (wantGameMode != m_gameModeActive) {
+        const HotkeyTransitionScope shortcuts{*this};
         m_gameModeActive = wantGameMode;
+        PauseAudioPulseIfNeeded();
+        ResetInteractionAfterTransition();
         perf_state::SetFullscreenOrGameActive(m_gameModeActive || m_fullscreenActive);
+        if (m_lastPipeGameMode != m_gameModeActive) {
+            m_lastPipeGameMode = m_gameModeActive;
+            island_ipc::HostPipeServer::Instance().EnqueueFrame(
+                island_ipc::BuildGameModeFrame(m_gameModeActive));
+        }
         m_hotkeys.SetGameModeSuspended(m_gameModeActive);
         m_doubleCtrl.SetGameModeSuspended(m_gameModeActive);
         const bool menuOccupyingTop = m_config.menuBarEnabled && !m_config.menuBarAutoHide &&
@@ -4499,7 +5894,7 @@ void DockWindow::CheckOcclusion() {
             m_notificationFeed.ConfigureNativeToastSuppression(
                 m_config.suppressNativeToast, m_renderHwnd, kToastInterceptedMessage, false,
                 menuOccupyingTop, kAttentionPopupMessage, kWindowShakeAlertMessage);
-            m_notificationCenter.HideBannerImmediate();
+            m_notificationCenter.ClearPendingBanners();
             m_snapPopup.Hide();
             m_quickSearch.Hide();
             m_revealState = {};
@@ -4513,12 +5908,17 @@ void DockWindow::CheckOcclusion() {
                 kWindowShakeAlertMessage);
         }
     }
+    if (effectiveFullscreen && !m_fullscreenActive) {
+        m_notificationCenter.ClearPendingBanners();
+    }
+
+    // Follow the Dock monitor even when it is not Explorer's primary monitor.
+    const HWND monitorTray = dock_display::TrayOnDockMonitor(m_monitor);
 
     // Item 4：仅在全屏游戏模式下禁用底边触边唤出；普通全屏应用（浏览器 F11 / 全屏办公 / 播放器）允许触边滑出 Dock 切换应用或退出全屏！
     const bool suppressDockEdgeInput = m_gameModeActive;
     const bool hideInputWhileFullRetracted =
-        m_config.hideOnFullscreen && effectiveFullscreen && !m_revealState.revealActive &&
-        !m_revealState.revealPending && (m_hideProgress.value > 0.72f);
+        m_config.hideOnFullscreen && effectiveFullscreen && m_inputSurface.shape.collapsed;
     if (suppressDockEdgeInput || hideInputWhileFullRetracted) {
         if (suppressDockEdgeInput) {
             m_revealState = {};
@@ -4528,58 +5928,41 @@ void DockWindow::CheckOcclusion() {
             ShowWindow(m_inputHwnd, SW_HIDE);
         }
     } else if (m_inputHwnd) {
-        if (!IsWindowVisible(m_inputHwnd)) {
-            if (m_renderHwnd) {
-                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            m_lastInputRectPx = {};
+        const RECT render{m_windowLeftPx, m_windowTopPx, m_windowLeftPx + m_windowWidthPx, m_windowTopPx + m_windowHeightPx};
+        if (!m_inputSurface.Healthy(m_inputHwnd, m_lastInputRectPx, m_screenshotPassThroughActive || m_inputSurface.shape.collapsed) ||
+            !dock_display::MatchesPlacement(m_renderHwnd, render)) {
+            // Let layout seat the input window and show it in the same move.
             m_dockForceLayoutPass = true;
             m_taskbar.RefreshEdgeGuardOrder();
             Wake();
-        } else if (effectiveFullscreen && m_revealState.revealActive) {
-            // 普通全屏应用内滑出 Dock 时，主动确保渲染窗与输入窗压在 WS_EX_TOPMOST 全屏窗之上
-            if (m_renderHwnd) {
-                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-            }
-            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        } else if (m_occludedHide && !m_revealState.revealActive) {
-            // 确保隐藏态底边输入条永远压在 Edge 最大化窗口与 m_guardHwnd 之上！
-            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-            m_taskbar.RefreshEdgeGuardOrder();
-        } else if (!m_occludedHide && !effectiveFullscreen && !m_contextMenu.IsVisible() &&
-                   !m_preview.IsVisible() && !m_musicPopup.IsVisible() && !m_trayPopup.IsVisible() &&
-                   !m_stackPopup.IsVisible()) {
-            // 问题 1 修复：关闭自动隐藏且放大倍率=1.00 时，若外层其他置顶窗或 m_guardHwnd 压到 m_inputHwnd 上方，
-            // 仅在检测到 Z 序被抢占时轻量化抬回 HWND_TOPMOST（零无谓闪烁），保证 Dock 任何时刻点击 100% 即刻命中！
-            HWND prevWnd = GetWindow(m_inputHwnd, GW_HWNDPREV);
-            if (prevWnd) {
-                DWORD prevPid = 0;
-                GetWindowThreadProcessId(prevWnd, &prevPid);
-                wchar_t prevCls[64]{};
-                GetClassNameW(prevWnd, prevCls, ARRAYSIZE(prevCls));
-                const bool prevIsGuard = (wcscmp(prevCls, L"MacDockTaskbarEdgeGuard") == 0);
-                if (prevIsGuard || prevPid != GetCurrentProcessId()) {
-                    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-                    m_taskbar.RefreshEdgeGuardOrder();
-                }
-            }
+        } else if (tempTaskbarVis) {
+            dock_display::RepairDockLayer(m_renderHwnd, monitorTray, true);
+            dock_display::RepairDockLayer(m_inputHwnd, monitorTray, true);
+            SyncInputWindowBounds(m_layout);
+        } else if (!m_contextMenu.IsVisible() && !m_preview.IsVisible() && !m_musicPopup.IsVisible() &&
+                   !m_trayPopup.IsVisible() && !m_stackPopup.IsVisible()) {
+            // Repair an actual inversion against this monitor's taskbar only.
+            // A different topmost utility is not a reason to race Z order.
+            dock_display::RepairDockLayer(m_renderHwnd, monitorTray, false);
+            dock_display::RepairDockLayer(m_inputHwnd, monitorTray, false);
+            if (!dock_display::PairedZ(m_inputHwnd, m_renderHwnd)) SyncInputWindowBounds(m_layout);
         }
     }
 
-    // 退出全屏顺序修复：先恢复顶部菜单栏 AppBar 再恢复底部 TaskbarController，避免二者互抢工作区导致顶部预留丢失！
+    const bool wasFullscreenBefore = m_fullscreenActive.load(std::memory_order_acquire);
     if (effectiveFullscreen) {
         m_taskbar.SetFullscreenPaused(true);
         m_menuBar.SetFullscreenHidden(true);
     } else {
         m_menuBar.SetFullscreenHidden(false);
         m_taskbar.SetFullscreenPaused(false);
+        if (wasFullscreenBefore) {
+            m_workAreaRepairRetries = 0;
+            ApplyTaskbarMode();
+            if (m_renderHwnd) {
+                SetTimer(m_renderHwnd, kTimerRefitWorkArea, 420, nullptr);
+            }
+        }
     }
     // 当开启「预留顶栏工作区」或「窗口最大化时仅隐藏 Dock（保留菜单栏）」时，顶栏绝不因窗口最大化而隐藏；
     // 若有刚最大化的窗口尚未对齐顶栏下沿，立即自适应重对齐工作区，彻底杜绝遮挡右上角最小化/最大化/关闭按钮！
@@ -4592,21 +5975,38 @@ void DockWindow::CheckOcclusion() {
 
     if (!effectiveFullscreen && m_config.menuBarEnabled && !m_menuBar.EffectiveAutoHide()) {
         m_menuBar.EnsureTopmostAboveNormalWindows();
-        if (keepMenuOnMax && (m_bgPollTick % 6 == 0) && m_monitor) {
+        if (effMenuReserveTop && (m_bgPollTick % 6 == 0) && m_monitor) {
             MONITORINFO miChk{sizeof(miChk)};
             if (GetMonitorInfoW(m_monitor, &miChk)) {
-                if (miChk.rcWork.top < miChk.rcMonitor.top + m_menuBar.HeightPx() - 1) {
-                    ApplyTaskbarMode();
-                } else if (st.topBarOverlapped) {
-                    TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+                const UINT mbEdge = m_menuBar.Edge();
+                const int mbThick = m_menuBar.ThicknessPx();
+                const bool menuWorkLost =
+                    (mbEdge == ABE_TOP && miChk.rcWork.top < miChk.rcMonitor.top + mbThick - 1) ||
+                    (mbEdge == ABE_LEFT && miChk.rcWork.left < miChk.rcMonitor.left + mbThick - 1) ||
+                    (mbEdge == ABE_RIGHT && miChk.rcWork.right > miChk.rcMonitor.right - mbThick + 1);
+                if (menuWorkLost) {
+                    // Item 19 & BUG-1：限制单次拓扑/配置周期内连续工作区修复重试上限（<=3 次），
+                    // 修复时必须先调 m_menuBar.EnsureWorkAreaReserved() 补注册顶栏 AppBar，再调 ApplyTaskbarMode()！
+                    if (m_workAreaRepairRetries < 3) {
+                        ++m_workAreaRepairRetries;
+                        m_menuBar.EnsureWorkAreaReserved();
+                        ApplyTaskbarMode();
+                    }
+                } else {
+                    m_workAreaRepairRetries = 0;
+                    if (st.topBarOverlapped) {
+                        TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+                    }
                 }
             }
         }
     }
 
     // 副屏菜单栏各自独立检测该屏幕全屏与最大化状态，副屏全屏/最大化时仅隐藏该副屏顶栏，绝不影响主屏办公！
-    for (auto& sb : m_secondaryMenuBars) {
-        if (!sb || !sb->IsEnabled()) continue;
+    if (!current()) return;
+    for (size_t i = 0; i < m_secondaryMenuBars.size(); ++i) {
+        const auto sb = m_secondaryMenuBars[i];
+        if (!sb || !sb->IsEnabled() || sb->TemporaryInputPassThrough()) continue;
         HMONITOR smon = sb->Monitor();
         if (!smon && sb->Hwnd()) smon = MonitorFromWindow(sb->Hwnd(), MONITOR_DEFAULTTONULL);
         const int secTopBarPx = (sb->Position() == L"top") ? sb->HeightPx() : 0;
@@ -4616,61 +6016,61 @@ void DockWindow::CheckOcclusion() {
                  : OcclusionState{};
         const bool secFull = secSt.fullscreen || (m_config.gameModeAutoDetect && secSt.gameMode);
         sb->SetFullscreenHidden(secFull);
+        if (!current()) return;
         const bool secKeepMenuOnMax = effMenuReserveTop && (sb->Position() == L"top");
         sb->SetMaximizedAutoHide(dock_hide_logic::ShouldAutoHideMenuBarForState(
             false, m_config.hideOnMaximized, secSt.hasMaximized,
             (sb->Position() == L"top" && secSt.topBarOverlapped), secKeepMenuOnMax));
+        if (!current()) return;
         if (!secFull && !sb->EffectiveAutoHide()) {
             sb->EnsureTopmostAboveNormalWindows();
-            if (secKeepMenuOnMax && secSt.topBarOverlapped && (m_bgPollTick % 6 == 0) && smon) {
-                TaskbarController::RefitMaximizedWindowsToWorkArea(smon);
+            if (!current()) return;
+            if (effMenuReserveTop && (m_bgPollTick % 6 == 0) && smon) {
+                MONITORINFO miSec{sizeof(miSec)};
+                if (GetMonitorInfoW(smon, &miSec)) {
+                    const UINT secEdge = sb->Edge();
+                    const int secThick = sb->ThicknessPx();
+                    const bool secWorkLost =
+                        (secEdge == ABE_TOP && miSec.rcWork.top < miSec.rcMonitor.top + secThick - 1) ||
+                        (secEdge == ABE_LEFT && miSec.rcWork.left < miSec.rcMonitor.left + secThick - 1) ||
+                        (secEdge == ABE_RIGHT && miSec.rcWork.right > miSec.rcMonitor.right - secThick + 1);
+                    int& secRetries = m_secondaryWorkAreaRepairRetries[smon];
+                    if (secWorkLost) {
+                        if (secRetries < 3) {
+                            ++secRetries;
+                            sb->EnsureWorkAreaReserved();
+                            if (!current()) return;
+                        }
+                    } else {
+                        secRetries = 0;
+                        if (secKeepMenuOnMax && secSt.topBarOverlapped) {
+                            TaskbarController::RefitMaximizedWindowsToWorkArea(smon);
+                            if (!current()) return;
+                        }
+                    }
+                }
             }
         }
     }
 
-    for (auto& sd : m_secondaryDocks) {
-        if (sd) sd->CheckOcclusion(m_config.gameModeAutoDetect);
+    for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
+        const auto sd = m_secondaryDocks[i];
+        if (sd) sd->CheckOcclusion(m_gameModeActive, tempTaskbarVis,
+                                   workarea_logic::ScreenshotOverlayForMonitor(captureCandidate, sd->Monitor()));
+        if (!current()) return;
     }
 
     const bool wantHide = dock_hide_logic::ShouldHideDockForState(
         m_config.alwaysAutoHide, m_config.hideOnFullscreen, effDockHideMax, m_config.smartHide,
         wantGameMode, effectiveFullscreen, st.hasMaximized, st.occluded);
 
-    // 仅在主屏 Dock 处于隐藏可唤出态时开启 60ms 极轻量 GetCursorPos 边缘唤醒轮询（100% 免疫主屏 Edge 最大化 + Windows ZBID_SYSTEM_TOOLS 边带吞噬）
-    const bool needEdgePoll = wantHide && !suppressDockEdgeInput && !m_revealState.revealActive;
-    if (m_renderHwnd) {
-        if (needEdgePoll) {
-            SetTimer(m_renderHwnd, kTimerEdgeReveal, 60, nullptr);
-        } else {
-            KillTimer(m_renderHwnd, kTimerEdgeReveal);
-        }
-    }
-
-    if (wantHide != m_occludedHide || effectiveFullscreen != m_fullscreenActive) {
-        m_occludedHide = wantHide;
-        m_fullscreenActive = effectiveFullscreen;
-        perf_state::SetFullscreenOrGameActive(m_gameModeActive || m_fullscreenActive);
-        if (!wantHide) {
-            m_revealState = {};
-            m_dockForceLayoutPass = true;
-            if (!effectiveFullscreen && m_renderHwnd) {
-                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                if (m_inputHwnd) {
-                    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    m_lastInputRectPx = {};
-                }
-            }
-        } else if (m_dragPhase != DragPhase::Active && !m_extDropActive && m_pressedIndex < 0) {
-            // 刚进入最大化/遮挡自动隐藏态时立即清理残留 reveal 态并核验真实光标位置，防止遗留 m_pointerInside 卡住不收起
-            m_revealState = {};
-            POINT curPt{};
-            if (GetCursorPos(&curPt) && !PtInRect(&dockVisualRect, curPt)) {
-                m_pointerInside = false;
-                m_trackingLeave = false;
-            }
-            m_dockForceLayoutPass = true;
+    if (ApplyDockHideState(wantHide, effectiveFullscreen, dockVisualRect)) {
+        PauseAudioPulseIfNeeded();
+        const bool isFullOrGameNow = (m_gameModeActive || m_fullscreenActive);
+        perf_state::SetFullscreenOrGameActive(isFullOrGameNow);
+        // Item 6：向独立灵动岛进程实时推送主进程游戏模式/全屏遮挡判定，确保灵动岛自动避让与恢复 100% 同步！
+        if (HWND hIsl = island_ipc::FindManagedIslandWindow()) {
+            PostMessageW(hIsl, WM_APP + 215, isFullOrGameNow ? 1 : 0, m_gameModeActive ? 1 : 0);
         }
         LOG(L"DockWindow: occludedHide=%d (max=%d[%s] occ=%d[%s] full=%d smart=%d dockHideMax=%d hideBothMax=%d always=%d dockRc=[%ld,%ld,%ld,%ld])",
             m_occludedHide ? 1 : 0, st.hasMaximized ? 1 : 0, st.maximizedReason.c_str(),
@@ -4679,20 +6079,8 @@ void DockWindow::CheckOcclusion() {
             m_config.hideOnMaximized ? 1 : 0, m_config.alwaysAutoHide ? 1 : 0,
             dockRect.left, dockRect.top, dockRect.right, dockRect.bottom);
         Wake();
-    } else if (wantHide && m_occludedHide && m_dragPhase != DragPhase::Active && !m_extDropActive &&
-               m_pressedIndex < 0 && !m_contextMenu.IsVisibleFor(ContextMenuSource::Dock) &&
-               !m_preview.IsVisible() && !m_musicPopup.IsVisible() && !m_trayPopup.IsDockAnchored() &&
-               !m_stackPopup.IsVisible()) {
-        // 持续处于隐藏态时若因外部窗口抢焦丢失 WM_MOUSELEAVE 导致 m_pointerInside 残留，立刻清理并唤醒收回动画
-        if (m_pointerInside) {
-            POINT curPt{};
-            if (GetCursorPos(&curPt) && !PtInRect(&dockVisualRect, curPt)) {
-                m_pointerInside = false;
-                m_trackingLeave = false;
-                Wake();
-            }
-        }
     }
+    RefreshEdgePolling();
 }
 
 MenuBarWindow::Callbacks DockWindow::MakeMenuBarCallbacks() {
@@ -4706,7 +6094,7 @@ MenuBarWindow::Callbacks DockWindow::MakeMenuBarCallbacks() {
             ApplyLiveConfig(next, true);
             m_settings.SyncConfig(m_config);
         },
-        [this](ControlPanelMode mode, int anchorX) { ToggleControlPanel(mode, anchorX); },
+        [this](ControlPanelMode mode, int anchorX, int anchorY) { ToggleControlPanel(mode, anchorX, anchorY); },
         [this]() { ToggleNotificationCenter(); },
         [this]() { ToggleSpotlight(); },
         [this]() { ToggleLaunchpad(); },
@@ -4715,7 +6103,12 @@ MenuBarWindow::Callbacks DockWindow::MakeMenuBarCallbacks() {
         [this]() { ToggleDesktopBoxes(); },
         [this]() { ToggleDesktopIcons(); },
         [this]() { ToggleNativeTaskbarTemporary(); },
-        [this](int ax, int ay) { ToggleTrayPopupAt(ax, ay, true, DockTrayPopupWindow::AnchorSource::MenuBar); },
+        [this](int ax, int ay) {
+            const int sm = (m_config.menuBarPosition == L"left")
+                               ? 2
+                               : ((m_config.menuBarPosition == L"right") ? 3 : 1);
+            ToggleTrayPopupAt(ax, ay, sm == 1, DockTrayPopupWindow::AnchorSource::MenuBar, sm);
+        },
         [this](bool collapsed) { SetTrayCollapsed(collapsed); },
         [this](const std::wstring& pinKey) { TogglePinTrayApp(pinKey); },
         [this](bool autoHide) {
@@ -4796,68 +6189,43 @@ MenuBarWindow::Callbacks DockWindow::MakeMenuBarCallbacks() {
         [this]() { return m_windowTracker.ForegroundWindow(); },
         [this]() { return m_windowTracker.LastMinimizedOrActiveWindow(); },
         [this](const BackgroundTrayApp& bg) -> bool {
-            // 工单 #134：英雄联盟游戏对局窗等虚拟托盘项直接一键前置/恢复（无论当前是最小化还是被大厅/浏览器遮挡）
-            if (bg.isVirtualGameWindow && bg.mainHwnd && IsWindow(bg.mainHwnd)) {
-                RestoreOrActivateWindow(bg.mainHwnd, 0, 0, nullptr, bg.pinKey);
-                return true;
-            }
-            // 若该后台托盘对应的应用窗口当前正最小化在程序坞中，直接走单次神奇沙漏恢复（零二次弹窗）
-            const std::wstring bgExeLow = AppResolver::NormalizeLower(bg.exePath);
-            const std::wstring bgFnLow =
-                bgExeLow.empty() ? std::wstring{}
-                                 : AppResolver::NormalizeLower(std::filesystem::path(bgExeLow).filename().wstring());
-            const bool isGameTrayItem =
-                (bg.pinKey == L"leagueoflegends_game" || game_logic::IsLolGameExecutable(bgExeLow));
-            auto matchWin = [&](HWND h) -> bool {
-                if (!h || !IsWindow(h) || !IsWindowVisible(h)) return false;
-                if (!isGameTrayItem && !IsIconic(h)) return false;
-                if (bg.pid != 0) {
-                    DWORD wpid = 0;
-                    GetWindowThreadProcessId(h, &wpid);
-                    if (wpid == bg.pid) return true;
-                }
-                return false;
-            };
-            for (const auto& app : m_windowTracker.Apps()) {
-                bool appMatches = false;
-                if (isGameTrayItem && app.key == L"canon:leagueoflegends_game") {
-                    appMatches = true;
-                } else if (bg.pid != 0 && std::find(app.pids.begin(), app.pids.end(), bg.pid) != app.pids.end()) {
-                    appMatches = true;
-                } else if (!bgExeLow.empty() && !app.exePathLower.empty() &&
-                           (app.exePathLower == bgExeLow ||
-                            (!bgFnLow.empty() &&
-                             AppResolver::NormalizeLower(std::filesystem::path(app.exePathLower).filename().wstring()) ==
-                                 bgFnLow))) {
-                    appMatches = true;
-                }
-                for (const auto& w : app.windows) {
-                    if (matchWin(w.hwnd) ||
-                        (appMatches && w.hwnd && IsWindow(w.hwnd) && (isGameTrayItem || IsIconic(w.hwnd)))) {
-                        RestoreOrActivateWindow(w.hwnd, 0, 0, nullptr, app.key);
-                        return true;
-                    }
-                }
-            }
-            return false;
+            // Keep the minimized-window animation only for this exact tray slot.
+            // A family PID, a matching basename, or another account is not a
+            // substitute for the captured HWND. The caller owns the fallback.
+            const HWND selected = bg.mainHwnd;
+            if (!selected || !IsWindowVisible(selected) ||
+                (!bg.isVirtualGameWindow && !IsIconic(selected)) ||
+                !TrayBridge::HasUniqueTrayMain(bg)) return false;
+            RestoreOrActivateWindow(selected, 0, 0, nullptr, bg.pinKey);
+            return true;
         },
         [this](HWND hwnd) {
             if (hwnd && IsWindow(hwnd)) RestoreOrActivateWindow(hwnd);
         },
+        [this](HWND hwnd) {
+            if (!hwnd || !IsWindow(hwnd)) return;
+            if (m_config.enableMinimizeAnim) {
+                MinimizeHwndToDockWithGenie(hwnd);
+            } else {
+                Launcher::MinimizeWindow(hwnd);
+            }
+        },
+        [this]() -> int {
+            return m_controlCenter.IsVisible() ? static_cast<int>(m_controlCenter.CurrentMode()) : -1;
+        },
+        [this]() -> bool { return m_notificationCenter.IsVisible(); },
+        [this]() -> bool { return m_trayPopup.IsVisible(); },
         [this]() {
+            m_updateChecker.BeginShutdown();
+            m_shellCallbacksReady = false;
+            m_closingDisplays = true;
+            RetireSecondInstanceWake();
             m_islandProcess.Stop();
             m_iphoneMirror.StopEngine();
             m_notificationFeed.ConfigureNativeToastSuppression(false, nullptr, 0, false, false, 0, 0);
             m_hotkeys.DisableAll();
             m_stageManager.RestoreAllManagedWindows();
-            for (auto& sd : m_secondaryDocks) {
-                if (sd) sd->Shutdown();
-            }
-            m_secondaryDocks.clear();
-            for (auto& sb : m_secondaryMenuBars) {
-                if (sb) sb->Shutdown();
-            }
-            m_secondaryMenuBars.clear();
+            ShutdownSecondaryDisplays();
             m_taskbar.RestoreAll();
             PostQuitMessage(0);
         },
@@ -4882,8 +6250,47 @@ HMONITOR DockWindow::ResolveActiveCursorMonitor(float& outDpiScale) const {
     return mon;
 }
 
+// Updating an existing dock registers/repositions an AppBar just like the
+// full topology pass. Protect the fast settings/theme path without enumerating
+// monitors for every slider tick. A nested change is retried by the same timer.
+void DockWindow::RefreshSecondaryDockConfig() {
+    if (m_closingDisplays || m_displayRefreshPending) return;
+    if (m_syncingTopology || m_checkingOcclusion || m_routingScreenshots ||
+        m_changingDisplays || m_updatingMonitor || !m_displayAvailable ||
+        m_sessionLocked || m_systemSleeping) {
+        m_displayRefreshPending = true;
+        return;
+    }
+    m_syncingTopology = true;
+    struct ResetSync { bool& flag; ~ResetSync() { flag = false; } } reset{m_syncingTopology};
+    for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
+        const auto sd = m_secondaryDocks[i];
+        if (!sd) continue;
+        sd->UpdateConfigAndTheme(m_config, m_theme, QuerySecondaryTopMenuReservePx(sd->Monitor()));
+        if (m_closingDisplays || m_displayRefreshPending || m_sessionLocked ||
+            m_systemSleeping || !m_displayAvailable) return;
+    }
+}
+
+void DockWindow::ShutdownSecondaryDisplays() {
+    // Unregister/revoke/destroy can enter another exit path. Neither list may
+    // remain visible to a nested shutdown once retirement has begun.
+    const auto docks = std::exchange(m_secondaryDocks, {});
+    const auto bars = std::exchange(m_secondaryMenuBars, {});
+    for (const auto& sd : docks) if (sd) sd->Shutdown();
+    for (const auto& sb : bars) if (sb) sb->Shutdown();
+}
+
 void DockWindow::SyncMultiMonitorTopology() {
-    if (!m_hInst || !m_renderHwnd) return;
+    if (m_closingDisplays || !m_hInst || !m_renderHwnd) return;
+    // A synchronous AppBar call can reenter via settings or resume, not just
+    // WM_DISPLAYCHANGE. Coalesce both routes on the existing occlusion timer.
+    if (m_checkingOcclusion || m_syncingTopology || m_routingScreenshots || m_recoveringDevice || m_updatingMonitor) {
+        m_displayRefreshPending = true;
+        return;
+    }
+    m_syncingTopology = true;
+    struct ResetSync { bool& flag; ~ResetSync() { flag = false; } } resetSync{m_syncingTopology};
     const auto allMons = multi_monitor_logic::EnumerateAllMonitorsSorted();
     {
         uint64_t topoSig = 14695981039346656037ULL;
@@ -4898,21 +6305,41 @@ void DockWindow::SyncMultiMonitorTopology() {
         m_lastMonitorTopologySig = topoSig;
     }
     const auto assign = multi_monitor_logic::AssignMonitors(allMons, m_config.dockMonitorMode);
+    // A secondary Dock queries Explorer during Initialize. If the main Dock
+    // just moved off that monitor, querying before ABM_REMOVE can make the
+    // new bar permanently stack one Dock thickness above the old one.
+    if (!assign.secondaryDockMonitors.empty() &&
+        !m_taskbar.ReleaseForMonitorMove(assign.mainDockMonitor)) {
+        m_displayRefreshPending = true;
+        return;
+    }
+    if (m_closingDisplays) return;
+    // A detached monitor must not inherit an exhausted repair budget on return.
+    const auto& targets = assign.extraMenuBarMonitors;
+    std::erase_if(m_secondaryWorkAreaRepairRetries, [&](const auto& entry) {
+        return !m_config.menuBarEnabled || std::find(targets.begin(), targets.end(), entry.first) == targets.end();
+    });
 
     // 1. 多显示器 Finder 菜单栏：除主菜单栏所在屏幕外，其余所有扩展屏幕均独立常驻一条 Finder 菜单栏！
+    const auto retire = [](auto& windows) {
+        // Detach first: Shutdown itself can pump AppBar/end-session messages.
+        const auto retired = std::exchange(windows, {});
+        for (const auto& child : retired) if (child) child->Shutdown();
+    };
     if (!m_config.menuBarEnabled || assign.extraMenuBarMonitors.empty()) {
-        for (auto& sb : m_secondaryMenuBars) {
-            if (sb) sb->Shutdown();
-        }
-        m_secondaryMenuBars.clear();
+        retire(m_secondaryMenuBars);
+        if (m_closingDisplays) return;
     } else {
         while (m_secondaryMenuBars.size() > assign.extraMenuBarMonitors.size()) {
-            if (m_secondaryMenuBars.back()) m_secondaryMenuBars.back()->Shutdown();
+            auto bar = std::move(m_secondaryMenuBars.back());
             m_secondaryMenuBars.pop_back();
+            if (bar) bar->Shutdown();
+            if (m_closingDisplays) return;
         }
         while (m_secondaryMenuBars.size() < assign.extraMenuBarMonitors.size()) {
-            auto bar = std::make_unique<MenuBarWindow>();
+            auto bar = std::make_shared<MenuBarWindow>();
             bar->Initialize(m_hInst, m_comp, m_gfx, m_contextMenu, MakeMenuBarCallbacks());
+            if (m_closingDisplays) return;
             m_secondaryMenuBars.push_back(std::move(bar));
         }
         const std::wstring fgApp = m_windowTracker.ForegroundAppName();
@@ -4923,7 +6350,18 @@ void DockWindow::SyncMultiMonitorTopology() {
             if (SUCCEEDED(GetDpiForMonitor(extMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
                 extDpi = static_cast<float>(dx) / 96.0f;
             }
-            m_secondaryMenuBars[i]->Configure(
+            if (m_closingDisplays) return;
+            const auto bar = m_secondaryMenuBars[i];
+            bar->SetVisualPersonalization(
+                m_config.menuBarBlurRadius, m_config.menuBarTextColorMode, m_config.menuBarCustomTextColor,
+                m_config.menuBarBorderOpacity);
+            if (m_closingDisplays) return;
+            bar->SetClockFormat(
+                {m_config.menuBarClockDateStyle, m_config.menuBarClockWeekdayStyle,
+                 m_config.menuBarClockUse24Hour, m_config.menuBarClockAmPmStyle,
+                 m_config.menuBarClockShowSeconds, m_config.menuBarClockCustomFormat});
+            if (m_closingDisplays) return;
+            bar->Configure(
                 true,
                 dock_hide_logic::EffectiveMenuBarReserveOnMaximized(
                     m_config.menuBarReserveTop, m_config.hideOnMaximized, m_config.dockHideOnMaximized),
@@ -4931,17 +6369,27 @@ void DockWindow::SyncMultiMonitorTopology() {
                 m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps, m_config.menuBarOpacity,
                 m_config.menuBarAutoHide, m_config.menuBarStyle, m_config.menuBarHiddenItems,
                 m_config.menuBarScale, m_config.menuBarPosition);
-            m_secondaryMenuBars[i]->SetCenterExclusion(0.0f);
-            m_secondaryMenuBars[i]->SetActiveAppName(fgApp);
+            if (m_closingDisplays) return;
+            bar->SetCenterExclusion(0.0f);
+            if (m_closingDisplays) return;
+            bar->SetActiveAppName(fgApp);
+            if (m_closingDisplays) return;
         }
     }
 
     // 2. 多显示器程序坞（"all" 主副屏同时显示模式下为每个副屏建立独立毛玻璃程序坞，0 跳屏、0 重排！）
+    auto clearSecondaryHover = [this]() {
+        m_secHoverMon = nullptr;
+        m_secHoverToken = -1;
+        DismissPreview(false);
+        m_musicPopup.Hide();
+        m_musicOwnerMon = nullptr;
+        m_musicHoverSec = m_musicGraceSec = 0.0f;
+    };
     if (assign.secondaryDockMonitors.empty()) {
-        for (auto& sd : m_secondaryDocks) {
-            if (sd) sd->Shutdown();
-        }
-        m_secondaryDocks.clear();
+        if (!m_secondaryDocks.empty()) clearSecondaryHover();
+        retire(m_secondaryDocks);
+        if (m_closingDisplays) return;
     } else {
         bool sameTopology = (m_secondaryDocks.size() == assign.secondaryDockMonitors.size());
         if (sameTopology) {
@@ -4953,84 +6401,89 @@ void DockWindow::SyncMultiMonitorTopology() {
             }
         }
         if (!sameTopology) {
-            for (auto& sd : m_secondaryDocks) {
-                if (sd) sd->Shutdown();
-            }
-            m_secondaryDocks.clear();
+            clearSecondaryHover();
+            retire(m_secondaryDocks);
+            if (m_closingDisplays) return;
             for (HMONITOR secMon : assign.secondaryDockMonitors) {
-                auto sd = std::make_unique<SecondaryDockWindow>();
+                auto sd = std::make_shared<SecondaryDockWindow>();
                 sd->Initialize(m_hInst, m_comp, m_gfx, secMon, m_config, m_theme,
                                {
-                                   [this](size_t slotIdx, int cx, int ay, HMONITOR mon) {
-                                       HandleSlotLeftClick(slotIdx, cx, ay, mon);
+                                   [this](int sourceToken, uint64_t activationId, int cx, int ay, HMONITOR mon) {
+                                       if (ItemEntry* entry = ResolveItemBySlotToken(sourceToken);
+                                           entry && activation_click::Matches(activationId, entry->activationId)) {
+                                           HandleItemEntryLeftClick(*entry, cx, ay, mon);
+                                       }
                                    },
-                                   [this](size_t slotIdx, HMONITOR mon) {
-                                       if (slotIdx < m_items.size()) {
-                                           auto& it = *m_items[slotIdx];
-                                           if ((it.kind == DockSlotKind::Pinned || it.kind == DockSlotKind::Recent) &&
-                                               !it.config.target.empty()) {
-                                               Launcher::Launch(it.config.target, it.config.args, mon, it.config.name);
-                                               if (m_config.enableBounce) {
-                                                   it.bouncesRemaining = 1;
-                                                   it.bounceElapsed = 0.0f;
-                                                   Wake();
-                                               }
+                                   [this](int sourceToken, uint64_t activationId, HMONITOR mon) {
+                                       if (ItemEntry* it = ResolveItemBySlotToken(sourceToken);
+                                           it && activation_click::Matches(activationId, it->activationId)) {
+                                           if ((it->kind == DockSlotKind::Pinned || it->kind == DockSlotKind::Recent) &&
+                                               !it->config.target.empty()) {
+                                               const auto config = it->config;
+                                               Launcher::Launch(config.target, config.args, mon, config.name);
+                                               BounceIfStillCurrent(activationId, 1);
+                                               Wake();
                                            }
                                        }
                                    },
-                                   [this](size_t slotIdx, int sx, int sy) {
-                                       ShowItemContextMenu(slotIdx, sx, sy);
+                                   [this](int sourceToken, uint64_t activationId, int sx, int sy, HMONITOR mon) {
+                                       auto* entry = ResolveItemBySlotToken(sourceToken);
+                                       if (entry && activation_click::Matches(activationId, entry->activationId))
+                                           ShowItemContextMenuForEntry(*entry, sourceToken, sx, sy, mon);
                                    },
                                    [this](int sx, int sy) { ShowGlobalContextMenu(sx, sy); },
-                                   [this](POINT pt, const std::vector<std::wstring>& paths, int hitSlotIdx,
-                                          HMONITOR secMon) {
-                                       if (paths.empty()) return;
-                                       const int trashIdx = FindTrashIndex();
-                                       if (trashIdx >= 0 && hitSlotIdx == trashIdx) {
-                                           Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
-                                           return;
+                                   [this](POINT, const std::vector<std::wstring>& paths, int hitToken,
+                                          uint64_t activationId, HMONITOR secMon) -> bool {
+                                       if (paths.empty()) return false;
+                                       auto* target = ResolveItemBySlotToken(hitToken);
+                                       if (hitToken != -1 &&
+                                           (!target || !activation_click::Matches(activationId, target->activationId)))
+                                           return false;
+                                       if (hitToken == -1 && activationId) return false;
+                                       if (target && target->kind == DockSlotKind::Trash)
+                                           return Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
+                                       if (target && !dock_drop_logic::AnySoftwareOrShortcutDrop(paths) &&
+                                           (target->kind == DockSlotKind::Pinned || target->kind == DockSlotKind::Recent) &&
+                                           !target->config.target.empty() &&
+                                           !IsExistingDirectoryPath(target->config.target)) {
+                                           const auto app = target->config.target;
+                                           if (!Launcher::OpenFilesWithApp(app, paths, secMon)) return false;
+                                           BounceIfStillCurrent(activationId, 1);
+                                           Wake();
+                                           return true;
                                        }
-                                       auto isLaunchableShortcut = [](const std::wstring& p) {
-                                           const std::wstring low = AppResolver::NormalizeLower(p);
-                                           auto endsWith = [&](const wchar_t* ext) {
-                                               const size_t n = wcslen(ext);
-                                               return low.size() >= n && low.compare(low.size() - n, n, ext) == 0;
-                                           };
-                                           return endsWith(L".exe") || endsWith(L".lnk") || endsWith(L".url") ||
-                                                  endsWith(L".bat") || endsWith(L".cmd") || endsWith(L".appref-ms");
-                                       };
-                                       bool allApps = true;
-                                       for (const auto& p : paths) {
-                                           if (!isLaunchableShortcut(p)) { allApps = false; break; }
+                                       return PinDroppedItems(paths, static_cast<int>(FirstPinnedIndex() + PinnedCount()));
+                                   },
+                                   [this](HMONITOR mon, int sourceToken, int ax, int ay, int sideMode, float dpi) {
+                                       if (sourceToken != -1) {
+                                           if (m_secHoverMon == mon && m_secHoverToken == sourceToken &&
+                                               m_secHoverAnchorX == ax && m_secHoverAnchorY == ay &&
+                                               m_secHoverSideMode == sideMode && m_secHoverDpi == dpi) return;
+                                           m_secHoverMon = mon;
+                                           m_secHoverToken = sourceToken;
+                                           m_secHoverAnchorX = ax;
+                                           m_secHoverAnchorY = ay;
+                                           m_secHoverSideMode = sideMode;
+                                           m_secHoverDpi = dpi;
+                                           Wake();
+                                       } else if (m_secHoverMon == mon) {
+                                           m_secHoverMon = nullptr;
+                                           m_secHoverToken = -1;
+                                           Wake();
                                        }
-                                       if (!allApps && hitSlotIdx >= 0 &&
-                                           static_cast<size_t>(hitSlotIdx) < m_items.size()) {
-                                           auto& targetItem = *m_items[static_cast<size_t>(hitSlotIdx)];
-                                           if ((targetItem.kind == DockSlotKind::Pinned ||
-                                                targetItem.kind == DockSlotKind::Recent) &&
-                                               !targetItem.config.target.empty() &&
-                                               !IsExistingDirectoryPath(targetItem.config.target)) {
-                                               if (Launcher::OpenFilesWithApp(targetItem.config.target, paths, secMon)) {
-                                                   if (m_config.enableBounce) {
-                                                       targetItem.bouncesRemaining = 1;
-                                                       targetItem.bounceElapsed = 0.0f;
-                                                   }
-                                                   Wake();
-                                                   return;
-                                               }
-                                           }
-                                       }
-                                       HandleExternalDrop(pt, paths);
                                    },
                                    [this]() { Wake(); },
                                },
                                QuerySecondaryTopMenuReservePx(secMon));
+                if (m_closingDisplays) return;
                 m_secondaryDocks.push_back(std::move(sd));
             }
         } else {
             for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
                 const int secTopPx = QuerySecondaryTopMenuReservePx(assign.secondaryDockMonitors[i]);
-                m_secondaryDocks[i]->UpdateConfigAndTheme(m_config, m_theme, secTopPx);
+                const auto sd = m_secondaryDocks[i];
+                sd->UpdateConfigAndTheme(m_config, m_theme, secTopPx);
+                if (m_closingDisplays) return;
             }
         }
         SyncSecondaryDockSlots();
@@ -5050,53 +6503,243 @@ int DockWindow::QuerySecondaryTopMenuReservePx(HMONITOR secMon) const {
 void DockWindow::SyncSecondaryDockSlots() {
     if (m_secondaryDocks.empty()) return;
     const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
-    std::vector<SecondaryDockSlotView> views;
-    views.reserve(m_items.size());
-    for (const auto& ptr : m_items) {
-        if (!ptr) continue;
+
+    auto makeView = [&](const ItemEntry& entry, int token, bool runningOverride) {
         SecondaryDockSlotView v;
-        v.kind = ptr->kind;
-        v.name = ptr->config.name;
-        v.running = ptr->running;
-        v.needsAttention = ptr->needsAttention;
-        v.unreadCount = ptr->unreadCount;
-        v.badgeWidthDip = ptr->badgeWidthDip;
-        v.badgeHeightDip = ptr->badgeHeightDip;
-        if (!vertical && ptr->kind == DockSlotKind::Music) {
+        v.kind = entry.kind;
+        v.sourceToken = token;
+        v.activationId = entry.activationId;
+        v.name = entry.config.name;
+        v.running = runningOverride;
+        v.needsAttention = entry.needsAttention;
+        v.unreadCount = entry.unreadCount;
+        v.badgeWidthDip = entry.badgeWidthDip;
+        v.badgeHeightDip = entry.badgeHeightDip;
+        if (!vertical && entry.kind == DockSlotKind::Music) {
             v.customWidthDip = CurrentMusicSlotWidthDip();
-        } else if (!vertical && ptr->kind == DockSlotKind::Clock) {
+        } else if (!vertical && entry.kind == DockSlotKind::Clock) {
             v.customWidthDip = CurrentClockSlotWidthDip();
         }
-        v.iconSurface = ptr->surface;
-        v.badgeSurface = ptr->badgeSurface;
-        views.push_back(std::move(v));
+        v.iconSurface = entry.surface;
+        v.badgeSurface = entry.badgeSurface;
+        return v;
+    };
+
+    if (!m_config.dockPerMonitorApps) {
+        std::vector<SecondaryDockSlotView> views;
+        views.reserve(m_items.size());
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (!m_items[i]) continue;
+            views.push_back(makeView(*m_items[i], static_cast<int>(i), m_items[i]->running));
+        }
+        for (size_t dockIndex = 0; dockIndex < m_secondaryDocks.size(); ++dockIndex) {
+            const auto sd = m_secondaryDocks[dockIndex];
+            if (sd) sd->SyncSlots(views);
+            if (dockIndex >= m_secondaryDocks.size() || m_secondaryDocks[dockIndex] != sd) return;
+        }
+        return;
     }
-    for (auto& sd : m_secondaryDocks) {
-        if (sd) sd->SyncSlots(views);
+
+    // Item 8(b)：多屏独立应用模式——为每块副屏分别组装「固定项（仅当该屏有窗口时亮运行指示灯）+ 本屏 Recent + 右侧模块 + 本屏 Minimized」
+    auto hasWindowOnMonitor = [](const std::vector<TrackedWindow>& wins, HMONITOR mon) -> bool {
+        for (const auto& w : wins) {
+            if (w.monitor == mon) return true;
+        }
+        return false;
+    };
+
+    for (size_t dockIndex = 0; dockIndex < m_secondaryDocks.size(); ++dockIndex) {
+        const auto sd = m_secondaryDocks[dockIndex];
+        if (!sd) continue;
+        const HMONITOR secMon = sd->Monitor();
+        std::vector<SecondaryDockSlotView> views;
+        views.reserve(m_items.size() + m_offPrimaryItems.size() + 2);
+
+        // 1. 左侧 Launchpad + Pinned
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (!m_items[i]) continue;
+            if (m_items[i]->kind == DockSlotKind::Launchpad) {
+                views.push_back(makeView(*m_items[i], static_cast<int>(i), false));
+            } else if (m_items[i]->kind == DockSlotKind::Pinned) {
+                const bool runOnSec = hasWindowOnMonitor(m_items[i]->allWindows, secMon);
+                views.push_back(makeView(*m_items[i], static_cast<int>(i), runOnSec));
+            }
+        }
+
+        // 2. 本屏专属未固定运行中应用 (Recent)
+        bool addedSecRecent = false;
+        for (size_t j = 0; j < m_offPrimaryItems.size(); ++j) {
+            const auto& off = m_offPrimaryItems[j];
+            if (!off || off->kind != DockSlotKind::Recent || off->ownedMonitor != secMon) continue;
+            if (!addedSecRecent && !views.empty()) {
+                SecondaryDockSlotView sep;
+                sep.kind = DockSlotKind::Separator;
+                sep.sourceToken = -1;
+                views.push_back(std::move(sep));
+                addedSecRecent = true;
+            }
+            views.push_back(makeView(*off, -(static_cast<int>(j) + 2), true));
+        }
+
+        // 3. 右侧系统功能模块与本屏最小化卡片
+        bool addedRightSep = false;
+        auto pushRightSep = [&]() {
+            if (!addedRightSep && !views.empty() && views.back().kind != DockSlotKind::Separator) {
+                SecondaryDockSlotView sep;
+                sep.kind = DockSlotKind::Separator;
+                sep.sourceToken = -1;
+                views.push_back(std::move(sep));
+                addedRightSep = true;
+            }
+        };
+        for (size_t j = 0; j < m_offPrimaryItems.size(); ++j) {
+            const auto& off = m_offPrimaryItems[j];
+            if (!off || off->kind != DockSlotKind::Minimized || off->ownedMonitor != secMon) continue;
+            pushRightSep();
+            views.push_back(makeView(*off, -(static_cast<int>(j) + 2), false));
+        }
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (!m_items[i]) continue;
+            const auto k = m_items[i]->kind;
+            if (k == DockSlotKind::Music || k == DockSlotKind::IPhoneMirror || k == DockSlotKind::Stack ||
+                k == DockSlotKind::Tray || k == DockSlotKind::Power || k == DockSlotKind::Clock ||
+                k == DockSlotKind::Trash) {
+                pushRightSep();
+                views.push_back(makeView(*m_items[i], static_cast<int>(i), m_items[i]->running));
+            }
+        }
+        sd->SyncSlots(views);
+        if (dockIndex >= m_secondaryDocks.size() || m_secondaryDocks[dockIndex] != sd) return;
     }
 }
 
-void DockWindow::GetDockTargetScreenPointForHwnd(HWND hwnd, int& outScreenX, int& outScreenY) const {
+DockWindow::ItemEntry* DockWindow::ResolveItemBySlotToken(int token) {
+    if (token >= 0 && static_cast<size_t>(token) < m_items.size()) {
+        return m_items[static_cast<size_t>(token)].get();
+    }
+    if (token <= -2) {
+        const size_t idx = static_cast<size_t>(-(token + 2));
+        if (idx < m_offPrimaryItems.size()) return m_offPrimaryItems[idx].get();
+    }
+    return nullptr;
+}
+
+const DockWindow::ItemEntry* DockWindow::ResolveItemBySlotToken(int token) const {
+    if (token >= 0 && static_cast<size_t>(token) < m_items.size()) {
+        return m_items[static_cast<size_t>(token)].get();
+    }
+    if (token <= -2) {
+        const size_t idx = static_cast<size_t>(-(token + 2));
+        if (idx < m_offPrimaryItems.size()) return m_offPrimaryItems[idx].get();
+    }
+    return nullptr;
+}
+
+bool DockWindow::ResolveDockTargetForHwnd(HWND hwnd, HMONITOR& outMonitor, int& outScreenX, int& outScreenY) const {
+    // Item 8(c)：精准解析窗口真实所属显示器并定位该屏 Dock 槽位中心（非主屏窗口直接飞向对应副屏 Dock！）
+    HMONITOR winMon = nullptr;
+    if (hwnd && IsWindow(hwnd)) {
+        if (!IsIconic(hwnd) && IsWindowVisible(hwnd)) {
+            winMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        } else {
+            winMon = m_genie.SavedMonitorForHwnd(hwnd);
+            if (!winMon) {
+                WINDOWPLACEMENT wp{sizeof(wp)};
+                if (GetWindowPlacement(hwnd, &wp) && (wp.rcNormalPosition.right > wp.rcNormalPosition.left)) {
+                    RECT normalScreen = wp.rcNormalPosition;
+                    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
+                        if (HMONITOR pm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+                            MONITORINFO pmi{sizeof(pmi)};
+                            if (GetMonitorInfoW(pm, &pmi)) {
+                                OffsetRect(&normalScreen, pmi.rcWork.left - pmi.rcMonitor.left,
+                                           pmi.rcWork.top - pmi.rcMonitor.top);
+                            }
+                        }
+                    }
+                    winMon = MonitorFromRect(&normalScreen, MONITOR_DEFAULTTONEAREST);
+                }
+            }
+            if (!winMon) winMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        }
+    }
+    if (!winMon) winMon = m_monitor;
+
+    // 1. 若窗口所在屏幕存在对应的副屏 Dock，直接锁定该副屏 Dock 的匹配图标槽位或底托中心！
+    if (winMon && winMon != m_monitor) {
+        for (const auto& sd : m_secondaryDocks) {
+            if (!sd || sd->Monitor() != winMon) continue;
+            int matchedToken = -1;
+            if (hwnd) {
+                for (size_t j = 0; j < m_offPrimaryItems.size(); ++j) {
+                    const auto& off = m_offPrimaryItems[j];
+                    if (!off || off->ownedMonitor != winMon) continue;
+                    if (off->kind == DockSlotKind::Minimized && off->minimizedHwnd == hwnd) {
+                        matchedToken = -(static_cast<int>(j) + 2);
+                        break;
+                    }
+                    for (const auto& w : off->windows) {
+                        if (w.hwnd == hwnd) {
+                            matchedToken = -(static_cast<int>(j) + 2);
+                            break;
+                        }
+                    }
+                    if (matchedToken != -1) break;
+                }
+                if (matchedToken == -1) {
+                    for (size_t i = 0; i < m_items.size(); ++i) {
+                        if (!m_items[i]) continue;
+                        if (m_items[i]->kind == DockSlotKind::Minimized && m_items[i]->minimizedHwnd == hwnd) {
+                            matchedToken = static_cast<int>(i);
+                            break;
+                        }
+                        const auto& checkList =
+                            !m_items[i]->allWindows.empty() ? m_items[i]->allWindows : m_items[i]->windows;
+                        for (const auto& w : checkList) {
+                            if (w.hwnd == hwnd) {
+                                matchedToken = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (matchedToken != -1) break;
+                    }
+                }
+            }
+            if ((matchedToken != -1 && sd->GetSlotScreenCenterByToken(matchedToken, outScreenX, outScreenY)) ||
+                sd->GetPlateScreenCenter(outScreenX, outScreenY)) {
+                outMonitor = winMon;
+                return true;
+            }
+        }
+    }
+
+    // 2. 回退到主屏 Dock
+    outMonitor = m_monitor;
     outScreenX = m_windowLeftPx +
                  static_cast<int>(std::lround((m_layout.plateX + m_layout.plateWidth * 0.5f) * m_dpiScale));
     outScreenY = m_windowTopPx +
                  static_cast<int>(std::lround((m_layout.plateY + m_layout.plateHeight * 0.5f) * m_dpiScale));
-
-    if (!hwnd) return;
+    if (!hwnd) return true;
     for (size_t i = 0; i < m_items.size() && i < m_layout.items.size(); ++i) {
-        if (m_items[i]->kind == DockSlotKind::Minimized && m_items[i]->minimizedHwnd == hwnd) {
+        if (m_items[i] && m_items[i]->kind == DockSlotKind::Minimized && m_items[i]->minimizedHwnd == hwnd) {
             outScreenX = m_windowLeftPx + static_cast<int>(std::lround(m_layout.items[i].centerX * m_dpiScale));
             outScreenY = m_windowTopPx + static_cast<int>(std::lround(m_layout.items[i].centerY * m_dpiScale));
-            return;
+            return true;
         }
-        for (const auto& w : m_items[i]->windows) {
+        const auto& checkList = !m_items[i]->allWindows.empty() ? m_items[i]->allWindows : m_items[i]->windows;
+        for (const auto& w : checkList) {
             if (w.hwnd == hwnd) {
                 outScreenX = m_windowLeftPx + static_cast<int>(std::lround(m_layout.items[i].centerX * m_dpiScale));
                 outScreenY = m_windowTopPx + static_cast<int>(std::lround(m_layout.items[i].centerY * m_dpiScale));
-                return;
+                return true;
             }
         }
     }
+    return true;
+}
+
+void DockWindow::GetDockTargetScreenPointForHwnd(HWND hwnd, int& outScreenX, int& outScreenY) const {
+    HMONITOR dummyMon = m_monitor;
+    ResolveDockTargetForHwnd(hwnd, dummyMon, outScreenX, outScreenY);
 }
 
 namespace {
@@ -5115,8 +6758,9 @@ bool IsQqProcessHwnd(HWND hwnd, const std::wstring& appKey = L"") {
 
 // 最小化吸入动画守卫：优先读取外置热更新 compat_rules.json，兜底豁免全屏游戏窗口与已知易死锁的 QQ/TIM，
 // 确保 Chrome/Edge/微信/资源管理器/所有常用软件 100% 播放神奇沙漏吸入动画！
-bool ShouldBypassGenieMinimize(HWND hwnd, const std::wstring& appKey = L"") {
+bool ShouldBypassGenieMinimize(HWND hwnd, const std::wstring& appKey) {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    if (Launcher::IsElevatedWindow(hwnd)) return true;
     wchar_t cls[96]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
     if (game_logic::IsKnownGameWindowClass(cls)) return true;
@@ -5125,10 +6769,11 @@ bool ShouldBypassGenieMinimize(HWND hwnd, const std::wstring& appKey = L"") {
     return IsQqProcessHwnd(hwnd, appKey);
 }
 
-// 反向吐出恢复守卫：优先查询外置热更新 compat_rules.json，精准保护易冲突的 QQ/TIM、拼多多、微信 Qt6、WPS、飞书、ChatGPT 与全屏游戏，
+// 反向吐出恢复守卫：优先查询外置热更新 compat_rules.json，精准保护高权限 UIPI 窗口（Taskmgr/LOL 管理员/WeGame 管理员）及易冲突的 QQ/TIM、拼多多、微信 Qt6、WPS、飞书、ChatGPT 与全屏游戏，
 // 放行 Chrome / Edge / 资源管理器 / 系统设置 / 记事本 / 终端 / 编辑器等全部日常应用播放丝滑反向吐出动画！
-bool ShouldBypassGenieRestore(HWND hwnd, const std::wstring& appKey = L"") {
+bool ShouldBypassGenieRestore(HWND hwnd, const std::wstring& appKey) {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    if (Launcher::IsElevatedWindow(hwnd)) return true;
     if (IsQqProcessHwnd(hwnd, appKey)) return true;
     wchar_t cls[96]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
@@ -5140,29 +6785,36 @@ bool ShouldBypassGenieRestore(HWND hwnd, const std::wstring& appKey = L"") {
 }  // namespace
 
 void DockWindow::MinimizeHwndToDockWithGenie(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    const auto expected = Launcher::CurrentWindowKey(hwnd);
+    if (!expected || Launcher::IsElevatedWindow(hwnd)) return;
+    const auto sameWindow = [&] { return activation_policy::Same(expected, Launcher::CurrentWindowKey(hwnd)); };
     if (ShouldBypassGenieMinimize(hwnd)) {
-        Launcher::MinimizeWindow(hwnd);
+        if (sameWindow()) Launcher::MinimizeWindow(hwnd);
         return;
     }
+    HMONITOR dstMon = m_monitor;
     int dstX = 0;
     int dstY = 0;
-    GetDockTargetScreenPointForHwnd(hwnd, dstX, dstY);
-    if (m_genie.MinimizeWindowWithGenie(hwnd, dstX, dstY, m_monitor)) {
+    ResolveDockTargetForHwnd(hwnd, dstMon, dstX, dstY);
+    if (!sameWindow()) return;
+    if (m_genie.MinimizeWindowWithGenie(hwnd, dstX, dstY, dstMon)) {
         Wake();
-    } else {
+    } else if (sameWindow()) {
         Launcher::MinimizeWindow(hwnd);
     }
 }
 
 void DockWindow::RestoreOrActivateWindow(HWND hwnd, int anchorCenterX, int anchorEdgeY,
                                          HMONITOR clickMonitor, const std::wstring& appKey) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    const auto expected = Launcher::CurrentWindowKey(hwnd);
+    if (!expected) return;
+    const auto sameWindow = [&] { return activation_policy::Same(expected, Launcher::CurrentWindowKey(hwnd)); };
 
     // 开启台前调度时点击 Dock 图标 / 预览缩略图 / 最小化卡片，优先交由 StageManager::ActivateAppGroup
     // （支持按 TrackedApp::key / canonicalKey / HWND 全链路精准匹配）；若该窗口不在台前调度屏幕内则自动回退常规激活！
     if (m_config.stageManagerEnabled) {
-        if (m_stageManager.ActivateAppGroup(appKey, false, false, hwnd)) {
+        const bool shiftAddStage = ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        if (m_stageManager.ActivateAppGroup(appKey, shiftAddStage, false, hwnd)) {
             return;
         }
     }
@@ -5170,6 +6822,7 @@ void DockWindow::RestoreOrActivateWindow(HWND hwnd, int anchorCenterX, int ancho
     // BUG 5 + 工单 #134 + 需求 4 + v4.0.0 QQ 防线：
     // QQ NT/老版 QQ、微信 Qt6、游戏窗口、Electron/Chromium、UWP/MSIX、WPS 等硬件加速窗口
     // 跳过 DWMWA_TRANSITIONS_FORCEDISABLED + 顶层 D3D11 全窗遮罩恢复，直接走干净的 Launcher::ActivateWindow！
+    if (!sameWindow()) return;
     const bool bypassGenieRestore = ShouldBypassGenieRestore(hwnd, appKey);
 
     if (!bypassGenieRestore && m_config.enableMinimizeAnim && m_config.enableRestoreAnim && IsIconic(hwnd) &&
@@ -5181,7 +6834,17 @@ void DockWindow::RestoreOrActivateWindow(HWND hwnd, int anchorCenterX, int ancho
             WINDOWPLACEMENT wp{sizeof(wp)};
             if (GetWindowPlacement(hwnd, &wp) &&
                 (wp.rcNormalPosition.right > wp.rcNormalPosition.left)) {
-                realWinMon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+                RECT normalScreen = wp.rcNormalPosition;
+                if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
+                    if (HMONITOR pm = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+                        MONITORINFO pmi{sizeof(pmi)};
+                        if (GetMonitorInfoW(pm, &pmi)) {
+                            OffsetRect(&normalScreen, pmi.rcWork.left - pmi.rcMonitor.left,
+                                       pmi.rcWork.top - pmi.rcMonitor.top);
+                        }
+                    }
+                }
+                realWinMon = MonitorFromRect(&normalScreen, MONITOR_DEFAULTTONEAREST);
             }
         }
         const HMONITOR genieMon = clickMonitor ? clickMonitor : (realWinMon ? realWinMon : m_monitor);
@@ -5189,72 +6852,108 @@ void DockWindow::RestoreOrActivateWindow(HWND hwnd, int anchorCenterX, int ancho
         if (!crossMonitor) {
             int srcX = anchorCenterX;
             int srcY = anchorEdgeY;
+            HMONITOR effGenieMon = genieMon;
             if (srcX == 0 && srcY == 0) {
-                GetDockTargetScreenPointForHwnd(hwnd, srcX, srcY);
+                ResolveDockTargetForHwnd(hwnd, effGenieMon, srcX, srcY);
             }
-            if (m_genie.RestoreWindowWithGenie(hwnd, srcX, srcY, genieMon)) {
+            if (!sameWindow()) return;
+            if (m_genie.RestoreWindowWithGenie(hwnd, srcX, srcY, effGenieMon)) {
                 Wake();
                 return;
             }
         }
     }
     const HMONITOR targetMon = (clickMonitor && clickMonitor != m_monitor) ? clickMonitor : nullptr;
-    Launcher::ActivateWindow(hwnd, targetMon);
+    if (sameWindow()) Launcher::ActivateWindow(hwnd, targetMon);
 }
 
 void DockWindow::TriggerMinimizeTrailForSlot(size_t slotIndex, HWND hwnd) {
     if (!m_config.enableMinimizeAnim || slotIndex >= m_items.size() || slotIndex >= m_layout.items.size())
         return;
-    const auto& l = m_layout.items[slotIndex];
-    const int dstX = m_windowLeftPx + static_cast<int>(std::lround(l.centerX * m_dpiScale));
-    const int dstY = m_windowTopPx + static_cast<int>(std::lround(l.centerY * m_dpiScale));
+    HMONITOR dstMon = m_monitor;
+    const uint64_t activationId = m_items[slotIndex] ? m_items[slotIndex]->activationId : 0;
+    int dstX = m_windowLeftPx + static_cast<int>(std::lround(m_layout.items[slotIndex].centerX * m_dpiScale));
+    int dstY = m_windowTopPx + static_cast<int>(std::lround(m_layout.items[slotIndex].centerY * m_dpiScale));
+    ResolveDockTargetForHwnd(hwnd, dstMon, dstX, dstY);
 
     // 无论当前是否正在播其他动画，都进入 PlayGenieForMinimizedHwnd 以便抢救转存快照到 m_minimizedSnaps
-    if (m_genie.PlayGenieForMinimizedHwnd(hwnd, dstX, dstY, m_monitor)) {
+    if (m_genie.PlayGenieForMinimizedHwnd(hwnd, dstX, dstY, dstMon)) {
         Wake();
         return;
     }
 
     // 修复图2半透明巨大图标重叠 Bug：不再在相邻图标上方绘制 1.55x 半透明残影，改为目标槽位轻巧轻弹一次反馈！
     if (m_config.enableBounce) {
-        auto& item = *m_items[slotIndex];
-        item.bouncesRemaining = 1;
-        item.bounceElapsed = 0.0f;
+        BounceIfStillCurrent(activationId, 1);
         Wake();
     }
 }
 
 void DockWindow::TriggerMinimizeTrailForHwnd(HWND hwnd) {
-    if (!hwnd) return;
+    const auto original = Launcher::CurrentWindowKey(hwnd);
+    if (!original) return;
     // 台前调度自动收起非活跃窗口，或游戏/QQ 窗口，不触发 Genie 跨进程动画
     if (m_stageManager.WasRecentlyMinimizedByStage(hwnd)) return;
-    if (ShouldBypassGenieMinimize(hwnd)) return;
+    if (ShouldBypassGenieMinimize(hwnd) ||
+        !activation_policy::Same(original, Launcher::CurrentWindowKey(hwnd))) return;
 
-    for (size_t i = 0; i < m_items.size(); ++i) {
-        for (const auto& w : m_items[i]->windows) {
-            if (w.hwnd == hwnd) {
-                TriggerMinimizeTrailForSlot(i, hwnd);
-                return;
+    HMONITOR dstMon = m_monitor;
+    int dstX = 0;
+    int dstY = 0;
+    ResolveDockTargetForHwnd(hwnd, dstMon, dstX, dstY);
+    if (!activation_policy::Same(original, Launcher::CurrentWindowKey(hwnd))) return;
+    if (m_genie.PlayGenieForMinimizedHwnd(hwnd, dstX, dstY, dstMon)) {
+        Wake();
+        return;
+    }
+    if (dstMon == m_monitor && activation_policy::Same(original, Launcher::CurrentWindowKey(hwnd))) {
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (!m_items[i]) continue;
+            for (const auto& w : m_items[i]->windows) {
+                if (w.hwnd == hwnd && activation_policy::Same(original, w.host)) {
+                    if (m_config.enableBounce) {
+                        m_items[i]->bouncesRemaining = 1;
+                        m_items[i]->bounceElapsed = 0.0f;
+                        Wake();
+                    }
+                    return;
+                }
             }
         }
     }
-    int dstX = 0;
-    int dstY = 0;
-    GetDockTargetScreenPointForHwnd(hwnd, dstX, dstY);
-    if (m_genie.PlayGenieForMinimizedHwnd(hwnd, dstX, dstY, m_monitor)) {
-        Wake();
+}
+
+bool DockWindow::CanShowHoverPopup(HMONITOR mon) const {
+    if (!mon) return false;
+    if (mon == m_monitor) return !m_screenshotPassThroughActive && !m_gameModeActive;
+    for (const auto& sd : m_secondaryDocks) {
+        if (sd && sd->Monitor() == mon) return sd->AllowsHoverPopup();
     }
+    return false;  // Monitor removed between frames.
 }
 
 void DockWindow::DismissPreview(bool suppressUntilLeave) {
     if (suppressUntilLeave) {
-        if (m_previewShownIdx >= 0) m_previewSuppressedSlot = m_previewShownIdx;
-        else if (m_previewCandidateIdx >= 0) m_previewSuppressedSlot = m_previewCandidateIdx;
-        else if (m_pressedIndex >= 0) m_previewSuppressedSlot = m_pressedIndex;
+        if (m_previewShownIdx != -1) {
+            m_previewSuppressedSlot = m_previewShownIdx;
+            m_previewSuppressedMon = m_previewOwnerMon;
+        } else if (m_previewCandidateIdx != -1) {
+            m_previewSuppressedSlot = m_previewCandidateIdx;
+            m_previewSuppressedMon = m_previewCandidateMon;
+        } else if (m_pressedIndex >= 0) {
+            m_previewSuppressedSlot = m_pressedIndex;
+            m_previewSuppressedMon = m_monitor;
+        }
     } else {
         m_previewSuppressedSlot = -1;
+        m_previewSuppressedMon = nullptr;
     }
     m_preview.Hide();
+    m_previewOwnerMon = nullptr;
+    m_previewCandidateMon = nullptr;
+    for (auto& sd : m_secondaryDocks) {
+        if (sd) sd->SetExternalPreviewVisible(false);
+    }
     m_previewCandidateIdx = -1;
     m_previewShownIdx = -1;
     m_previewHoverSec = 0.0f;
@@ -5268,49 +6967,124 @@ void DockWindow::UpdateWindowPreviewHover(int hoverIdx, float dt) {
         return;
     }
 
-    if (m_previewSuppressedSlot >= 0 && hoverIdx != m_previewSuppressedSlot) {
-        m_previewSuppressedSlot = -1;
+    // Item 8(a)：统一汇聚主屏 Dock 与所有副屏 Dock 的悬停槽位，驱动同一共享 DockPreviewWindow！
+    int activeToken = -1;
+    HMONITOR activeMon = nullptr;
+    int activeAnchorX = 0;
+    int activeAnchorY = 0;
+    int activeSideMode = 0;
+    float activeDpi = m_dpiScale;
+    if (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_items.size() &&
+        static_cast<size_t>(hoverIdx) < m_layout.items.size()) {
+        activeToken = hoverIdx;
+        activeMon = m_monitor;
+        const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
+        activeSideMode = (ori == DockOrientation::Top) ? 1
+                       : (ori == DockOrientation::Left) ? 2
+                       : (ori == DockOrientation::Right) ? 3 : 0;
+        const auto& l = m_layout.items[hoverIdx];
+        const float axDip = (ori == DockOrientation::Left) ? (l.x + l.width)
+                          : (ori == DockOrientation::Right) ? l.x : l.centerX;
+        const float ayDip = (ori == DockOrientation::Top) ? (l.y + l.height)
+                          : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
+        activeAnchorX = m_windowLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
+        activeAnchorY = m_windowTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+    } else if (m_secHoverMon != nullptr && m_secHoverToken != -1) {
+        activeToken = m_secHoverToken;
+        activeMon = m_secHoverMon;
+        activeAnchorX = m_secHoverAnchorX;
+        activeAnchorY = m_secHoverAnchorY;
+        activeSideMode = m_secHoverSideMode;
+        activeDpi = m_secHoverDpi;
     }
 
-    const bool validRunning = (hoverIdx >= 0 && hoverIdx != m_previewSuppressedSlot &&
-                               static_cast<size_t>(hoverIdx) < m_items.size() &&
-                               static_cast<size_t>(hoverIdx) < m_layout.items.size() &&
-                               !m_items[hoverIdx]->windows.empty());
+    if (m_preview.IsVisible() && !CanShowHoverPopup(m_previewOwnerMon)) DismissPreview(false);
+    if (activeToken != -1 && !CanShowHoverPopup(activeMon)) activeToken = -1;
+    if (m_previewSuppressedSlot != -1 &&
+        (activeToken != m_previewSuppressedSlot || activeMon != m_previewSuppressedMon)) {
+        m_previewSuppressedSlot = -1;
+        m_previewSuppressedMon = nullptr;
+    }
+
+    const ItemEntry* hoverEntry =
+        (activeToken != -1 && activeToken != m_previewSuppressedSlot) ? ResolveItemBySlotToken(activeToken) : nullptr;
+    std::vector<TrackedWindow> previewWindows;
+    if (hoverEntry) {
+        if (m_config.dockPerMonitorApps && activeMon && hoverEntry->kind == DockSlotKind::Pinned) {
+            for (const auto& w : hoverEntry->allWindows) {
+                if (!w.monitor || w.monitor == activeMon) previewWindows.push_back(w);
+            }
+        } else {
+            previewWindows = hoverEntry->windows;
+        }
+    }
+    const bool validRunning = hoverEntry && hoverEntry->kind != DockSlotKind::Music && !previewWindows.empty();
 
     if (validRunning) {
         m_previewGraceSec = 0.0f;
-        if (hoverIdx == m_previewShownIdx && m_preview.IsVisible()) return;
-        if (hoverIdx != m_previewCandidateIdx) {
-            m_previewCandidateIdx = hoverIdx;
+        // #504: a candidate does not own the visible HWND until it has actually been positioned.
+        if (activeToken == m_previewShownIdx && activeMon == m_previewOwnerMon &&
+            m_preview.MatchesWindows(previewWindows, activeDpi)) {
+            m_previewCandidateIdx = -1;
+            m_previewCandidateMon = nullptr;
+            m_previewHoverSec = 0.0f;
+            return;
+        }
+        if (activeToken != m_previewCandidateIdx || activeMon != m_previewCandidateMon) {
+            m_previewCandidateIdx = activeToken;
+            m_previewCandidateMon = activeMon;
             m_previewHoverSec = 0.0f;
         } else {
             m_previewHoverSec += dt;
             if (m_previewHoverSec >= 0.26f) {
-                const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
-                const int sideMode = (ori == DockOrientation::Top) ? 1
-                                   : (ori == DockOrientation::Left) ? 2
-                                   : (ori == DockOrientation::Right) ? 3 : 0;
-                const auto& item = *m_items[hoverIdx];
-                const auto& l = m_layout.items[hoverIdx];
-                const float axDip = (ori == DockOrientation::Left) ? (l.x + l.width)
-                                  : (ori == DockOrientation::Right) ? l.x : l.centerX;
-                const float ayDip = (ori == DockOrientation::Top) ? (l.y + l.height)
-                                  : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
-                const int anchorX = m_windowLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
-                const int anchorY = m_windowTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+                // LOCAL-317: popup/capture callbacks may dismiss this request or replace the slot.
+                const uint64_t candidateId = hoverEntry->activationId;
+                const auto previewName = hoverEntry->config.name;
+                const auto stillCurrent = [&]() {
+                    if (m_previewCandidateIdx != activeToken || m_previewCandidateMon != activeMon) return false;
+                    const auto* current = ResolveItemBySlotToken(activeToken);
+                    if (current && activation_click::Matches(candidateId, current->activationId) &&
+                        CanShowHoverPopup(activeMon)) return true;
+                    DismissPreview(false);
+                    return false;
+                };
                 m_tooltip.HideImmediately();
+                if (!stillCurrent()) return;
                 m_musicPopup.Hide();
-                m_preview.Show(item.config.name, item.windows, anchorX, anchorY, m_theme, m_dpiScale, sideMode);
-                m_previewShownIdx = hoverIdx;
+                if (!stillCurrent()) return;
+                m_preview.Show(previewName, previewWindows, activeAnchorX, activeAnchorY, m_theme,
+                               activeDpi, activeSideMode, activeMon);
+                if (!stillCurrent()) return;
+                if (!m_preview.IsVisible()) {
+                    DismissPreview(false);
+                    m_previewSuppressedMon = activeMon;
+                    m_previewSuppressedSlot = activeToken;  // Retry on the next genuine crossing, not every frame.
+                    return;
+                }
+                m_previewCandidateIdx = -1;
+                m_previewCandidateMon = nullptr;
+                m_previewHoverSec = 0.0f;
+                m_previewShownIdx = activeToken;
+                m_previewOwnerMon = activeMon;
+                for (auto& sd : m_secondaryDocks) {
+                    if (sd) sd->SetExternalPreviewVisible(sd->Monitor() == activeMon);
+                }
             }
         }
     } else {
         m_previewCandidateIdx = -1;
+        m_previewCandidateMon = nullptr;
         m_previewHoverSec = 0.0f;
-        if (m_preview.IsVisible() && !m_preview.IsPointerOver()) {
+        if (!m_preview.IsVisible() || m_preview.IsPointerOver()) {
+            m_previewGraceSec = 0.0f;
+        } else {
             m_previewGraceSec += dt;
             if (m_previewGraceSec >= 0.22f) {
                 m_preview.Hide();
+                m_previewOwnerMon = nullptr;
+                for (auto& sd : m_secondaryDocks) {
+                    if (sd) sd->SetExternalPreviewVisible(false);
+                }
                 m_previewShownIdx = -1;
                 m_previewGraceSec = 0.0f;
             }
@@ -5322,38 +7096,72 @@ void DockWindow::UpdateMusicPopupHover(int hoverIdx, float dt) {
     if (!m_config.showDockMusic || m_dragPhase == DragPhase::Active || m_contextMenu.IsVisible() ||
         m_stackPopup.IsVisible() || m_trayPopup.IsVisible()) {
         if (m_musicPopup.IsVisible()) m_musicPopup.Hide();
+        m_musicFailedMon = nullptr;
         m_musicHoverSec = 0.0f;
         m_musicGraceSec = 0.0f;
         return;
     }
 
-    const bool overMusic = (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_items.size() &&
-                            static_cast<size_t>(hoverIdx) < m_layout.items.size() &&
-                            m_items[hoverIdx]->kind == DockSlotKind::Music);
+    if (m_musicPopup.IsVisible() && !CanShowHoverPopup(m_musicOwnerMon)) {
+        m_musicPopup.Hide();
+        m_musicHoverSec = m_musicGraceSec = 0.0f;
+    }
+    const bool overPrimaryMusic = (hoverIdx >= 0 && CanShowHoverPopup(m_monitor) &&
+                                   static_cast<size_t>(hoverIdx) < m_items.size() &&
+                                   static_cast<size_t>(hoverIdx) < m_layout.items.size() &&
+                                   m_items[hoverIdx]->kind == DockSlotKind::Music);
+    const ItemEntry* secHoverItem =
+        (m_secHoverMon && m_secHoverToken != -1) ? ResolveItemBySlotToken(m_secHoverToken) : nullptr;
+    const bool overSecMusic = hoverIdx < 0 && secHoverItem && secHoverItem->kind == DockSlotKind::Music &&
+                              CanShowHoverPopup(m_secHoverMon);
 
-    if (overMusic) {
+    if (overPrimaryMusic || overSecMusic) {
         m_musicGraceSec = 0.0f;
-        if (m_musicPopup.IsVisible()) return;
+        const HMONITOR musicMon = overPrimaryMusic ? m_monitor : m_secHoverMon;
+        // LOCAL-313: do not poll audio and reposition indefinitely after a failed Show.
+        if (m_musicFailedMon == musicMon) return;
+        m_musicFailedMon = nullptr;
+        const float ownerDpi = overPrimaryMusic ? m_dpiScale : std::max(1.0f, m_secHoverDpi);
+        if (m_musicPopup.IsVisible() && m_musicOwnerMon == musicMon && m_musicOwnerDpi == ownerDpi) {
+            m_musicHoverSec = 0.0f;
+            return;
+        }
         m_musicHoverSec += dt;
-        if (m_musicHoverSec >= 0.16f) {
-            const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
-            const int sideMode = (ori == DockOrientation::Top) ? 1
-                               : (ori == DockOrientation::Left) ? 2
-                               : (ori == DockOrientation::Right) ? 3 : 0;
-            const auto& l = m_layout.items[hoverIdx];
-            const float axDip = (ori == DockOrientation::Left) ? (l.x + l.width)
-                              : (ori == DockOrientation::Right) ? l.x : l.centerX;
-            const float ayDip = (ori == DockOrientation::Top) ? (l.y + l.height)
-                              : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
-            const int anchorX = m_windowLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
-            const int anchorY = m_windowTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+        if (m_musicPopup.IsVisible() || m_musicHoverSec >= 0.16f) {
+            int anchorX = 0, anchorY = 0, sideMode = 0;
+            float popupDpi = m_dpiScale;
+            if (overPrimaryMusic) {
+                const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
+                sideMode = (ori == DockOrientation::Top) ? 1
+                         : (ori == DockOrientation::Left) ? 2
+                         : (ori == DockOrientation::Right) ? 3 : 0;
+                const auto& l = m_layout.items[hoverIdx];
+                const float axDip = (ori == DockOrientation::Left) ? (l.x + l.width)
+                                  : (ori == DockOrientation::Right) ? l.x : l.centerX;
+                const float ayDip = (ori == DockOrientation::Top) ? (l.y + l.height)
+                                  : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
+                anchorX = m_windowLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
+                anchorY = m_windowTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+            } else {
+                anchorX = m_secHoverAnchorX;
+                anchorY = m_secHoverAnchorY;
+                sideMode = m_secHoverSideMode;
+                popupDpi = std::max(1.0f, m_secHoverDpi);
+            }
             m_tooltip.HideImmediately();
-            m_preview.Hide();
-            m_musicPopup.Show(anchorX, anchorY, m_theme, m_dpiScale, sideMode);
+            DismissPreview(false);
+            m_musicPopup.Show(anchorX, anchorY, m_theme, popupDpi, sideMode, musicMon);
+            m_musicOwnerMon = m_musicPopup.IsVisible() ? musicMon : nullptr;
+            if (!m_musicOwnerMon) m_musicFailedMon = musicMon;
+            m_musicOwnerDpi = ownerDpi;
+            m_musicHoverSec = 0.0f;
         }
     } else {
+        m_musicFailedMon = nullptr;
         m_musicHoverSec = 0.0f;
-        if (m_musicPopup.IsVisible() && !m_musicPopup.IsPointerOver()) {
+        if (!m_musicPopup.IsVisible() || m_musicPopup.IsPointerOver()) {
+            m_musicGraceSec = 0.0f;
+        } else {
             m_musicGraceSec += dt;
             if (m_musicGraceSec >= 0.24f) {
                 m_musicPopup.Hide();
@@ -5365,14 +7173,14 @@ void DockWindow::UpdateMusicPopupHover(int hoverIdx, float dt) {
 
 size_t DockWindow::FirstPinnedIndex() const {
     size_t idx = 0;
-    while (idx < m_items.size() && m_items[idx]->kind == DockSlotKind::Launchpad) ++idx;
+    while (idx < m_items.size() && (!m_items[idx] || m_items[idx]->kind == DockSlotKind::Launchpad)) ++idx;
     return idx;
 }
 
 size_t DockWindow::PinnedCount() const {
     size_t cnt = 0;
     for (size_t i = FirstPinnedIndex(); i < m_items.size(); ++i) {
-        if (m_items[i]->kind == DockSlotKind::Pinned) ++cnt;
+        if (m_items[i] && m_items[i]->kind == DockSlotKind::Pinned) ++cnt;
         else break;
     }
     return cnt;
@@ -5380,46 +7188,61 @@ size_t DockWindow::PinnedCount() const {
 
 int DockWindow::FindRightAnchorIndex() const {
     for (size_t i = 0; i < m_items.size(); ++i) {
-        if (IsRightAnchorSlot(m_items[i]->kind)) return static_cast<int>(i);
+        if (m_items[i] && IsRightAnchorSlot(m_items[i]->kind)) return static_cast<int>(i);
     }
     return -1;
 }
 
 int DockWindow::FindTrashIndex() const {
     for (size_t i = 0; i < m_items.size(); ++i) {
-        if (m_items[i]->kind == DockSlotKind::Trash) return static_cast<int>(i);
+        if (m_items[i] && m_items[i]->kind == DockSlotKind::Trash) return static_cast<int>(i);
     }
     return -1;
 }
 
 int DockWindow::FindMusicIndex() const {
     for (size_t i = 0; i < m_items.size(); ++i) {
-        if (m_items[i]->kind == DockSlotKind::Music) return static_cast<int>(i);
+        if (m_items[i] && m_items[i]->kind == DockSlotKind::Music) return static_cast<int>(i);
     }
     return -1;
 }
 
 int DockWindow::FindTrayIndex() const {
     for (size_t i = 0; i < m_items.size(); ++i) {
-        if (m_items[i]->kind == DockSlotKind::Tray) return static_cast<int>(i);
+        if (m_items[i] && m_items[i]->kind == DockSlotKind::Tray) return static_cast<int>(i);
     }
     return -1;
 }
 
 void DockWindow::BeginDragFrom(size_t index, float dipX, float dipY) {
-    if (m_dragPhase == DragPhase::Active || m_draggedItem) {
-        CancelDrag();
-    }
-    if (index >= m_items.size() || !IsDraggableSlot(m_items[index]->kind)) return;
-    if (index >= m_layout.items.size()) return;
+    const auto epoch = m_inputEpoch;
+    const auto pressed = m_pressedId;
+    const auto pressedAt = m_pressDownMs;
+    const HWND input = m_inputHwnd;
+    const HMONITOR monitor = m_monitor;
+    const auto stillPressed = [&] {
+        return input && m_inputHwnd == input && m_monitor == monitor && GetCapture() == input &&
+               epoch == m_inputEpoch && !InputSuppressed() &&
+               m_dragPhase == DragPhase::Pending && !m_draggedItem &&
+               m_pressedId == pressed && pressedAt == m_pressDownMs &&
+               m_pressedIndex == static_cast<int>(index) &&
+               index < m_items.size() && index < m_layout.items.size() && m_items[index] &&
+               activation_click::Matches(pressed, DisplayedActivationId(static_cast<int>(index))) &&
+               IsDraggableSlot(m_items[index]->kind);
+    };
+    if (!stillPressed()) return;
 
     m_tooltip.HideImmediately();
     m_preview.Hide();
     m_musicPopup.Hide();
     m_trayPopup.Hide();
+    m_calendarPopup.Hide();
     m_stackPopup.Hide();
+    m_stageSwitcher.Cancel();
     m_contextMenu.Hide();
-    const auto& l = m_layout.items[index];
+    // Popup and stage cleanup may re-enter and replace the item at this index.
+    if (!stillPressed()) return;
+    const auto l = m_layout.items[index];
 
     m_draggingRightModule = IsRightAnchorSlot(m_items[index]->kind);
     m_draggingRecentItem = (m_items[index]->kind == DockSlotKind::Recent);
@@ -5460,7 +7283,7 @@ void DockWindow::BeginDragFrom(size_t index, float dipX, float dipY) {
     Wake();
 }
 
-void DockWindow::UpdateDrag(float dipX, float dipY) {
+void DockWindow::UpdateDrag(float dipX, float dipY, bool notifyWake) {
     if (m_dragPhase != DragPhase::Active || !m_draggedItem) return;
 
     m_dragCurCenterDipX = dipX - m_dragGrabOffsetX;
@@ -5526,7 +7349,7 @@ void DockWindow::UpdateDrag(float dipX, float dipY) {
                                      m_draggedItem->kind == DockSlotKind::Clock);
         m_draggedItem->scale.target = isWideDragSlot ? 1.04f : std::max(1.12f, m_config.magnification * 0.80f);
     }
-    Wake();
+    if (notifyWake) Wake();
 }
 
 void DockWindow::FinishDrag(bool commit) {
@@ -5556,6 +7379,8 @@ void DockWindow::FinishDrag(bool commit) {
 
     if (commit && detached) {
         const DockSlotKind removedKind = m_draggedItem->kind;
+        if (removedKind==DockSlotKind::Pinned && origSlot>=0)
+            RememberRemoval(m_draggedItem->config,static_cast<size_t>(origSlot));
         m_effects.SpawnPuff(m_dragCurCenterDipX, m_dragCurCenterDipY, m_dragDrawSizeDip,
                             m_draggedItem->brush);
         if (!wasRight) {
@@ -5692,7 +7517,7 @@ void DockWindow::MoveRightModule(DockSlotKind kind, int delta) {
     if (firstRight < 0) return;
     int cur = -1;
     for (int i = firstRight; i < static_cast<int>(m_items.size()); ++i) {
-        if (m_items[i]->kind == kind) {
+        if (m_items[i] && m_items[i]->kind == kind) {
             cur = i;
             break;
         }
@@ -5753,17 +7578,25 @@ void DockWindow::ImportWallpapersInteractive() {
     if (!GetOpenFileNameW(&ofn)) return;
 
     int imported = 0;
-    if (WallpaperManager::ImportArchiveOrImage(fileBuf, imported) && imported > 0) {
+    std::wstring first;
+    if (WallpaperManager::ImportArchiveOrImage(fileBuf, imported, &first) && imported > 0) {
         m_wallpaperMgr.SetNotifyTarget(m_renderHwnd, kUpdateCheckMessage);
-    m_wallpaperMgr.RefreshCatalog(m_config.customWallpaperDir);
-        const int total = static_cast<int>(m_wallpaperMgr.Count());
-        if (total > 0) {
-            const int applyIdx = std::max(0, total - imported);
-            m_wallpaperMgr.ApplyByIndex(applyIdx);
-            m_config.wallpaperIndex = applyIdx;
-            m_config.fixedWallpaperPath = m_wallpaperMgr.CurrentWallpaperPath();
-            if (m_config.wallpaperMode == L"off") m_config.wallpaperMode = L"fixed";
-            SaveConfigSync(m_config);
+        // The catalog is sorted and may end with a different custom folder.
+        // A count cannot identify what the user just imported.
+        if (!first.empty() && m_wallpaperMgr.RefreshCatalog(m_config.customWallpaperDir)) {
+            const auto rows = m_wallpaperMgr.EntriesMeta();
+            const auto hit = std::find_if(rows.begin(), rows.end(), [&](const WallpaperEntry& e) {
+                return !e.isCloud && !e.builtIn && e.isDownloaded && _wcsicmp(first.c_str(), e.path.c_str()) == 0;
+            });
+            if (hit != rows.end()) {
+                const int index = static_cast<int>(hit - rows.begin());
+                if (m_wallpaperMgr.ApplyByIndex(index)) {
+                    m_config.wallpaperIndex = index;
+                    m_config.fixedWallpaperPath = hit->path;
+                    if (m_config.wallpaperMode == L"off") m_config.wallpaperMode = L"fixed";
+                    SaveConfigSync(m_config);
+                }
+            }
         }
         m_settings.SyncConfig(m_config);
         m_settings.RefreshDynamicPanels();
@@ -5812,14 +7645,18 @@ void DockWindow::ChooseModuleCustomIcon(const std::wstring& moduleId) {
     ofn.lpstrTitle = L"为 Dock 模块选择自定义图标";
     if (!GetOpenFileNameW(&ofn)) return;
 
-    m_config.moduleCustomIcons[moduleId] = fileBuf;
+    // Item 9 核心修复：校验可解码后持久化拷贝到 %APPDATA%\MacDock\custom_icons\，并同步刷新 SettingsWindow 快照
+    const std::wstring persisted = IconExtractor::PersistCustomIconCopy(fileBuf);
+    m_config.moduleCustomIcons[moduleId] = persisted;
     SaveConfigSync(m_config);
+    m_settings.SyncConfig(m_config);
     ReloadConfig(m_config);
 }
 
 void DockWindow::ClearModuleCustomIcon(const std::wstring& moduleId) {
     if (m_config.moduleCustomIcons.erase(moduleId) > 0) {
         SaveConfigSync(m_config);
+        m_settings.SyncConfig(m_config);
         ReloadConfig(m_config);
     }
 }
@@ -5877,8 +7714,11 @@ void DockWindow::RegisterExternalDropTarget() {
         return HandleExternalDragOver(pt, paths);
     };
     cbs.onDragLeave = [this]() { HandleExternalDragLeave(); };
-    cbs.onDrop = [this](POINT pt, const std::vector<std::wstring>& paths) {
-        HandleExternalDrop(pt, paths);
+    cbs.onMove = [this](POINT pt, const std::vector<std::wstring>& paths) {
+        return HandleExternalDrop(pt, paths, ExternalDropKind::Move);
+    };
+    cbs.onCopy = [this](POINT pt, const std::vector<std::wstring>& paths) {
+        return HandleExternalDrop(pt, paths, ExternalDropKind::Copy);
     };
     m_dropTarget = new DockDropTarget(std::move(cbs));
     const HRESULT hr = RegisterDragDrop(m_inputHwnd, m_dropTarget);
@@ -5891,14 +7731,54 @@ void DockWindow::RegisterExternalDropTarget() {
 
 void DockWindow::RevokeExternalDropTarget() {
     if (m_dropTarget) {
+        m_dropTarget->Detach();
         if (m_inputHwnd) RevokeDragDrop(m_inputHwnd);
         m_dropTarget->Release();
         m_dropTarget = nullptr;
     }
 }
 
+int DockWindow::ExternalDropHit(float dipX, float dipY, bool allowAppAssist) const {
+    const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
+    int hit = activation_click::Hit(m_layout, dipX, dipY);
+    // 拖拽普通文件时放宽边缘吸附热区，避免在图标边缘稍微偏移就落空误把文件固定到 Dock 上
+    if (hit < 0 && allowAppAssist && !m_layout.items.empty()) {
+        const float maxDist = std::max(34.0f, m_config.iconSize * 0.72f);
+        float bestDist = maxDist;
+        for (size_t i = 0; i < m_layout.items.size() && i < m_items.size(); ++i) {
+            if (!m_items[i] || m_items[i]->kind == DockSlotKind::Separator) continue;
+            const auto& lay = m_layout.items[i];
+            const float dAxis = vertical ? std::fabs(dipY - lay.centerY) : std::fabs(dipX - lay.centerX);
+            const float dCross = vertical ? std::fabs(dipX - lay.centerX) : std::fabs(dipY - lay.centerY);
+            if (dAxis < bestDist && dCross <= std::max(lay.width, lay.height) * 0.95f + 22.0f) {
+                bestDist = dAxis;
+                hit = static_cast<int>(i);
+            }
+        }
+    }
+
+    return hit;
+}
+
+// Destructive drops require both the moving bounds and the rounded, settled
+// physical icon. Neither nearest-neighbor nor edge assistance counts.
+bool DockWindow::ExactDropIcon(int hit, POINT screenPt) const {
+    const float px = static_cast<float>(screenPt.x - m_windowLeftPx);
+    const float py = static_cast<float>(screenPt.y - m_windowTopPx);
+    if (hit < 0 || activation_click::ExactHit(m_layout, px / m_dpiScale, py / m_dpiScale) != hit)
+        return false;
+    const auto& entry = m_layout.items[static_cast<size_t>(hit)];
+    return dock_display::SpritePixels(entry.x * m_dpiScale, entry.y * m_dpiScale,
+                                      entry.width * m_dpiScale, entry.height * m_dpiScale, true)
+        .Contains(px, py);
+}
+
 DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return DROPEFFECT_NONE;
+    const auto epoch = m_inputEpoch;
+    if (paths.empty() || InputSuppressed()) {
+        if (m_extDropActive) HandleExternalDragLeave();
+        return DROPEFFECT_NONE;
+    }
 
     const float dipX = static_cast<float>(screenPt.x - m_windowLeftPx) / m_dpiScale;
     const float dipY = static_cast<float>(screenPt.y - m_windowTopPx) / m_dpiScale;
@@ -5912,23 +7792,9 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
     m_tooltip.HideImmediately();
     DismissPreview(false);
     m_musicPopup.Hide();
+    if (epoch != m_inputEpoch || InputSuppressed()) return DROPEFFECT_NONE;
 
-    auto isLaunchableShortcut = [](const std::wstring& p) {
-        const std::wstring low = AppResolver::NormalizeLower(p);
-        auto endsWith = [&](const wchar_t* ext) {
-            const size_t n = wcslen(ext);
-            return low.size() >= n && low.compare(low.size() - n, n, ext) == 0;
-        };
-        return endsWith(L".exe") || endsWith(L".lnk") || endsWith(L".url") ||
-               endsWith(L".bat") || endsWith(L".cmd") || endsWith(L".appref-ms");
-    };
-    bool allApps = true;
-    for (const auto& p : paths) {
-        if (!isLaunchableShortcut(p)) {
-            allApps = false;
-            break;
-        }
-    }
+    const bool hasSoftware = dock_drop_logic::AnySoftwareOrShortcutDrop(paths);
     auto isDroppableOpenTarget = [&](int idx) -> bool {
         if (idx < 0 || static_cast<size_t>(idx) >= m_items.size() || !m_items[static_cast<size_t>(idx)]) {
             return false;
@@ -5946,28 +7812,17 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
     };
 
     const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
-    int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-    // 拖拽普通文件时放宽边缘吸附热区，避免在图标边缘稍微偏移就落空误把文件固定到 Dock 上
-    if (hit < 0 && !allApps && !m_layout.items.empty()) {
-        const float maxDist = std::max(34.0f, m_config.iconSize * 0.72f);
-        float bestDist = maxDist;
-        for (size_t i = 0; i < m_layout.items.size() && i < m_items.size(); ++i) {
-            if (!m_items[i] || m_items[i]->kind == DockSlotKind::Separator) continue;
-            const auto& lay = m_layout.items[i];
-            const float dAxis = vertical ? std::fabs(dipY - lay.centerY) : std::fabs(dipX - lay.centerX);
-            const float dCross = vertical ? std::fabs(dipX - lay.centerX) : std::fabs(dipY - lay.centerY);
-            if (dAxis < bestDist && dCross <= std::max(lay.width, lay.height) * 0.95f + 22.0f) {
-                bestDist = dAxis;
-                hit = static_cast<int>(i);
-            }
-        }
-    }
+    const int hit = ExternalDropHit(dipX, dipY, !hasSoftware);
 
     const int trashIdx = FindTrashIndex();
     if (trashIdx >= 0 && hit == trashIdx) {
+        if (!ExactDropIcon(hit, screenPt) || !DisplayedActivationId(hit)) {
+            HandleExternalDragLeave();
+            return DROPEFFECT_NONE;
+        }
         m_extDropOverTrash = true;
         m_extDropTargetAppIdx = -1;
-        m_extDropTargetAppPtr = nullptr;
+        m_extDropTargetId = DisplayedActivationId(hit);
         m_extDropHoverAppIdx = -1;
         m_extDropHoverStartMs = 0;
         m_insertGapSlot = -1;
@@ -5977,9 +7832,15 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
     }
 
     m_extDropOverTrash = false;
-    if (!allApps && isDroppableOpenTarget(hit)) {
+    if (!hasSoftware && isDroppableOpenTarget(hit)) {
+        const uint64_t shown = DisplayedActivationId(hit);
+        if (!shown) {
+            HandleExternalDragLeave();
+            return DROPEFFECT_NONE;
+        }
+        if (m_extDropTargetId != shown) m_extDropHoverAppIdx = -1;
         m_extDropTargetAppIdx = hit;
-        m_extDropTargetAppPtr = m_items[static_cast<size_t>(hit)].get();
+        m_extDropTargetId = shown;
         m_insertGapSlot = -1;
         m_insertGapWidth.target = 0.0f;
 
@@ -5995,7 +7856,7 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
             auto& hoverItem = *m_items[static_cast<size_t>(hit)];
             HWND wakeHwnd = nullptr;
             for (const auto& w : hoverItem.windows) {
-                if (w.hwnd && IsWindow(w.hwnd) && IsWindowVisible(w.hwnd)) {
+                if (w.IsCurrent() && IsWindowVisible(w.hwnd)) {
                     wakeHwnd = w.hwnd;
                     if (!IsIconic(w.hwnd)) break;
                 }
@@ -6011,7 +7872,7 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
     }
 
     m_extDropTargetAppIdx = -1;
-    m_extDropTargetAppPtr = nullptr;
+    m_extDropTargetId = 0;
     m_extDropHoverAppIdx = -1;
     m_extDropHoverStartMs = 0;
     m_insertGapSlot = DockLayout::ComputeDragInsertSlot(m_layout, vertical ? dipY : dipX, PinnedCount());
@@ -6025,7 +7886,7 @@ void DockWindow::HandleExternalDragLeave() {
     m_extDropStaleSec = 0.0f;
     m_extDropOverTrash = false;
     m_extDropTargetAppIdx = -1;
-    m_extDropTargetAppPtr = nullptr;
+    m_extDropTargetId = 0;
     m_extDropHoverAppIdx = -1;
     m_extDropHoverActivatedIdx = -1;
     m_extDropHoverStartMs = 0;
@@ -6035,120 +7896,67 @@ void DockWindow::HandleExternalDragLeave() {
     Wake();
 }
 
-void DockWindow::HandleExternalDrop(POINT screenPt, const std::vector<std::wstring>& paths) {
-    bool dropToTrash = m_extDropOverTrash;
-    int dropTargetAppIdx = m_extDropTargetAppIdx;
-    const ItemEntry* dropTargetAppPtr = m_extDropTargetAppPtr;
-    const int firstPin = static_cast<int>(FirstPinnedIndex());
-    const int maxPin = firstPin + static_cast<int>(PinnedCount());
-    int insertAt = maxPin;
-
-    auto isLaunchableShortcut = [](const std::wstring& p) {
-        const std::wstring low = AppResolver::NormalizeLower(p);
-        auto endsWith = [&](const wchar_t* ext) {
-            const size_t n = wcslen(ext);
-            return low.size() >= n && low.compare(low.size() - n, n, ext) == 0;
-        };
-        return endsWith(L".exe") || endsWith(L".lnk") || endsWith(L".url") ||
-               endsWith(L".bat") || endsWith(L".cmd") || endsWith(L".appref-ms");
-    };
-    bool allApps = !paths.empty();
-    for (const auto& p : paths) {
-        if (!isLaunchableShortcut(p)) {
-            allApps = false;
-            break;
-        }
-    }
-
-    bool resolvedOleTarget = false;
-    if (m_extDropActive && dropTargetAppIdx >= 0) {
-        int matchedIdx = -1;
-        if (dropTargetAppPtr != nullptr) {
-            for (size_t i = 0; i < m_items.size(); ++i) {
-                if (m_items[i].get() == dropTargetAppPtr) {
-                    matchedIdx = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
-        if (matchedIdx >= 0 &&
-            (m_items[static_cast<size_t>(matchedIdx)]->kind == DockSlotKind::Pinned ||
-             m_items[static_cast<size_t>(matchedIdx)]->kind == DockSlotKind::Recent) &&
-            !m_items[static_cast<size_t>(matchedIdx)]->config.target.empty() &&
-            !IsExistingDirectoryPath(m_items[static_cast<size_t>(matchedIdx)]->config.target)) {
-            dropTargetAppIdx = matchedIdx;
-            resolvedOleTarget = true;
-        } else {
-            dropTargetAppIdx = -1;
-        }
-    }
-    if (resolvedOleTarget) {
-        // OLE 悬停已校验并锁定目标应用图标
-    } else if (m_extDropActive && m_insertGapSlot >= 0 && dropTargetAppPtr == nullptr) {
-        insertAt = std::clamp(m_insertGapSlot, firstPin, maxPin);
-    } else {
-        // WM_DROPFILES（含跨级提权拖入）根据松手坐标精准判断回收站、目标 App 打开或固定插入位置
-        const float dipX = static_cast<float>(screenPt.x - m_windowLeftPx) / m_dpiScale;
-        const float dipY = static_cast<float>(screenPt.y - m_windowTopPx) / m_dpiScale;
-        const bool onMainDock = (dipX >= -24.0f && dipX <= m_containerDipW + 24.0f &&
-                                 dipY >= -24.0f && dipY <= m_containerDipH + 24.0f);
-        if (onMainDock) {
-            const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
-            int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-            if (hit < 0 && !allApps && !m_layout.items.empty()) {
-                const float maxDist = std::max(34.0f, m_config.iconSize * 0.72f);
-                float bestDist = maxDist;
-                for (size_t i = 0; i < m_layout.items.size() && i < m_items.size(); ++i) {
-                    if (!m_items[i] || m_items[i]->kind == DockSlotKind::Separator) continue;
-                    const auto& lay = m_layout.items[i];
-                    const float dAxis = vertical ? std::fabs(dipY - lay.centerY) : std::fabs(dipX - lay.centerX);
-                    const float dCross = vertical ? std::fabs(dipX - lay.centerX) : std::fabs(dipY - lay.centerY);
-                    if (dAxis < bestDist && dCross <= std::max(lay.width, lay.height) * 0.95f + 24.0f) {
-                        bestDist = dAxis;
-                        hit = static_cast<int>(i);
-                    }
-                }
-            }
-            const int trashIdx = FindTrashIndex();
-            if (trashIdx >= 0 && hit == trashIdx) {
-                dropToTrash = true;
-            } else if (!allApps && hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
-                       m_items[static_cast<size_t>(hit)] &&
-                       (m_items[static_cast<size_t>(hit)]->kind == DockSlotKind::Pinned ||
-                        m_items[static_cast<size_t>(hit)]->kind == DockSlotKind::Recent) &&
-                       !m_items[static_cast<size_t>(hit)]->config.target.empty() &&
-                       !IsExistingDirectoryPath(m_items[static_cast<size_t>(hit)]->config.target)) {
-                dropTargetAppIdx = hit;
-            } else {
-                const int rawSlot = DockLayout::ComputeDragInsertSlot(m_layout, vertical ? dipY : dipX, PinnedCount());
-                insertAt = std::clamp(rawSlot, firstPin, maxPin);
-            }
-        }
-    }
+bool DockWindow::HandleExternalDrop(POINT screenPt, const std::vector<std::wstring>& paths,
+                                    ExternalDropKind kind) {
+    const bool preview = m_extDropActive;
+    const bool trash = m_extDropOverTrash;
+    const uint64_t previewId = m_extDropTargetId;
+    const int gap = m_insertGapSlot;
+    const bool previewApp = m_extDropTargetAppIdx >= 0;
+    const auto epoch = m_inputEpoch;
     HandleExternalDragLeave();
+    if (paths.empty() || InputSuppressed() || epoch != m_inputEpoch) return false;
 
-    if (paths.empty()) return;
-
-    if (dropToTrash) {
-        Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
-        return;
+    const float x = static_cast<float>(screenPt.x - m_windowLeftPx) / m_dpiScale;
+    const float y = static_cast<float>(screenPt.y - m_windowTopPx) / m_dpiScale;
+    const bool hasSoftware = dock_drop_logic::AnySoftwareOrShortcutDrop(paths);
+    const int hit = ExternalDropHit(x, y, !hasSoftware);
+    const uint64_t shown = DisplayedActivationId(hit);
+    const int bin = FindTrashIndex();
+    const bool onBin = bin >= 0 && hit == bin && shown && ExactDropIcon(hit, screenPt);
+    if (kind == ExternalDropKind::Move) {
+        if (!preview || !trash || !onBin || !activation_click::Matches(previewId, shown)) return false;
+        return Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
     }
+    if (kind == ExternalDropKind::Copy && (!preview || trash || onBin)) return false;
+    if (kind == ExternalDropKind::Native && onBin)
+        return Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
+    if (hit >= 0 && (hit == bin || !shown)) return false;
+    if (kind == ExternalDropKind::Copy && previewApp && !activation_click::Matches(previewId, shown))
+        return false;
 
-    const bool hasSoftwareOrShortcut = dock_drop_logic::AnySoftwareOrShortcutDrop(paths);
-    if (!hasSoftwareOrShortcut && dropTargetAppIdx >= 0 &&
-        static_cast<size_t>(dropTargetAppIdx) < m_items.size() &&
-        m_items[static_cast<size_t>(dropTargetAppIdx)]) {
-        auto& targetItem = *m_items[static_cast<size_t>(dropTargetAppIdx)];
-        if (Launcher::OpenFilesWithApp(targetItem.config.target, paths, m_monitor)) {
-            if (m_config.enableBounce) {
-                targetItem.bouncesRemaining = 1;
-                targetItem.bounceElapsed = 0.0f;
-            }
+    if (!hasSoftware && shown && (kind == ExternalDropKind::Native || previewApp)) {
+        const auto& selected = *m_items[static_cast<size_t>(hit)];
+        if ((selected.kind == DockSlotKind::Pinned || selected.kind == DockSlotKind::Recent) &&
+            !selected.config.target.empty() && !IsExistingDirectoryPath(selected.config.target)) {
+            const auto target = selected.config.target;
+            if (!Launcher::OpenFilesWithApp(target, paths, m_monitor)) return false;
+            BounceIfStillCurrent(shown, 1);
             Wake();
-            return;
+            return true;
         }
     }
+    if (kind == ExternalDropKind::Copy && previewApp) return false;
+    const bool vertical = DockLayout::IsVertical(DockLayout::ParseOrientation(m_config.dockPosition));
+    const int insertAt = (kind == ExternalDropKind::Copy && gap >= 0) ? gap :
+                         DockLayout::ComputeDragInsertSlot(m_layout, vertical ? y : x, PinnedCount());
+    return PinDroppedItems(paths, insertAt);
+}
 
+void DockWindow::BounceIfStillCurrent(uint64_t activationId, int count) {
+    if (!m_config.enableBounce || !activationId) return;
+    for (const auto* entries : {&m_items, &m_offPrimaryItems}) {
+        for (const auto& current : *entries) {
+            if (current && activation_click::Matches(activationId, current->activationId)) {
+                current->bouncesRemaining = count;
+                current->bounceElapsed = 0.0f;
+                return;
+            }
+        }
+    }
+}
+
+bool DockWindow::PinDroppedItems(const std::vector<std::wstring>& paths, int insertAt) {
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
 
@@ -6182,7 +7990,10 @@ void DockWindow::HandleExternalDrop(POINT screenPt, const std::vector<std::wstri
 
         auto entry = CreateIconEntry(DockSlotKind::Pinned, cfg, ExtractItemIcon(cfg, extractPx));
         entry->appearance.Snap(0.05f);
-        m_items.insert(m_items.begin() + insertAt + offset, std::move(entry));
+        const int first = static_cast<int>(FirstPinnedIndex());
+        const int last = std::min<int>(static_cast<int>(m_items.size()), first + static_cast<int>(PinnedCount()));
+        const int position = std::clamp(insertAt + offset, std::min(first, last), last);
+        m_items.insert(m_items.begin() + position, std::move(entry));
         ++offset;
         added = true;
     }
@@ -6200,12 +8011,14 @@ void DockWindow::HandleExternalDrop(POINT screenPt, const std::vector<std::wstri
         m_settings.SyncConfig(m_config);
         Wake();
     }
+    return added || bouncedExisting;
 }
 
-bool DockWindow::IsTargetPinned(const std::wstring& target) const {
+bool DockWindow::IsTargetPinned(const std::wstring& target,const std::wstring* args) const {
     if (target.empty()) return false;
     const std::wstring lower = AppResolver::NormalizeLower(target);
     const std::wstring targetCanon = AppResolver::CanonicalAppKey(lower);
+    const bool shortcut = lower.size() >= 4 && lower.compare(lower.size() - 4, 4, L".lnk") == 0;
     std::wstring targetAumidLower;
     if (lower.rfind(L"shell:appsfolder\\", 0) == 0) {
         targetAumidLower = lower.substr(17);
@@ -6214,11 +8027,12 @@ bool DockWindow::IsTargetPinned(const std::wstring& target) const {
 
     // 极速 O(N) 纯内存匹配：零 COM / 零 Shell API / 零 .lnk 磁盘解析，彻底根治启动台翻页/开启动画卡顿！
     for (const auto& item : m_items) {
-        if (item->kind != DockSlotKind::Pinned) continue;
+        if (item->kind != DockSlotKind::Pinned || (args && item->config.args!=*args)) continue;
         if (AppResolver::NormalizeLower(item->config.target) == lower) return true;
         const auto& id = item->identity;
         if (!id.targetPath.empty() && AppResolver::NormalizeLower(id.targetPath) == lower) return true;
         if (!id.exePathLower.empty() && id.exePathLower == lower) return true;
+        if (shortcut || AppResolver::DifferentInstallations(id.exePathLower, lower)) continue;
         if (!targetAumidLower.empty() && !id.aumidLower.empty() && id.aumidLower == targetAumidLower) return true;
         if (!targetCanon.empty() && !id.canonicalKey.empty() && id.canonicalKey == targetCanon) return true;
         if (!targetStem.empty() && !id.exeNameLower.empty()) {
@@ -6240,7 +8054,7 @@ bool DockWindow::TogglePinFromLaunchpad(const DockItemConfig& cfg) {
     const std::wstring lower = AppResolver::NormalizeLower(cfg.target);
     const ResolvedAppIdentity probe = AppResolver::ResolveConfigTarget(cfg.target, cfg.name);
     for (size_t i = 0; i < m_items.size(); ++i) {
-        if (m_items[i]->kind != DockSlotKind::Pinned) continue;
+        if (m_items[i]->kind != DockSlotKind::Pinned || m_items[i]->config.args!=cfg.args) continue;
         const bool same =
             (AppResolver::NormalizeLower(m_items[i]->config.target) == lower) ||
             ((!probe.exePathLower.empty() || !probe.aumidLower.empty()) &&
@@ -6396,9 +8210,39 @@ void DockWindow::PinRecentItem(size_t index) {
     Wake();
 }
 
+void DockWindow::RememberRemoval(const DockItemConfig& item, size_t slot) {
+    const size_t first=FirstPinnedIndex();
+    m_lastRemoval=dock_undo::Removed{item,slot>first?slot-first:0,GetTickCount64()};
+    if (!m_fullscreenActive && !m_gameModeActive)
+        m_floatingTip.ShowTip(L"已取消固定 · 6 秒内右键分隔线或空白处撤销",m_monitor,m_config.dockPosition,
+                              m_config.iconSize,m_config.bottomMargin,m_theme,m_config.useAppleFont);
+}
+
+void DockWindow::RestoreRemoval(uint64_t timestamp) {
+    // The user may keep the menu open. Restore only the entry offered by that menu.
+    if (!m_lastRemoval || timestamp!=m_lastRemoval->at || m_dragPhase!=DragPhase::None) return;
+    const auto pos=m_lastRemoval->Position(m_config.pinned);
+    if (!pos || *pos>PinnedCount()) return;
+    const auto item=m_lastRemoval->item;
+    const int px=mathx::Clamp(static_cast<int>(std::ceil(m_config.iconSize*m_config.magnification*m_dpiScale)),128,256);
+    auto entry=CreateIconEntry(DockSlotKind::Pinned,item,ExtractItemIcon(item,px));
+    entry->appearance.Snap(.05f);
+    m_items.insert(m_items.begin()+static_cast<ptrdiff_t>(FirstPinnedIndex()+*pos),std::move(entry));
+    m_lastRemoval.reset();
+    SyncPinnedToConfig();
+    EnsureSeparator();
+    SyncRunningApps();
+    ReconcileVisualTree();
+    SyncSecondaryDockSlots();
+    m_layoutStructureChanged=true;
+    m_settings.SyncConfig(m_config);
+    Wake();
+}
+
 void DockWindow::UnpinItem(size_t index, bool withPuff, bool suppressRecent) {
     if (index >= m_items.size() || m_items[index]->kind != DockSlotKind::Pinned) return;
     (void)suppressRecent;
+    RememberRemoval(m_items[index]->config,index);
 
     if (withPuff && index < m_layout.items.size()) {
         const auto& l = m_layout.items[index];
@@ -6449,12 +8293,14 @@ void DockWindow::ChooseCustomIcon(const std::wstring& pinnedTarget) {
 
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
+    const std::wstring persisted = IconExtractor::PersistCustomIconCopy(fileBuf);
     for (auto& item : m_items) {
         if (item->kind == DockSlotKind::Pinned && item->config.target == pinnedTarget) {
-            item->config.customIcon = fileBuf;
+            item->config.customIcon = persisted;
             item->bitmap = ExtractItemIcon(item->config, extractPx);
             UploadItemSurface(*item);
             SyncPinnedToConfig();
+            m_settings.SyncConfig(m_config);
             SyncSecondaryDockSlots();
             Wake();
             break;
@@ -6471,6 +8317,7 @@ void DockWindow::ClearCustomIcon(const std::wstring& pinnedTarget) {
             item->bitmap = ExtractItemIcon(item->config, extractPx);
             UploadItemSurface(*item);
             SyncPinnedToConfig();
+            m_settings.SyncConfig(m_config);
             SyncSecondaryDockSlots();
             Wake();
             break;
@@ -6489,8 +8336,8 @@ void DockWindow::ShowPowerMenu(int anchorScreenX, int anchorScreenY) {
         {2, L"睡眠", true, false, false, false},
         {3, L"注销当前账户…", true, false, false, false},
         ContextMenuItem::Separator(),
-        {4, L"重新启动…", true, false, true, false},
-        {5, L"关机…", true, false, true, false},
+        {4, L"重启", true, false, true, false},
+        {5, L"关机", true, false, true, false},
     };
 
     m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale, [](int id) {
@@ -6517,33 +8364,37 @@ void DockWindow::ShowPowerMenu(int anchorScreenX, int anchorScreenY) {
                 }
                 break;
             case 4:
-                if (MessageBoxW(nullptr, L"确定要立即重新启动电脑吗？请先保存未保存的工作。",
-                                L"MacDock 电源中心",
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) ==
-                    IDYES) {
-                    if (!SystemAudio::RestartSystem(&err)) reportPowerFailure(L"重新启动", err);
-                }
+                // Item 4：取消「重启」二次确认弹窗，点击后直达系统重启指令
+                if (!SystemAudio::RestartSystem(&err)) reportPowerFailure(L"重启", err);
                 break;
             case 5:
-                if (MessageBoxW(nullptr, L"确定要立即关闭电脑吗？请先保存未保存的工作。",
-                                L"MacDock 电源中心",
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) ==
-                    IDYES) {
-                    if (!SystemAudio::ShutdownSystem(&err)) reportPowerFailure(L"关机", err);
-                }
+                // Item 4：取消「关机」二次确认弹窗，点击后直达系统关机指令
+                if (!SystemAudio::ShutdownSystem(&err)) reportPowerFailure(L"关机", err);
                 break;
         }
     });
 }
 
-void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchorScreenY) {
-    if (index >= m_items.size()) return;
-    const auto& item = *m_items[index];
-    if (item.kind == DockSlotKind::Separator) return;
+static void CloseSelectedWindows(const std::vector<TrackedWindow>& selected) {
+    std::unordered_set<HWND> seen;
+    bool refused = false;
+    for (const auto& w : selected) {
+        if (!seen.insert(w.hwnd).second) continue;
+        if (!w.IsCurrent() || !Launcher::CloseWindowGracefully(w.hwnd)) refused = true;
+    }
+    if (refused) Launcher::ReportExitUnverified();
+}
 
+void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchorScreenY) {
+    if (index >= m_items.size() || !m_items[index] || m_items[index]->kind == DockSlotKind::Separator)
+        return;
+    const auto requested = m_items[index]->activationId;
     m_tooltip.HideImmediately();
     m_preview.Hide();
     m_musicPopup.Hide();
+    if (index >= m_items.size() || !m_items[index] ||
+        !activation_click::Matches(requested, m_items[index]->activationId)) return;
+    const auto& item = *m_items[index];
 
     std::vector<ContextMenuItem> menu;
     if (item.kind == DockSlotKind::Launchpad) {
@@ -6616,7 +8467,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
         menu.push_back({kMenuCmdMoveLeft, L"向左移动位置（或直接拖拽）", true, false, false, false});
         menu.push_back({kMenuCmdMoveRight, L"向右移动位置（或直接拖拽）", true, false, false, false});
         menu.push_back({kMenuCmdHideRightMod, L"从程序坞隐藏音乐模块", true, false, true, false});
-        menu.push_back({kGlobalCmdSettings, L"音乐外观自由搭配设置…", true, false, false, false});
+        menu.push_back({kGlobalCmdSettings, L"音乐外观…", true, false, false, false});
         m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale, [this](int id) {
             if (id == kMenuCmdMusicOpenPlayer) OpenAssociatedMusicPlayer();
             else if (id == kMenuCmdMusicPlay) m_mediaSession.TogglePlayPause();
@@ -6787,8 +8638,12 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
         m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
                            [this, folder, title, anchorScreenX, anchorScreenY](int id) {
                                if (id == kMenuCmdOpen) {
-                                   m_stackPopup.Show(folder, title, anchorScreenX, anchorScreenY, m_theme,
-                                                     m_dpiScale);
+                                   const DockOrientation sOri = DockLayout::ParseOrientation(m_config.dockPosition);
+                                   const int stackSide = (sOri == DockOrientation::Top) ? 1 :
+                                                         (sOri == DockOrientation::Left) ? 2 :
+                                                         (sOri == DockOrientation::Right) ? 3 : 0;
+                                   m_stackPopup.Show(Str::ExpandEnv(folder), title, anchorScreenX, anchorScreenY,
+                                                     m_theme, m_dpiScale, stackSide);
                                } else if (id == kMenuCmdOpenFolder) {
                                    Launcher::Launch(folder);
                                } else if (id == kMenuCmdChooseStackFolder) {
@@ -6815,13 +8670,17 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
 
     if (item.kind == DockSlotKind::Minimized) {
         HWND targetHwnd = item.minimizedHwnd;
+        if (item.windows.empty() || item.windows.front().hwnd != targetHwnd ||
+            !item.windows.front().IsCurrent()) return;
+        const auto selected = item.windows.front();
         menu.push_back({kMenuCmdRestoreApp, L"恢复窗口", true, false, false, false});
         menu.push_back({kMenuCmdMaximizeApp, L"最大化窗口", true, false, false, false});
         menu.push_back(ContextMenuItem::Separator());
         menu.push_back({kMenuCmdCloseApp, L"关闭窗口", true, false, true, false});
         m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
-                           [this, targetHwnd, anchorScreenX, anchorScreenY](int id) {
-                               if (!targetHwnd || !IsWindow(targetHwnd)) {
+                           [this, selected, targetHwnd, anchorScreenX, anchorScreenY](int id) {
+                               if (!selected.IsCurrent()) {
+                                   if (id == kMenuCmdCloseApp) Launcher::ReportExitUnverified();
                                    SetTimer(m_renderHwnd, kTimerWindowSync, 30, nullptr);
                                    return;
                                }
@@ -6842,24 +8701,36 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
 
     const DockItemConfig cfgCopy = item.config;
     const DockSlotKind kindCopy = item.kind;
-    const std::vector<TrackedWindow> winCopy = item.windows;
-    const std::vector<DWORD> pidCopy = item.pids;
+    const std::vector<TrackedWindow> winCopy = DockActivationWindows(item.identity, item.kind, item.config.args, item.windows);
     const std::wstring recentKeyCopy = item.recentKey;
-    const bool bgAliveCopy = item.backgroundAlive;
+    const bool bgAliveCopy = item.backgroundAlive && !UsesOriginalDockEntry(item.identity, item.kind, item.config.args);
 
     bool anyMinimized = false;
     bool anyMaximized = false;
     bool anyNormalOrMax = false;
+    // Bind each command to the window that gave the menu its label.
+    // Window state can change while the menu is open; never switch siblings.
+    struct MenuTargets {
+        size_t restore = 0;
+        size_t minimize = 0;
+        size_t maximize = 0;
+    } menuTargets;
     if (!winCopy.empty()) {
         const size_t maxWins = std::min<size_t>(winCopy.size(), 6);
         for (size_t i = 0; i < maxWins; ++i) {
             const HWND wh = winCopy[i].hwnd;
             const bool isMin = winCopy[i].minimized || (wh && IsIconic(wh));
             const bool isMax = !isMin && (wh && IsZoomed(wh));
-            if (isMin) anyMinimized = true;
-            else {
+            if (isMin) {
+                if (!anyMinimized) menuTargets.restore = i;
+                anyMinimized = true;
+            } else {
+                if (!anyNormalOrMax) menuTargets.minimize = i;
                 anyNormalOrMax = true;
-                if (isMax) anyMaximized = true;
+                if (isMax && !anyMaximized) {
+                    menuTargets.maximize = i;
+                    anyMaximized = true;
+                }
             }
             menu.push_back({kMenuCmdWindowBase + static_cast<int>(i), winCopy[i].title, true,
                             winCopy[i].foreground, false, false});
@@ -6877,7 +8748,8 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
                                   (bg.pinKey == L"weixin" || bg.pinKey.rfind(L"weixin#", 0) == 0));
             const bool matchQn = (item.identity.canonicalKey == L"aliworkbench" &&
                                   bg.pinKey.rfind(L"aliworkbench#", 0) == 0);
-            if (matchWx || matchQn) {
+            if ((matchWx || matchQn) &&
+                AppResolver::MatchesTrayApp(item.identity, bg.exePath, bg.name, bg.pinKey)) {
                 hiddenMultiBg.push_back(bg);
             }
         }
@@ -6925,90 +8797,78 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
     menu.push_back({kMenuCmdUninstall, L"卸载此软件…", true, false, true, false});
 
     const ResolvedAppIdentity identityCopy = item.identity;
-    std::vector<DWORD> forceQuitPids = pidCopy;
-    if (bgAliveCopy || forceQuitPids.empty()) {
-        const auto allBg = TrayBridge::GetCachedBackgroundApps();
-        for (const auto& bg : allBg) {
-            if (bg.pid != 0 && AppResolver::MatchesTrayApp(identityCopy, bg.exePath, bg.name, bg.pinKey)) {
-                if (std::find(forceQuitPids.begin(), forceQuitPids.end(), bg.pid) == forceQuitPids.end()) {
-                    forceQuitPids.push_back(bg.pid);
-                }
+    // A background-only item has no tracked document windows. A unique, exact
+    // tray image and its ORIGINAL main/callback window must both be available.
+    std::vector<activation_close::Target> backgroundExit;
+    if (winCopy.empty() && bgAliveCopy) {
+        for (const auto& bg : TrayBridge::GetCachedBackgroundApps()) {
+            if (!activation_close::ExactImage(identityCopy.exePathLower, bg.exePath)) continue;
+            const auto proof = bg.mainProof ? bg.mainProof : bg.callbackProof;
+            if (bg.isMultiInstanceAccount || bg.pinKey.find(L'#') != std::wstring::npos ||
+                !backgroundExit.empty() || !proof ||
+                (proof.pid != bg.pid && std::find(bg.pids.begin(), bg.pids.end(), proof.pid) == bg.pids.end())) {
+                backgroundExit.clear();
+                break;
             }
+            backgroundExit.push_back({proof, bg.exePath});
         }
     }
     menu.push_back(ContextMenuItem::Separator());
     menu.push_back({9099, L"MacDock 偏好设置…", true, false, false, false});
     // 需求 6：将「强制退出」置于右键菜单最下方，贴合操作习惯
     if (!winCopy.empty() || bgAliveCopy) {
-        const bool canForceQuit = !forceQuitPids.empty() || !winCopy.empty() || !identityCopy.exeNameLower.empty();
+        const bool canForceQuit = !winCopy.empty() || bgAliveCopy;
         menu.push_back(ContextMenuItem::Separator());
         menu.push_back({kMenuCmdForceQuit, L"强制退出", canForceQuit, false, true, false});
     }
 
     m_contextMenu.Show(
         anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
-        [this, cfgCopy, kindCopy, winCopy, pidCopy, forceQuitPids, identityCopy, recentKeyCopy, anyMaximized,
-         bgAliveCopy, hiddenMultiBg](int id) {
+        [this, cfgCopy, kindCopy, winCopy, backgroundExit, identityCopy, recentKeyCopy, anyMaximized,
+         hiddenMultiBg, menuTargets](int id) {
             if (id >= 1200 && id < 1200 + static_cast<int>(hiddenMultiBg.size())) {
                 TrayBridge::ActivateOrLaunchBackgroundApp(hiddenMultiBg[id - 1200]);
                 return;
             }
             if (id >= kMenuCmdWindowBase &&
                 id < kMenuCmdWindowBase + static_cast<int>(winCopy.size())) {
-                RestoreOrActivateWindow(winCopy[id - kMenuCmdWindowBase].hwnd, 0, 0, m_monitor,
-                                        identityCopy.canonicalKey);
+                const auto& selected = winCopy[id - kMenuCmdWindowBase];
+                if (selected.IsCurrent())
+                    RestoreOrActivateWindow(selected.hwnd, 0, 0, m_monitor, identityCopy.canonicalKey);
                 return;
             }
-            auto wakeTrayByIdentity = [&]() -> bool {
-                auto tryFrom = [&](const std::vector<BackgroundTrayApp>& list) {
-                    for (const auto& bg : list) {
-                        if (AppResolver::MatchesTrayApp(identityCopy, bg.exePath, bg.name, bg.pinKey)) {
-                            if (TrayBridge::ActivateOrLaunchBackgroundApp(bg)) return true;
-                        }
-                    }
-                    return false;
-                };
-                const auto& mbApps = m_menuBar.BackgroundApps();
-                if (!mbApps.empty() && tryFrom(mbApps)) return true;
-                return tryFrom(TrayBridge::GetCachedBackgroundApps());
-            };
+            if ((id == kMenuCmdCloseApp || id == kMenuCmdForceQuit || id == kMenuCmdRestoreApp ||
+                 id == kMenuCmdMinimizeApp || id == kMenuCmdMaximizeApp) &&
+                std::any_of(winCopy.begin(), winCopy.end(), [](const auto& w) { return !w.IsCurrent(); })) {
+                if (id == kMenuCmdCloseApp || id == kMenuCmdForceQuit) Launcher::ReportExitUnverified();
+                SetTimer(m_renderHwnd, kTimerWindowSync, 30, nullptr);
+                return;
+            }
+            // Explicit account commands above already carry a selected tray
+            // identity. Generic commands must not guess an account by order.
             if (id == kMenuCmdOpen) {
-                if (winCopy.empty() && bgAliveCopy && wakeTrayByIdentity()) {
-                    return;
-                }
                 Launcher::Launch(cfgCopy.target, cfgCopy.args, m_monitor, cfgCopy.name);
             } else if (id == kMenuCmdRestoreApp) {
-                bool restoredAny = false;
-                for (const auto& w : winCopy) {
-                    if (w.hwnd && IsWindow(w.hwnd)) {
-                        RestoreOrActivateWindow(w.hwnd, 0, 0, m_monitor, identityCopy.canonicalKey);
-                        restoredAny = true;
-                        break;
-                    }
+                if (const auto* selected = DockRestoreWindow(identityCopy, kindCopy, winCopy, menuTargets.restore)) {
+                    if (selected->IsCurrent()) RestoreOrActivateWindow(selected->hwnd, 0, 0, m_monitor, identityCopy.canonicalKey);
+                } else if (!cfgCopy.target.empty()) {
+                    Launcher::Launch(cfgCopy.target, cfgCopy.args, m_monitor, cfgCopy.name);
                 }
-                if (!restoredAny) {
-                    if (!wakeTrayByIdentity()) {
-                        Launcher::Launch(cfgCopy.target, cfgCopy.args, m_monitor, cfgCopy.name);
-                    }
+            } else if (id == kMenuCmdMinimizeApp && !winCopy.empty()) {
+                const auto& w = winCopy[menuTargets.minimize];
+                if (!IsIconic(w.hwnd) && w.IsCurrent()) {
+                    if (m_config.enableMinimizeAnim) MinimizeHwndToDockWithGenie(w.hwnd);
+                    else Launcher::MinimizeWindow(w.hwnd);
                 }
-            } else if (id == kMenuCmdMinimizeApp) {
-                for (const auto& w : winCopy) {
-                    if (w.hwnd && IsWindow(w.hwnd) && !IsIconic(w.hwnd)) {
-                        if (m_config.enableMinimizeAnim) {
-                            MinimizeHwndToDockWithGenie(w.hwnd);
-                        } else {
-                            Launcher::MinimizeWindow(w.hwnd);
-                        }
-                        break;
-                    }
-                }
-            } else if (id == kMenuCmdMaximizeApp) {
-                for (const auto& w : winCopy) {
-                    if (w.hwnd && IsWindow(w.hwnd)) {
-                        ShowWindowAsync(w.hwnd, anyMaximized ? SW_RESTORE : SW_MAXIMIZE);
+            } else if (id == kMenuCmdMaximizeApp && !winCopy.empty()) {
+                const auto& w = winCopy[menuTargets.maximize];
+                if (anyMaximized) {
+                    if (IsZoomed(w.hwnd) && !IsIconic(w.hwnd) && w.IsCurrent() &&
+                        ShowWindowAsync(w.hwnd, SW_RESTORE) && w.IsCurrent()) {
                         Launcher::ActivateWindow(w.hwnd);
-                        break;
                     }
+                } else if (w.IsCurrent()) {
+                    Launcher::ActivateWindow(w.hwnd, nullptr, true);
                 }
             } else if (id == kMenuCmdOpenLocation) {
                 Launcher::OpenFileLocation(cfgCopy.target);
@@ -7045,21 +8905,15 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
             } else if (id == kMenuCmdUninstall) {
                 Launcher::UninstallApp(cfgCopy.name, cfgCopy.target);
             } else if (id == kMenuCmdCloseApp) {
-                std::vector<HWND> hs;
-                for (const auto& w : winCopy) hs.push_back(w.hwnd);
-                Launcher::CloseWindowsGracefully(hs);
+                CloseSelectedWindows(winCopy);
                 SetTimer(m_renderHwnd, kTimerWindowSync, 90, nullptr);
             } else if (id == kMenuCmdForceQuit) {
-                std::vector<HWND> hs;
-                hs.reserve(winCopy.size());
-                for (const auto& w : winCopy) {
-                    if (w.hwnd && IsWindow(w.hwnd)) hs.push_back(w.hwnd);
-                }
-                std::wstring exeHint = identityCopy.exePathLower.empty() ? identityCopy.exeNameLower
-                                                                         : identityCopy.exePathLower;
+                std::vector<activation_close::Target> targets = backgroundExit;
+                for (const auto& w : winCopy)
+                    targets.push_back({w.host, identityCopy.exePathLower});
                 HWND notifyHwnd = m_renderHwnd;
-                std::thread([pids = forceQuitPids, hs = std::move(hs), exeHint = std::move(exeHint),
-                             notifyHwnd]() {
+                const auto notifyProof = Launcher::CurrentWindowKey(notifyHwnd);
+                std::thread([targets = std::move(targets), notifyHwnd, notifyProof]() {
                     struct CoInitGuard {
                         HRESULT hr;
                         CoInitGuard() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
@@ -7068,12 +8922,12 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
                         }
                     } coGuard;
                     try {
-                        Launcher::ForceQuitProcesses(pids, hs, exeHint);
+                        Launcher::ForceQuitFromMenu(targets);
                         // 立即刷新后台托盘缓存并通知主线程同步 Dock + 菜单栏托盘状态，彻底消除进程已死但红点/托盘残留
                         TrayBridge::EnumerateBackgroundApps(64, true);
                     } catch (...) {
                     }
-                    if (notifyHwnd && IsWindow(notifyHwnd)) {
+                    if (activation_policy::Same(notifyProof, Launcher::CurrentWindowKey(notifyHwnd))) {
                         PostMessageW(notifyHwnd, kMsgForceQuitDone, 0, 0);
                     }
                 }).detach();
@@ -7105,45 +8959,71 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
          m_iphoneMirror.IsEngineRunning(), false, false},
         {kGlobalCmdWidgets, L"桌面小组件库 (12款 · 支持堆叠)…", true, m_config.desktopWidgetsEnabled, false, false},
     };
+    const uint64_t offeredRemoval=m_lastRemoval && m_lastRemoval->Available(GetTickCount64()) &&
+        m_lastRemoval->Position(m_config.pinned) ? m_lastRemoval->at : 0;
+    if (offeredRemoval) menu.insert(menu.begin()+1,ContextMenuItem{kGlobalCmdUndoPin,
+        L"撤销取消固定 · " + m_lastRemoval->item.name.substr(0,24),true,false,false,false});
     if (anyRightHidden) {
         menu.push_back({kGlobalCmdRestoreRightMods, L"恢复右侧已隐藏的功能模块", true, false, false, false});
     }
-    menu.insert(menu.end(), {
-        ContextMenuItem::Separator(),
+    // 模块9 #5：将原 31 行超长右键菜单精简为 13 行主菜单 + 2 个清晰子菜单，首项「偏好设置…」永远置顶可见且不溢屏！
+    ContextMenuItem suiteGroup;
+    suiteGroup.id = -101;
+    suiteGroup.label = L"桌面套件与快捷入口";
+    suiteGroup.enabled = true;
+    suiteGroup.children = {
         {kGlobalCmdLaunchpad, L"启动台 (支持添加应用 / 批量回收站)", true, false, false, false},
         {kGlobalCmdQuickSearch, L"极速全盘搜索与智能剪贴板（双击 Ctrl）", true, false, false, false},
         {kGlobalCmdSpotlight, L"Spotlight 聚焦搜索与计算器", true, false, false, false},
+        {kGlobalCmdMissionControl, L"调度中心 (Mission Control)", true, false, false, false},
+        ContextMenuItem::Separator(),
+        {kGlobalCmdControlCenter, L"液态玻璃控制中心", true, false, false, false},
+        {kGlobalCmdNotifCenter, L"MacDock 通知中心", true, false, false, false},
         {kGlobalCmdDesktopBoxes, L"macOS 桌面文件夹收纳框", true, m_config.desktopBoxesEnabled, false, false},
         {kGlobalCmdStageManager, L"120Hz 3D 台前调度 (Stage Manager)", true, m_config.stageManagerEnabled,
          false, false},
-        {kGlobalCmdMissionControl, L"调度中心 (Mission Control)", true, false, false, false},
-        {kGlobalCmdControlCenter, L"液态玻璃控制中心", true, false, false, false},
-        {kGlobalCmdNotifCenter, L"MacDock 通知中心", true, false, false, false},
         {kGlobalCmdDesktopIcons, L"显示桌面图标", true, SystemControl::AreDesktopIconsVisible(), false, false},
-        {kGlobalCmdMenuBar, L"顶部 macOS 菜单栏（点击可关闭/开启）", true, m_config.menuBarEnabled, false, false},
-        {kGlobalCmdDynamicIsland, L"灵动岛（内置独立小软件 · 与 Dock/Finder 零冲突）", true,
+        {kGlobalCmdMenuBar, L"顶部 macOS 菜单栏", true, m_config.menuBarEnabled, false, false},
+        {kGlobalCmdDynamicIsland, L"灵动岛（独立小软件 · 零冲突）", true,
          m_config.dynamicIslandEnabled && m_islandProcess.IsRunning(), false, false},
-        ContextMenuItem::Separator(),
+    };
+
+    ContextMenuItem behaviorGroup;
+    behaviorGroup.id = -102;
+    behaviorGroup.label = L"任务栏与隐藏行为";
+    behaviorGroup.enabled = true;
+    behaviorGroup.children = {
         {kGlobalCmdTaskbarKeep, L"任务栏：恢复并保留原生任务栏", true, mode == TaskbarMode::Keep, false, false},
         {kGlobalCmdTaskbarAppBar, L"任务栏：避让工作区 (AppBar)", true, mode == TaskbarMode::AppBar, false,
          false},
         {kGlobalCmdTaskbarHide, L"任务栏：彻底隐藏（默认保留工作区）", true, mode == TaskbarMode::Hide, false,
          false},
+        ContextMenuItem::Separator(),
         {kGlobalCmdSmartHide, L"Dock 智能自动隐藏", true, m_config.smartHide, false, false},
-        {kGlobalCmdDockHideOnMaximized, L"窗口最大化时仅隐藏 Dock（保留顶部菜单栏）", true,
+        {kGlobalCmdDockHideOnMaximized, L"窗口最大化时仅隐藏 Dock（保留顶部栏）", true,
          m_config.dockHideOnMaximized, false, false},
         {kGlobalCmdHideOnMaximized, L"窗口最大化时同时隐藏 Dock 与顶部栏", true, m_config.hideOnMaximized,
          false, false},
         {kGlobalCmdShowUnpinned, L"在程序坞显示未固定的运行中应用", true, m_config.showRunningUnpinned, false,
          false},
+    };
+
+    menu.push_back(ContextMenuItem::Separator());
+    menu.push_back(std::move(suiteGroup));
+    menu.push_back(std::move(behaviorGroup));
+    menu.insert(menu.end(), {
         ContextMenuItem::Separator(),
+        {kGlobalCmdOnboarding, L"核心功能上手引导（含偏好设置入口指引）…", true, false, false, false},
         {kGlobalCmdCheckUpdates, L"检查官网更新与开发者日志 (v" + verStr + L")…", true, false, false, false},
         {kGlobalCmdReload, L"重新加载配置", true, false, false, false},
         {kGlobalCmdExit, L"退出 MacDock", true, false, true, false},
     });
 
-    m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale, [this](int id) {
+    m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale, [this,offeredRemoval](int id) {
         switch (id) {
+            case kGlobalCmdUndoPin:
+                if (offeredRemoval) RestoreRemoval(offeredRemoval);
+                break;
             case kGlobalCmdSettings:
                 m_settings.Show(m_config, m_theme, m_dpiScale);
                 break;
@@ -7155,6 +9035,9 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
                 break;
             case kGlobalCmdIPhoneMirror:
                 ToggleIPhoneMirror();
+                break;
+            case kGlobalCmdOnboarding:
+                ShowOnboardingGuide(1);
                 break;
             case kGlobalCmdCheckUpdates:
                 m_settings.Show(m_config, m_theme, m_dpiScale, 7);
@@ -7262,10 +9145,21 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
                 m_settings.SyncConfig(m_config);
                 Wake();
                 break;
-            case kGlobalCmdReload:
-                ReloadConfig(DockConfig::LoadOrCreateDefault());
+            case kGlobalCmdReload: {
+                const auto cfg = DockConfig::LoadOrCreateDefault();
+                if (cfg.runtimeConfigUnavailable) {
+                    MessageBoxW(m_renderHwnd, L"暂时无法读取配置，已保留当前设置。请检查文件占用和访问权限后重试。",
+                                L"重新加载配置", MB_OK | MB_ICONWARNING);
+                } else {
+                    ReloadConfig(cfg);
+                }
                 break;
+            }
             case kGlobalCmdExit:
+                m_updateChecker.BeginShutdown();
+                m_shellCallbacksReady = false;
+                m_closingDisplays = true;
+                RetireSecondInstanceWake();
                 m_islandProcess.Stop();
                 m_iphoneMirror.StopEngine();
                 m_notificationFeed.ConfigureNativeToastSuppression(false, nullptr, 0, false, false, 0);
@@ -7279,10 +9173,10 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
 }
 
 void DockWindow::ToggleControlCenter() {
-    ToggleControlPanel(ControlPanelMode::Main, -1);
+    ToggleControlPanel(ControlPanelMode::Main, -1, -1);
 }
 
-void DockWindow::ToggleControlPanel(ControlPanelMode mode, int anchorScreenX) {
+void DockWindow::ToggleControlPanel(ControlPanelMode mode, int anchorScreenX, int anchorScreenY) {
     m_notificationCenter.Hide();
     m_trayPopup.Hide();
     m_spotlight.Hide();
@@ -7296,7 +9190,8 @@ void DockWindow::ToggleControlPanel(ControlPanelMode mode, int anchorScreenX) {
     st.desktopWidgetsEnabled = m_config.desktopWidgetsEnabled;
     float actDpi = m_dpiScale;
     HMONITOR actMon = ResolveActiveCursorMonitor(actDpi);
-    m_controlCenter.ToggleMode(mode, actMon, actDpi, m_theme, st, anchorScreenX);
+    m_controlCenter.ToggleMode(mode, actMon, actDpi, m_theme, st, anchorScreenX, anchorScreenY,
+                               m_menuBar.Position());
 }
 
 void DockWindow::ToggleNotificationCenter() {
@@ -7403,21 +9298,114 @@ void DockWindow::ToggleDesktopIcons() {
 }
 
 void DockWindow::ToggleTrayPopupAt(int anchorScreenX, int anchorScreenY, bool dropFromTop,
-                                   DockTrayPopupWindow::AnchorSource anchorSource) {
+                                   DockTrayPopupWindow::AnchorSource anchorSource, int sideMode) {
     m_controlCenter.Hide();
     m_notificationCenter.Hide();
     m_spotlight.Hide();
-    m_trayPopup.Toggle(anchorScreenX, anchorScreenY, dropFromTop, m_theme, m_dpiScale, anchorSource);
+    float actDpi = m_dpiScale;
+    if (HMONITOR anchorMon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST)) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(GetDpiForMonitor(anchorMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+            actDpi = static_cast<float>(dx) / 96.0f;
+        }
+    }
+    m_trayPopup.Toggle(anchorScreenX, anchorScreenY, dropFromTop, m_theme, actDpi, anchorSource, sideMode);
+}
+
+void DockWindow::ShowItemContextMenuForEntry(ItemEntry& item, int primaryIndexOrNeg, int anchorScreenX,
+                                             int anchorScreenY, HMONITOR clickMonitor) {
+    if (primaryIndexOrNeg >= 0 && static_cast<size_t>(primaryIndexOrNeg) < m_items.size()) {
+        ShowItemContextMenu(static_cast<size_t>(primaryIndexOrNeg), anchorScreenX, anchorScreenY);
+        return;
+    }
+    const auto requested = item.activationId;
+    DismissPreview(false);
+    m_tooltip.HideImmediately();
+    m_musicPopup.Hide();
+    m_trayPopup.Hide();
+    m_stackPopup.Hide();
+    const auto* current = ResolveItemBySlotToken(primaryIndexOrNeg);
+    if (!current || !activation_click::Matches(requested, current->activationId)) return;
+
+    std::vector<ContextMenuItem> menu;
+    if (item.kind == DockSlotKind::Minimized) {
+        const HWND minH = item.minimizedHwnd;
+        if (item.windows.empty() || item.windows.front().hwnd != minH ||
+            !item.windows.front().IsCurrent()) return;
+        const auto selected = item.windows.front();
+        menu.push_back({1, L"还原窗口", true, false, false, false});
+        menu.push_back({2, L"最大化窗口", true, false, false, false});
+        menu.push_back(ContextMenuItem::Separator());
+        menu.push_back({3, L"关闭窗口", true, false, true, false});
+        m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
+                           [this, minH, selected, clickMonitor](int id) {
+                               if (!selected.IsCurrent()) {
+                                   if (id == 3) Launcher::ReportExitUnverified();
+                                   return;
+                               }
+                               if (id == 1) RestoreOrActivateWindow(minH, 0, 0, clickMonitor);
+                               else if (id == 2) Launcher::ActivateWindow(minH, clickMonitor, true);
+                               else if (id == 3) Launcher::CloseWindowGracefully(minH);
+                               if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 140, nullptr);
+                           },
+                           ContextMenuSource::Dock);
+        return;
+    }
+    const std::wstring target = item.config.target;
+    const std::wstring args = item.config.args;
+    const std::wstring name = item.config.name;
+    const std::vector<TrackedWindow> wins = DockActivationWindows(item.identity, item.kind, item.config.args, item.windows);
+    const auto identity = item.identity;
+    const auto kind = item.kind;
+    menu.push_back({1, L"打开 / 切换到窗口", !wins.empty() || !target.empty(), false, false, false});
+    menu.push_back({2, L"新开一个实例", !target.empty(), false, false, false});
+    menu.push_back(ContextMenuItem::Separator());
+    menu.push_back({3, L"退出此应用", !wins.empty(), false, true, false});
+    m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
+                       [this, target, args, name, wins, clickMonitor, identity, kind](int id) {
+                           if ((id == 1 || id == 3) &&
+                               std::any_of(wins.begin(), wins.end(), [](const auto& w) { return !w.IsCurrent(); })) {
+                               if (id == 3) Launcher::ReportExitUnverified();
+                               return;
+                           }
+                           if (id == 1) {
+                               if (const auto* selected = DockRestoreWindow(identity, kind, wins, 0)) {
+                                   if (selected->IsCurrent()) RestoreOrActivateWindow(selected->hwnd, 0, 0, clickMonitor);
+                               } else if (!target.empty()) {
+                                   Launcher::Launch(target, args, clickMonitor, name);
+                               }
+                           } else if (id == 2 && !target.empty()) {
+                               Launcher::Launch(target, args, clickMonitor, name);
+                           } else if (id == 3) {
+                               CloseSelectedWindows(wins);
+                               if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 180, nullptr);
+                           }
+                       },
+                       ContextMenuSource::Dock);
 }
 
 void DockWindow::HandleSlotLeftClick(size_t hit, int anchorCenterX, int anchorEdgeY, HMONITOR clickMonitor) {
     if (hit >= m_items.size()) return;
-    auto& item = *m_items[hit];
+    HandleItemEntryLeftClick(*m_items[hit], anchorCenterX, anchorEdgeY, clickMonitor);
+}
+
+void DockWindow::HandleItemEntryLeftClick(ItemEntry& item, int anchorCenterX, int anchorEdgeY, HMONITOR clickMonitor) {
     const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool hadAttention = item.needsAttention;
     const HWND attnHwnd = item.lastAttentionHwnd;
     const std::wstring attnSession = item.lastAttentionSession;
+    const uint64_t activationId = item.activationId;
+    const auto epoch = m_inputEpoch;
+    const auto stillSelected = [this, activationId, epoch, selected = &item]() {
+        if (epoch != m_inputEpoch || !activationId) return false;
+        for (const auto* list : {&m_items, &m_offPrimaryItems}) {
+            for (const auto& current : *list)
+                if (current && current.get() == selected && current->activationId == activationId) return true;
+        }
+        return false;
+    };
     ClearAttentionForItem(item);
+    if (!stillSelected()) return;
 
     float clickDpi = m_dpiScale;
     if (clickMonitor && clickMonitor != m_monitor) {
@@ -7441,16 +9429,10 @@ void DockWindow::HandleSlotLeftClick(size_t hit, int anchorCenterX, int anchorEd
         ToggleLaunchpad();
     } else if (item.kind == DockSlotKind::IPhoneMirror) {
         ToggleIPhoneMirror();
-        if (m_config.enableBounce) {
-            item.bouncesRemaining = 1;
-            item.bounceElapsed = 0.0f;
-        }
+        BounceIfStillCurrent(activationId, 1);
     } else if (item.kind == DockSlotKind::Music) {
         OpenAssociatedMusicPlayer();
-        if (m_config.enableBounce) {
-            item.bouncesRemaining = 2;
-            item.bounceElapsed = 0.0f;
-        }
+        BounceIfStillCurrent(activationId, 2);
     } else if (item.kind == DockSlotKind::Tray) {
         m_trayPopup.Toggle(anchorCenterX, anchorEdgeY, isTopDock, m_theme, clickDpi,
                            DockTrayPopupWindow::AnchorSource::Dock, sideMode);
@@ -7463,31 +9445,39 @@ void DockWindow::HandleSlotLeftClick(size_t hit, int anchorCenterX, int anchorEd
     } else if (item.kind == DockSlotKind::Stack ||
                (item.kind == DockSlotKind::Pinned && item.windows.empty() &&
                 IsExistingDirectoryPath(item.config.target))) {
+        const auto config = item.config;
         if (shiftHeld) {
-            Launcher::Launch(item.config.target, L"", launchMon);
+            Launcher::Launch(config.target, L"", launchMon);
         } else {
-            m_stackPopup.Show(Str::ExpandEnv(item.config.target), item.config.name, anchorCenterX, anchorEdgeY,
+            m_stackPopup.Show(Str::ExpandEnv(config.target), config.name, anchorCenterX, anchorEdgeY,
                               m_theme, clickDpi, sideMode);
         }
     } else if (item.kind == DockSlotKind::Minimized) {
-        RestoreOrActivateWindow(item.minimizedHwnd, anchorCenterX, genieCenterY, clickMonitor);
+        const HWND minH = item.minimizedHwnd;
+        if (item.windows.empty() || item.windows.front().hwnd != minH || !item.windows.front().IsCurrent()) {
+            if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 45, nullptr);
+            return;
+        }
+        const std::wstring minAppKey = item.identity.canonicalKey;
+        RestoreOrActivateWindow(minH, anchorCenterX, genieCenterY, clickMonitor, minAppKey);
+        if (m_renderHwnd) {
+            SetTimer(m_renderHwnd, kTimerWindowSync, 140, nullptr);
+        }
     } else {
         // Item 19 修复：点击 Dock 中的「灵动岛」或「MacDock」图标时直接走进程内/轻量 IPC，
         // 绝不重新拉起子进程或回写旧 config.json 覆盖刘海形态与自动收缩设置！
         const MacSystemIconKind sysKind = MacAppIcons::Identify(item.config.target, item.config.name);
         if (sysKind == MacSystemIconKind::DynamicIslandApp) {
-            if (HWND hIsl = FindWindowW(L"MacDockStandaloneIslandWindow", nullptr)) {
+            if (HWND hIsl = island_ipc::FindManagedIslandWindow()) {
                 PostMessageW(hIsl, WM_APP + 100, 0, 0);
             } else {
                 m_config.dynamicIslandEnabled = true;
+                EnqueueConfigSave(m_config);
                 m_islandProcess.SyncState(true);
                 ApplySuiteModules(kSuiteMenuBar);
                 m_settings.SyncConfig(m_config);
             }
-            if (m_config.enableBounce) {
-                item.bouncesRemaining = 1;
-                item.bounceElapsed = 0.0f;
-            }
+            BounceIfStillCurrent(activationId, 1);
             return;
         }
         if (item.identity.exeNameLower == L"macdock.exe") {
@@ -7495,65 +9485,140 @@ void DockWindow::HandleSlotLeftClick(size_t hit, int anchorCenterX, int anchorEd
             return;
         }
 
+        // Item 5 核心修复：实时查询系统当前前台窗口（含 owned 对话框/子弹窗归属根窗），并过滤非最小化 DWMWA_CLOAKED 幽灵窗；
+        // 若缓存 item.windows 尚未来得及刷新（例如刚点击打开还未移开鼠标就再次点击收起），执行零破坏的实时 WindowTracker 快检！
+        HWND liveFgNow = GetForegroundWindow();
+        HWND liveFgRootOwner = liveFgNow ? GetAncestor(liveFgNow, GA_ROOTOWNER) : nullptr;
+        const auto liveForeground = Launcher::CurrentWindowKey(liveFgNow);
+        const auto liveOwner = Launcher::CurrentWindowKey(liveFgRootOwner);
+
+        auto isNonIconicCloaked = [](HWND h) -> bool {
+            if (!h || IsIconic(h)) return false;
+            DWORD clk = 0;
+            return SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &clk, sizeof(clk))) && clk != 0;
+        };
+
         std::vector<dock_sync::AppWindowCandidate> candidates;
-        for (const auto& w : item.windows) {
-            if (w.hwnd && IsWindow(w.hwnd) && IsWindowVisible(w.hwnd)) {
-                dock_sync::AppWindowCandidate cand;
-                cand.hwnd = reinterpret_cast<uintptr_t>(w.hwnd);
-                cand.title = w.title;
-                wchar_t cls[96]{};
-                GetClassNameW(w.hwnd, cls, ARRAYSIZE(cls));
-                cand.className = cls;
-                cand.isMinimized = (IsIconic(w.hwnd) != FALSE);
-                cand.isForeground = w.foreground;
-                candidates.push_back(std::move(cand));
+        std::vector<TrackedWindow> candidateWindows;
+        const auto stillCurrent = [&](HWND hwnd) {
+            return stillSelected() &&
+                   std::any_of(candidateWindows.begin(), candidateWindows.end(), [hwnd](const TrackedWindow& w) {
+                       return w.hwnd == hwnd && w.IsCurrent();
+                   });
+        };
+        bool staleWindow = false;
+        const bool filterByClickMon = m_config.dockPerMonitorApps && (clickMonitor != nullptr);
+        auto collectCandidatesFrom = [&](const std::vector<TrackedWindow>& list) {
+            for (const auto& w : list) {
+                if (filterByClickMon && w.monitor && w.monitor != clickMonitor) continue;
+                if (!MatchesDockActivationTarget(item.identity, item.kind, w)) continue;
+                if (!IsDockPrimaryPanel(item.identity, item.kind, w)) continue;
+                if (!w.IsCurrent()) {
+                    staleWindow = true;
+                    continue;
+                }
+                if (w.hwnd && IsWindow(w.hwnd) && IsWindowVisible(w.hwnd) && !isNonIconicCloaked(w.hwnd)) {
+                    dock_sync::AppWindowCandidate cand;
+                    cand.hwnd = reinterpret_cast<uintptr_t>(w.hwnd);
+                    cand.title = w.title;
+                    wchar_t cls[96]{};
+                    GetClassNameW(w.hwnd, cls, ARRAYSIZE(cls));
+                    cand.className = cls;
+                    cand.isMinimized = (IsIconic(w.hwnd) != FALSE);
+                    cand.isForeground = !cand.isMinimized &&
+                        activation_policy::OwnsFocus(w.host, liveForeground, liveOwner);
+                    candidateWindows.push_back(w);
+                    candidates.push_back(std::move(cand));
+                }
+            }
+        };
+
+        const auto& srcWins =
+            (filterByClickMon && item.kind == DockSlotKind::Pinned && !item.allWindows.empty()) ? item.allWindows
+                                                                                                : item.windows;
+        const bool originalEntry = UsesOriginalDockEntry(item.identity, item.kind, item.config.args);
+        if (!originalEntry) collectCandidatesFrom(srcWins);
+        if (!originalEntry && candidates.empty()) {
+            // Recheck a transient loss of proof once in this same click, but
+            // never let a stale HWND turn into a sibling or a new process.
+            std::vector<TrackedWindow> retryOriginal;
+            if (staleWindow) retryOriginal = srcWins;
+            m_windowTracker.Refresh();
+            if (!stillSelected()) return;
+            const auto currentFg = GetForegroundWindow();
+            if ((liveFgNow || currentFg) &&
+                !activation_policy::Same(liveForeground, Launcher::CurrentWindowKey(currentFg))) return;
+            if (staleWindow) {
+                collectCandidatesFrom(retryOriginal);
+            } else {
+                for (const auto& app : m_windowTracker.Apps()) {
+                    if (AppResolver::MatchesActivationTarget(item.identity, app.exePath, app.aumid)) {
+                        collectCandidatesFrom(app.windows);
+                    }
+                }
+            }
+            if (candidates.empty() && staleWindow) {
+                if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 45, nullptr);
+                return;
             }
         }
+
+        // Keep shell and animation arguments independent of a vector that may
+        // be rebuilt in a nested UI callback during launch or restoration.
+        const auto launchConfig = item.config;
+        const auto appKey = item.identity.canonicalKey;
         const bool isWeChatMainOnlyApp =
             (item.identity.canonicalKey == L"wechat" || item.identity.canonicalKey == L"qq" ||
              item.identity.canonicalKey == L"tim" || item.identity.canonicalKey == L"aliworkbench" ||
              item.identity.exeNameLower == L"weixin.exe" || item.identity.exeNameLower == L"wechat.exe" ||
              item.identity.exeNameLower == L"qq.exe" || item.identity.exeNameLower == L"tim.exe" ||
              item.identity.exeNameLower == L"aliworkbench.exe" || item.identity.exeNameLower == L"aliim.exe");
-        const bool isTrayCapableApp =
-            isWeChatMainOnlyApp || item.identity.canonicalKey == L"cloudmusic" ||
-            item.identity.canonicalKey == L"qqmusic" || item.identity.canonicalKey == L"douyin" ||
-            item.identity.canonicalKey == L"workbuddy" || item.identity.canonicalKey == L"telegram" ||
-            item.identity.canonicalKey == L"feishu" || item.identity.canonicalKey == L"dingtalk" ||
-            item.identity.canonicalKey == L"pddworkbench" || item.identity.canonicalKey == L"steam" ||
-            item.identity.canonicalKey == L"leagueoflegends_client" ||
-            item.identity.exeNameLower == L"cloudmusic.exe" || item.identity.exeNameLower == L"qqmusic.exe" ||
-            item.identity.exeNameLower == L"douyin.exe" || item.identity.exeNameLower == L"workbuddy.exe" ||
-            tray_wake::IsPddMerchantExeName(item.identity.exeNameLower) ||
-            item.identity.exeNameLower == L"leagueclientux.exe" || item.identity.exeNameLower == L"leagueclient.exe";
-        const bool trayAlive = item.backgroundAlive || IsBackgroundTrayAliveForIdentity(item.identity);
+        const bool trayAlive = !originalEntry && (item.backgroundAlive || IsBackgroundTrayAliveForIdentity(item.identity));
         const uint64_t nowClickMs = GetTickCount64();
-        const auto itWake = m_itemLastWakeMs.find(&item);
-        // BUG 2 & BUG 5 防线：刚唤醒/恢复窗口的 1200ms 保护期内禁止反向折叠最小化（覆盖 Genie 动画及 Qt6 恢复期）
+        // Debounce only this slot, not all installations sharing a family.
+        const std::wstring wakeKey = std::to_wstring(activationId);
+        if (m_itemLastWakeMs.size() > 64) {
+            for (auto itPrune = m_itemLastWakeMs.begin(); itPrune != m_itemLastWakeMs.end();) {
+                if (nowClickMs - itPrune->second > 60000) itPrune = m_itemLastWakeMs.erase(itPrune);
+                else ++itPrune;
+            }
+        }
+        const auto itWake = !wakeKey.empty() ? m_itemLastWakeMs.find(wakeKey) : m_itemLastWakeMs.end();
+        // Item 5 核心修复：将防手抖保护期收敛至 280ms，且以稳定应用键索引替代裸指针杜绝 ABA 误吞点击！
         const bool allowFgMinimize =
-            (itWake == m_itemLastWakeMs.end()) || (nowClickMs - itWake->second >= 1200);
+            (itWake == m_itemLastWakeMs.end()) || (nowClickMs - itWake->second >= 280);
+
+        uintptr_t effFgForDecision = reinterpret_cast<uintptr_t>(liveFgNow);
+        for (const auto& c : candidates) {
+            if (c.isForeground && !c.isMinimized) {
+                effFgForDecision = c.hwnd;
+                break;
+            }
+        }
 
         const dock_sync::AppClickDecision decision = dock_sync::SelectAppClickDecision(
             candidates, isWeChatMainOnlyApp, hadAttention, reinterpret_cast<uintptr_t>(attnHwnd), attnSession,
-            reinterpret_cast<uintptr_t>(GetForegroundWindow()), trayAlive, allowFgMinimize);
-
-        // Item 4：若当前前台是全屏应用（且非游戏模式），点击当前全屏应用图标应退出全屏；
-        // 点击其他应用图标时，先将挡在最前的全屏置顶窗让位，再平滑激活目标应用！
-        HWND curFgBeforeClick = GetForegroundWindow();
-        const bool curFgIsFullscreen =
-            curFgBeforeClick && IsWindow(curFgBeforeClick) &&
-            Launcher::IsWindowFullscreenOnMonitor(curFgBeforeClick);
+            effFgForDecision, trayAlive, allowFgMinimize);
 
         if (decision.action == dock_sync::AppClickAction::ActivateHwnd && decision.targetHwnd != 0) {
             HWND targetAct = reinterpret_cast<HWND>(decision.targetHwnd);
-            m_itemLastWakeMs[&item] = nowClickMs;
-            if (curFgIsFullscreen && curFgBeforeClick != targetAct &&
-                (GetWindowLongPtrW(curFgBeforeClick, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-                ShowWindowAsync(curFgBeforeClick, SW_MINIMIZE);
+            if (!stillCurrent(targetAct)) return;
+            const bool wasIconicBeforeWake = (IsIconic(targetAct) != FALSE);
+            const bool wasAlreadyFg = (reinterpret_cast<uintptr_t>(targetAct) == effFgForDecision) && !wasIconicBeforeWake;
+            if (!wasAlreadyFg) {
+                if (wasIconicBeforeWake && !wakeKey.empty()) {
+                    m_itemLastWakeMs[wakeKey] = nowClickMs;
+                }
+                RestoreOrActivateWindow(targetAct, anchorCenterX, genieCenterY, clickMonitor, appKey);
             }
-            RestoreOrActivateWindow(targetAct, anchorCenterX, genieCenterY, clickMonitor, item.identity.canonicalKey);
+            if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 140, nullptr);
         } else if (decision.action == dock_sync::AppClickAction::MinimizeHwnd && decision.targetHwnd != 0) {
             HWND targetMin = reinterpret_cast<HWND>(decision.targetHwnd);
+            if (!stillCurrent(targetMin) || !Launcher::CanCollapseWindow(targetMin)) return;
+            if (!wakeKey.empty()) m_itemLastWakeMs.erase(wakeKey);
+            if (Launcher::IsElevatedWindow(targetMin)) {
+                return;
+            }
             if (Launcher::IsWindowFullscreenOnMonitor(targetMin)) {
                 // Item 4：全屏应用点击自身 Dock 图标 -> 直接退出全屏并保留在桌面，不最小化！
                 Launcher::ExitWindowFullscreen(targetMin);
@@ -7561,64 +9626,49 @@ void DockWindow::HandleSlotLeftClick(size_t hit, int anchorCenterX, int anchorEd
                 return;
             }
             const HMONITOR genieMon = clickMonitor ? clickMonitor : m_monitor;
-            const bool bypassGenieMin = ShouldBypassGenieMinimize(targetMin, item.identity.canonicalKey);
+            const bool bypassGenieMin = ShouldBypassGenieMinimize(targetMin, appKey);
             if (m_config.enableMinimizeAnim && !bypassGenieMin) {
                 if (m_genie.MinimizeWindowWithGenie(targetMin, anchorCenterX, genieCenterY, genieMon)) {
                     Wake();
-                } else {
+                } else if (stillSelected() && stillCurrent(targetMin) && Launcher::CanCollapseWindow(targetMin)) {
                     Launcher::MinimizeWindow(targetMin);
                 }
             } else if (Launcher::MinimizeWindow(targetMin)) {
                 if (!bypassGenieMin) {
-                    TriggerMinimizeTrailForSlot(hit, targetMin);
+                    for (size_t si = 0; si < m_items.size(); ++si) {
+                        if (m_items[si] && m_items[si]->activationId == activationId) {
+                            TriggerMinimizeTrailForSlot(si, targetMin);
+                            break;
+                        }
+                    }
                 } else if (m_config.enableBounce) {
-                    item.bouncesRemaining = 1;
-                    item.bounceElapsed = 0.0f;
+                    BounceIfStillCurrent(activationId, 1);
                     Wake();
                 }
             }
-        } else if (decision.action == dock_sync::AppClickAction::WakeBackgroundTray &&
-                   TryWakeBackgroundTrayApp(item)) {
-            m_itemLastWakeMs[&item] = nowClickMs;
-            if (m_config.enableBounce) {
-                item.bouncesRemaining = 1;
-                item.bounceElapsed = 0.0f;
-            }
-        } else if (!candidates.empty()) {
-            HWND targetAct = reinterpret_cast<HWND>(candidates[0].hwnd);
-            if (curFgIsFullscreen && curFgBeforeClick == targetAct) {
-                Launcher::ExitWindowFullscreen(targetAct);
-                SetTimer(m_renderHwnd, kTimerWindowSync, 140, nullptr);
+            if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 160, nullptr);
+        } else if (stillSelected() &&
+                   (decision.action == dock_sync::AppClickAction::WakeBackgroundTray || candidates.empty())) {
+            // One intent, one resolver. It owns the original shortcut/args,
+            // live-window checks, unique tray target and asynchronous receipt.
+            // A false result must not dispatch again or activate a chat child.
+            if (launchConfig.target.empty()) {
+                Launcher::ReportTrayStatus(Launcher::kTrayChanged);
                 return;
             }
-            if (curFgIsFullscreen && curFgBeforeClick != targetAct &&
-                (GetWindowLongPtrW(curFgBeforeClick, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-                ShowWindowAsync(curFgBeforeClick, SW_MINIMIZE);
-            }
-            m_itemLastWakeMs[&item] = nowClickMs;
-            RestoreOrActivateWindow(targetAct, anchorCenterX, genieCenterY, clickMonitor, item.identity.canonicalKey);
-        } else if (isTrayCapableApp && TryWakeBackgroundTrayApp(item)) {
-            // 针对微信 / 网易云 / QQ / 千牛等已收起在后台托盘的程序，强制优先唤醒后台主窗口，绝不漏响应或开启新登录窗！
-            m_itemLastWakeMs[&item] = nowClickMs;
-            if (m_config.enableBounce) {
-                item.bouncesRemaining = 1;
-                item.bounceElapsed = 0.0f;
-            }
-        } else if (Launcher::Launch(item.config.target, item.config.args, launchMon, item.config.name)) {
-            if (curFgIsFullscreen &&
-                (GetWindowLongPtrW(curFgBeforeClick, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-                ShowWindowAsync(curFgBeforeClick, SW_MINIMIZE);
-            }
-            m_itemLastWakeMs[&item] = nowClickMs;
-            const std::wstring targetLower = AppResolver::NormalizeLower(item.config.target);
-            if (!targetLower.empty()) {
-                m_config.launchpadUseCounts[targetLower] += 1;
-                // 延迟异步落盘（受管队列合并写盘），避免每次点击启动应用都在 UI 主线程触发同步 MOVEFILE_WRITE_THROUGH 卡顿！
-                EnqueueConfigSave(m_config);
-            }
-            if (m_config.enableBounce) {
-                item.bouncesRemaining = 4;
-                item.bounceElapsed = 0.0f;
+            if (!Launcher::Launch(launchConfig.target, launchConfig.args, launchMon, launchConfig.name)) return;
+            m_itemLastWakeMs[wakeKey] = nowClickMs;
+            if (trayAlive) {
+                BounceIfStillCurrent(activationId, 1);
+                if (m_renderHwnd) SetTimer(m_renderHwnd, kTimerWindowSync, 180, nullptr);
+            } else {
+                const std::wstring targetLower = AppResolver::NormalizeLower(launchConfig.target);
+                if (!targetLower.empty()) {
+                    spotlight_catalog::RecordUse(m_config.launchpadUseCounts,
+                                                 spotlight_catalog::PreferenceKey(targetLower,launchConfig.args));
+                    EnqueueConfigSave(m_config);
+                }
+                BounceIfStillCurrent(activationId, 4);
             }
         }
     }
@@ -7652,6 +9702,7 @@ void DockWindow::TogglePinTrayApp(const std::wstring& pinKey) {
     } else {
         m_config.pinnedTrayApps.push_back(pinKey);
     }
+    m_settings.SyncConfig(m_config);
     SaveConfigSync(m_config);
     m_menuBar.SyncTrayPreferences(m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps);
     for (auto& sb : m_secondaryMenuBars) {
@@ -7662,6 +9713,7 @@ void DockWindow::TogglePinTrayApp(const std::wstring& pinKey) {
 void DockWindow::SetTrayCollapsed(bool collapsed) {
     if (m_config.menuBarTrayCollapsed == collapsed) return;
     m_config.menuBarTrayCollapsed = collapsed;
+    m_settings.SyncConfig(m_config);
     SaveConfigSync(m_config);
     m_menuBar.SyncTrayPreferences(m_config.menuBarTrayCollapsed, m_config.pinnedTrayApps);
     for (auto& sb : m_secondaryMenuBars) {
@@ -7670,15 +9722,148 @@ void DockWindow::SetTrayCollapsed(bool collapsed) {
 }
 
 void DockWindow::ToggleNativeTaskbarTemporary() {
-    const bool currentlyHidden = m_taskbar.IsSystemTaskbarHidden();
-    m_taskbar.SetSystemTaskbarTemporaryVisible(currentlyHidden);
+    const bool isHideMode = (ParseTaskbarMode(m_config.taskbarMode) == TaskbarMode::Hide);
+    const auto action = workarea_logic::DecideTaskbarToggleAction(
+        isHideMode, m_taskbar.IsSystemTaskbarHidden(), m_taskbar.IsSystemTaskbarTemporaryVisible());
+
+    if (action == workarea_logic::TaskbarToggleAction::SwitchToHideMode) {
+        // 用户当前处于保留/共存任务栏模式（keep/appbar）时点击「隐藏 Windows 原生任务栏」，
+        // 直接将配置切换为 hide 并立即接管隐藏，彻底根治按钮显示「隐藏」但点击毫无反应的问题！
+        m_config.taskbarMode = L"hide";
+        SaveConfigSync(m_config);
+        m_workAreaRepairRetries = 0;
+        m_taskbar.SetSystemTaskbarTemporaryVisible(false);
+        ApplyTaskbarMode();
+        m_settings.SyncConfig(m_config);
+    } else if (action == workarea_logic::TaskbarToggleAction::ShowTemporarily) {
+        m_taskbar.SetSystemTaskbarTemporaryVisible(true);
+    } else {
+        m_workAreaRepairRetries = 0;
+        m_taskbar.SetSystemTaskbarTemporaryVisible(false);
+        ApplyTaskbarMode();
+    }
+
+    m_lastInputRectPx = {};
+    SyncInputWindowBounds(m_layout);
+    CheckOcclusion();
 }
 
 void DockWindow::RestoreSystemTaskbarPermanent() {
     m_config.taskbarMode = L"keep";
     SaveConfigSync(m_config);
+    m_taskbar.RestoreSystemTaskbarPermanent();
     ApplyTaskbarMode();
     m_settings.SyncConfig(m_config);
+}
+
+void DockWindow::UpdateClipboardCaptureGate() {
+    bool hasClipboardWidget = false;
+    if (m_config.desktopWidgetsEnabled) {
+        for (const auto& w : m_config.widgets) {
+            if (w.enabled && w.type == L"clipboard") {
+                hasClipboardWidget = true;
+                break;
+            }
+        }
+    }
+    m_clipboardService.SetCaptureEnabled(m_config.enableDoubleCtrlSearch || hasClipboardWidget);
+}
+
+void DockWindow::RetireSecondInstanceWake() {
+    m_secondInstanceWakePending=false;
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+    DWORD pid=0;
+    if (m_inputHwnd && GetWindowThreadProcessId(m_inputHwnd,&pid)==GetCurrentThreadId() &&
+        pid==GetCurrentProcessId()) instance_gate::Retire(m_inputHwnd);
+#endif
+}
+
+void DockWindow::HandleSecondInstanceWake() {
+    if (m_closingDisplays) return;
+    if (!m_shellCallbacksReady) {
+        // A shell call during initialization can pump this message before
+        // Settings has an HWND. Coalesce repeated opens until it is ready.
+        m_secondInstanceWakePending=true;
+        return;
+    }
+    // 重复双击 MacDock.exe 时唤出 Dock 并直接打开偏好设置（零静默无反应）
+    m_revealState.revealActive = true;
+    m_revealState.revealPending = false;
+    m_hideProgress.target = 0.0f;
+    m_settings.Show(m_config, m_theme, m_dpiScale);
+    Wake();
+}
+
+void DockWindow::ProcessPendingIslandPipeCommands() {
+    std::vector<std::pair<std::wstring, bool>> boolCmds;
+    std::vector<std::pair<std::wstring, std::wstring>> strCmds;
+    {
+        std::lock_guard<std::mutex> lk(m_islandPipeCmdMutex);
+        boolCmds.swap(m_pendingIslandBoolCmds);
+        strCmds.swap(m_pendingIslandStrCmds);
+    }
+    bool changed = false;
+    for (const auto& [k, v] : boolCmds) {
+        if (k == L"islandAutoLineMode" && m_config.islandAutoLineMode != v) {
+            m_config.islandAutoLineMode = v;
+            changed = true;
+        } else if (k == L"islandAutoCollapse" && m_config.islandAutoCollapse != v) {
+            m_config.islandAutoCollapse = v;
+            changed = true;
+        } else if (k == L"islandWeChatAlert" && m_config.islandWeChatAlert != v) {
+            m_config.islandWeChatAlert = v;
+            changed = true;
+        } else if (k == L"dynamicIslandEnabled" && m_config.dynamicIslandEnabled != v) {
+            m_config.dynamicIslandEnabled = v;
+            changed = true;
+        }
+    }
+    for (const auto& [k, v] : strCmds) {
+        if (k == L"islandStyle" && (v == L"capsule" || v == L"notch") && m_config.islandStyle != v) {
+            m_config.islandStyle = v;
+            changed = true;
+        } else if (k == L"wakeTrayApp" && !v.empty()) {
+            namespace na = notification_activation;
+            auto unavailable = [this]() { PostMessageW(m_renderHwnd, na::kFailed, 0, 0); };
+            std::wstring appKey, hint;
+            if (!IslandHubService::TakeIslandAction(v, appKey, hint)) {
+                PostMessageW(m_renderHwnd, na::kFailed, 2, 0);
+                continue;
+            }
+            if (appKey == L"macdock_bug") {
+                m_settings.Show(m_config, m_theme, m_dpiScale, 9);
+                continue;
+            }
+            auto source = na::Source(hint);
+            // 旧岛进程也可能原样送回 AUMID。不得伪造托盘进程或把标识交给文件启动器。
+            if (source.kind == na::Kind::Package || source.kind == na::Kind::Protocol) {
+                na::OpenAsync(m_renderHwnd, std::move(source));
+                continue;
+            }
+            const auto bgApps = TrayBridge::GetCachedBackgroundApps();
+            const BackgroundTrayApp* match = nullptr;
+            bool ambiguous = false;
+            for (const auto& bg : bgApps) {
+                const bool byPath = source.kind == na::Kind::Executable && na::Same(source.value, bg.exePath);
+                const bool byKey = source.kind != na::Kind::Executable && na::IsMessenger(appKey) &&
+                    na::Same(appKey, bg.pinKey.substr(0, bg.pinKey.find(L'#')));
+                if (!byPath && !byKey) continue;
+                if (match) { ambiguous = true; break; }
+                match = &bg;
+            }
+            if (ambiguous) unavailable();
+            else if (match) {
+                if (!TrayBridge::ActivateOrLaunchBackgroundApp(*match)) unavailable();
+            } else {
+                na::OpenAsync(m_renderHwnd, std::move(source));
+            }
+        }
+    }
+    if (changed) {
+        EnqueueConfigSave(m_config);
+        ApplySuiteModules(kSuiteMenuBar);
+        m_settings.SyncConfig(m_config);
+    }
 }
 
 void DockWindow::HandleHotkeyAction(HotkeyAction action) {
@@ -7691,13 +9876,16 @@ void DockWindow::HandleHotkeyAction(HotkeyAction action) {
         case HotkeyAction::NotificationCenter: ToggleNotificationCenter(); break;
         case HotkeyAction::ToggleTaskbar: ToggleNativeTaskbarTemporary(); break;
         case HotkeyAction::StageSwitchNext:
+        case HotkeyAction::StageSwitchPrev: {
+            if (HotkeyInputSuppressed()) break;
+            const auto epoch = m_inputEpoch;
             m_windowTracker.Refresh();
-            m_stageSwitcher.Step(m_windowTracker.Apps(), false, m_monitor, m_dpiScale, m_theme);
+            if (epoch == m_inputEpoch && !HotkeyInputSuppressed()) {
+                m_stageSwitcher.Step(m_windowTracker.Apps(), action == HotkeyAction::StageSwitchPrev,
+                                     m_monitor, m_dpiScale, m_theme);
+            }
             break;
-        case HotkeyAction::StageSwitchPrev:
-            m_windowTracker.Refresh();
-            m_stageSwitcher.Step(m_windowTracker.Apps(), true, m_monitor, m_dpiScale, m_theme);
-            break;
+        }
         case HotkeyAction::StageSwitchCommit:
             m_stageSwitcher.Commit();
             break;
@@ -7711,10 +9899,10 @@ void DockWindow::HandleHotkeyAction(HotkeyAction action) {
             SnapForegroundWindow(2);
             break;
         case HotkeyAction::SnapCenter:
-            SnapForegroundWindow(3);
+            SnapForegroundWindow(0);
             break;
         case HotkeyAction::SnapMaximize:
-            SnapForegroundWindow(4);
+            SnapForegroundWindow(3);
             break;
         case HotkeyAction::QuickSearch:
             ToggleQuickSearch();
@@ -7723,7 +9911,11 @@ void DockWindow::HandleHotkeyAction(HotkeyAction action) {
 }
 
 void DockWindow::SnapForegroundWindow(int tileMode) {
+    if (InputSuppressed()) return;
     HWND fg = GetForegroundWindow();
+    const auto initial = Launcher::CurrentWindowKey(fg);
+    if (!initial) return;
+    auto target = initial;
     const DWORD selfPid = GetCurrentProcessId();
     auto isValidSnapTarget = [selfPid](HWND h) -> bool {
         if (!h || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
@@ -7746,17 +9938,23 @@ void DockWindow::SnapForegroundWindow(int tileMode) {
         m_windowTracker.Refresh();
         for (const auto& app : m_windowTracker.Apps()) {
             for (const auto& w : app.windows) {
-                if (isValidSnapTarget(w.hwnd)) {
+                if (w.IsCurrent() && isValidSnapTarget(w.hwnd)) {
                     fg = w.hwnd;
+                    target = w.host;
                     break;
                 }
             }
             if (isValidSnapTarget(fg)) break;
         }
     }
-    if (!isValidSnapTarget(fg)) return;
-
+    const auto current = [&] {
+        return !InputSuppressed() &&
+               activation_policy::Same(initial, Launcher::CurrentWindowKey(GetForegroundWindow())) &&
+               activation_policy::Same(target, Launcher::CurrentWindowKey(fg));
+    };
+    if (!isValidSnapTarget(fg) || Launcher::IsElevatedWindow(fg) || !current()) return;
     m_stageManager.RegisterSnappedWindowExempt(fg);
+    if (!current()) return;
     Launcher::TileWindow(fg, tileMode);
     SetTimer(m_renderHwnd, kTimerWindowSync, 90, nullptr);
 }
@@ -7765,6 +9963,7 @@ void DockWindow::HandleWinDigitShortcut(int digit1Based, bool shiftHeld) {
     if (digit1Based < 1 || digit1Based > 9) return;
     int appOrdinal = 0;
     for (size_t i = 0; i < m_items.size(); ++i) {
+        if (!m_items[i]) continue;
         const auto& entry = *m_items[i];
         if (entry.kind != DockSlotKind::Pinned && entry.kind != DockSlotKind::Recent) {
             continue;
@@ -7780,12 +9979,11 @@ void DockWindow::HandleWinDigitShortcut(int digit1Based, bool shiftHeld) {
                 anchorY = m_windowTopPx + static_cast<int>(std::lround((isTop ? (l.y + l.height) : l.y) * m_dpiScale));
             }
             if (shiftHeld) {
-                Launcher::Launch(entry.config.target, entry.config.args, m_monitor);
-                if (m_config.enableBounce) {
-                    m_items[i]->bouncesRemaining = 2;
-                    m_items[i]->bounceElapsed = 0.0f;
-                    Wake();
-                }
+                const auto activationId = entry.activationId;
+                const auto config = entry.config;
+                Launcher::Launch(config.target, config.args, m_monitor);
+                BounceIfStillCurrent(activationId, 2);
+                Wake();
             } else {
                 HandleSlotLeftClick(i, anchorX, anchorY, m_monitor);
             }
@@ -7797,6 +9995,14 @@ void DockWindow::HandleWinDigitShortcut(int digit1Based, bool shiftHeld) {
 void DockWindow::SyncIslandConfigFromDisk() {
     // Item 3 & 19：从磁盘增量同步灵动岛子进程写入的形态与自动收缩字段，严禁回写磁盘！
     const DockConfig disk = DockConfig::LoadOrCreateDefault();
+    if (disk.runtimeConfigUnavailable) {
+        if (m_islandSyncBudget) --m_islandSyncBudget;
+        return;
+    }
+    m_islandSyncBudget = 0;
+    // Future user edits start from this observed island state. Already queued
+    // host snapshots keep their old view and cannot roll this change back.
+    m_config.runtimeIslandView = disk.runtimeIslandView;
     bool changed = false;
     if (m_config.islandStyle != disk.islandStyle) {
         m_config.islandStyle = disk.islandStyle;
@@ -7825,7 +10031,18 @@ void DockWindow::SyncIslandConfigFromDisk() {
 }
 
 bool DockWindow::Step(float dt) {
-    if (m_comp.DeviceLost()) HandleDeviceLost();
+    if (m_closingDisplays || m_recoveringDevice) return false;
+    if (m_shellMaintenancePending && m_shellCallbacksReady) {
+        FlushExplorerChanges();
+        if (!m_shellCallbacksReady) return false;
+    }
+    if (m_comp.DeviceLost()) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_internalProbe) winrt::throw_hresult(DXGI_ERROR_DEVICE_REMOVED);
+#endif
+        HandleDeviceLost();
+        if (m_closingDisplays) return false;
+    }
 
     bool externalAnimating = false;
     bool dockAnimating = false;
@@ -7846,18 +10063,27 @@ bool DockWindow::Step(float dt) {
     externalAnimating |= m_notificationCenter.Step(dt);
     // 问题 3 核心修复：仅 Dock 自身归属的右键/托盘/预览/栈弹层才能锁定 Dock 展开，
     // 顶部菜单栏（用户/窗口/文件等）、启动台、桌面小组件等打开的 ContextMenu 与顶部托盘绝不误唤醒或锁定自动隐藏 Dock！
-    const bool anyDockPopupVisible =
-        m_contextMenu.IsVisibleFor(ContextMenuSource::Dock) || m_preview.IsVisible() ||
-        m_musicPopup.IsVisible() || m_trayPopup.IsDockAnchored() || m_stackPopup.IsVisible() ||
-        m_calendarPopup.IsVisible();
-    for (auto& sd : m_secondaryDocks) {
-        if (sd) externalAnimating |= sd->Step(dt, anyDockPopupVisible);
+    const bool blockingDockPopupVisible =
+        m_contextMenu.IsVisibleFor(ContextMenuSource::Dock) || m_trayPopup.IsDockAnchored() ||
+        m_stackPopup.IsVisible() || m_calendarPopup.IsVisible();
+    // A hover popup never cancels the hover that opened it, nor reveals unrelated displays.
+    const dock_display::SharedPopups sharedPopups{
+        m_preview.IsVisible() ? m_previewOwnerMon : nullptr,
+        m_musicPopup.IsVisible() ? (m_musicOwnerMon ? m_musicOwnerMon : m_monitor) : nullptr};
+    const bool anyDockPopupVisible = blockingDockPopupVisible || sharedPopups.OwnedBy(m_monitor);
+    // Position/show can dispatch a nested display change or session exit.
+    // Retain the called object and abandon this frame if its slot was retired.
+    for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
+        const auto sd = m_secondaryDocks[i];
+        if (!sd) continue;
+        sd->SetExternalPreviewVisible(sharedPopups.OwnedBy(sd->Monitor()));
+        externalAnimating |= sd->Step(dt, blockingDockPopupVisible);
+        if (i >= m_secondaryDocks.size() || m_secondaryDocks[i] != sd) return !m_closingDisplays;
     }
 
     // 问题 1 致命竞态修复：严禁在首帧用瞬时 GetAsyncKeyState 抢先清零 m_pressedIndex 吞掉队列中尚未派发的 WM_LBUTTONUP！
     // 仅在失去捕获且主键连续松开 >= 250ms（兜底异常跨窗丢捕获）或 Active 拖拽已失捕获时才自愈归位，并兼容左手鼠标 SM_SWAPBUTTON。
-    const int primaryVk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
-    const bool primaryDown = (GetAsyncKeyState(primaryVk) & 0x8000) != 0;
+    const bool primaryDown = ReadPrimaryButton();
     const bool inputHasCapture = (m_inputHwnd && GetCapture() == m_inputHwnd);
     if ((m_dragPhase == DragPhase::Active || m_pressedIndex >= 0) && !primaryDown) {
         m_pressStaleSec += dt;
@@ -7870,7 +10096,7 @@ bool DockWindow::Step(float dt) {
                 m_dragPhase = DragPhase::None;
             }
             m_pressedIndex = -1;
-            m_pressedItemPtr = nullptr;
+            m_pressedId = 0;
             m_pressStaleSec = 0.0f;
             m_dockForceLayoutPass = true;
         }
@@ -7882,8 +10108,8 @@ bool DockWindow::Step(float dt) {
     }
 
     if (m_extDropActive) {
-        const bool anyMouseDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                                  ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        const bool anyMouseDown = ReadDockButton(VK_LBUTTON) ||
+                                  ReadDockButton(VK_RBUTTON);
         if (!anyMouseDown) {
             m_extDropStaleSec += dt;
             if (m_extDropStaleSec >= 0.30f) {
@@ -7903,34 +10129,46 @@ bool DockWindow::Step(float dt) {
     const dock_hide_logic::DockScreenMetrics dockSm{
         ori, m_dpiScale, m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx,
         m_windowLeftPx, m_windowTopPx};
-    const bool popupOrDragLock =
-        (m_dragPhase == DragPhase::Active) || m_extDropActive || anyDockPopupVisible;
-
-    // 实时光标离场兜底：彻底根治 Win32 WM_MOUSELEAVE 丢失或跨屏/点击/弹层切换后 Dock 保持放大及预览卡片卡死问题
+    const bool blockHover = InputSuppressed() || m_taskbar.IsSystemTaskbarTemporaryVisible();
+    const bool popupOrDragLock = !m_gameModeActive &&
+        ((m_dragPhase == DragPhase::Active) || m_extDropActive || anyDockPopupVisible);
+    if (blockHover) {
+        m_pointerInside = false;
+        m_revealState = {};
+    }
     POINT liveCurPt{};
-    const bool hasLiveCur = (GetCursorPos(&liveCurPt) != FALSE);
+    const bool hasLiveCur = !blockHover && ReadDockCursor(liveCurPt);
+    // A hidden future icon is not a continuation of an edge contact.
+    // Cancel if the cursor moved inward before the configured dwell elapsed.
+    if (m_revealState.revealPending && m_inputSurface.shape.collapsed &&
+        (!hasLiveCur || !dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, dockSm))) {
+        m_revealState.revealPending = false;
+        m_revealState.revealHoldSec = 0.0f;
+        m_pointerInside = false;
+    }
     if (hasLiveCur && m_pointerInside && m_dragPhase != DragPhase::Active && !m_extDropActive) {
         const float liveDipX = static_cast<float>(liveCurPt.x - m_windowLeftPx) / m_dpiScale;
         const float liveDipY = static_cast<float>(liveCurPt.y - m_windowTopPx) / m_dpiScale;
-        RECT inputRc{};
-        const bool inInputHwnd =
-            m_inputHwnd && IsWindowVisible(m_inputHwnd) && GetWindowRect(m_inputHwnd, &inputRc) &&
-            PtInRect(&inputRc, liveCurPt);
+        // Item 1 修复：收紧朝向桌面/应用工作区的内侧离场边距（底栏顶缘仅 4 DIP），
+        // 且仅凭光标位于透明膨胀的 m_inputHwnd 内不再阻挡离场，确保鼠标移向 BS 底部「保存/取消」按钮时瞬间收紧热区！
         const bool inHoverZone =
+            dock_hide_logic::OnDockMonitor(liveCurPt, dockSm) &&
             (m_layout.interactiveRight > m_layout.interactiveLeft) &&
-            liveDipX >= m_layout.interactiveLeft - 20.0f && liveDipX <= m_layout.interactiveRight + 20.0f &&
-            liveDipY >= m_layout.interactiveTop - 20.0f && liveDipY <= m_layout.interactiveBottom + 20.0f;
+            liveDipX >= m_layout.interactiveLeft - ((ori == DockOrientation::Right) ? 4.0f : 10.0f) &&
+            liveDipX <= m_layout.interactiveRight + ((ori == DockOrientation::Left) ? 4.0f : 10.0f) &&
+            liveDipY >= m_layout.interactiveTop - ((ori == DockOrientation::Bottom) ? 4.0f : 10.0f) &&
+            liveDipY <= m_layout.interactiveBottom + ((ori == DockOrientation::Top) ? 4.0f : 10.0f);
         const bool atWakeEdge =
-            m_occludedHide && m_revealState.revealPending &&
+            m_occludedHide && (m_revealState.revealPending || m_revealState.revealActive) &&
             dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, dockSm);
-        if (!inInputHwnd && !inHoverZone && !atWakeEdge) {
+        if (!inHoverZone && !atWakeEdge) {
             m_pointerInside = false;
             m_trackingLeave = false;
             m_revealState.revealPending = false;
             m_revealState.revealHoldSec = 0.0f;
             if (!inputHasCapture) {
                 m_pressedIndex = -1;
-                m_pressedItemPtr = nullptr;
+                m_pressedId = 0;
             }
         } else {
             m_pointerDipX = liveDipX;
@@ -7939,8 +10177,10 @@ bool DockWindow::Step(float dt) {
     }
 
     bool pointerInComfort = m_pointerInside;
-    if (m_occludedHide && (m_revealState.revealActive || m_hideProgress.value < 0.85f) && hasLiveCur) {
-        if (dock_hide_logic::IsPointInDockComfortZone(liveCurPt, m_layout, dockSm)) {
+    if (m_occludedHide && hasLiveCur &&
+        (m_revealState.revealActive || (!m_inputSurface.shape.collapsed && m_hideProgress.value < 0.85f))) {
+        if (dock_hide_logic::IsPointInDockComfortZone(liveCurPt, m_layout, dockSm) ||
+            (m_revealState.revealActive && dock_hide_logic::IsPointAtDockWakeEdge(liveCurPt, dockSm))) {
             pointerInComfort = true;
             // 仅在光标真实落入 Dock 交互区（不再在 14..28 DIP 舒适外环里强置 m_pointerInside=true）时才同步坐标
             if (!m_pointerInside && m_dragPhase != DragPhase::Active) {
@@ -7989,12 +10229,16 @@ bool DockWindow::Step(float dt) {
     }
 
     const bool dockVisibleForHover = m_hideProgress.value < 0.65f;
+    const float topInnerPad = (ori == DockOrientation::Bottom) ? 4.0f : 10.0f;
+    const float botInnerPad = (ori == DockOrientation::Top) ? 4.0f : 10.0f;
+    const float leftInnerPad = (ori == DockOrientation::Right) ? 4.0f : 10.0f;
+    const float rightInnerPad = (ori == DockOrientation::Left) ? 4.0f : 10.0f;
     const bool insideIcons =
-        dockVisibleForHover && (m_dragPhase != DragPhase::Active) && !m_contextMenu.IsVisible() &&
-        m_pointerInside && m_pointerDipY >= m_layout.interactiveTop - 16.0f &&
-        m_pointerDipY <= m_layout.interactiveBottom + 16.0f &&
-        m_pointerDipX >= m_layout.interactiveLeft - 16.0f &&
-        m_pointerDipX <= m_layout.interactiveRight + 16.0f;
+        !m_sizeDrag && dockVisibleForHover && (m_dragPhase != DragPhase::Active) && !m_contextMenu.IsVisible() &&
+        m_pointerInside && m_pointerDipY >= m_layout.interactiveTop - topInnerPad &&
+        m_pointerDipY <= m_layout.interactiveBottom + botInnerPad &&
+        m_pointerDipX >= m_layout.interactiveLeft - leftInnerPad &&
+        m_pointerDipX <= m_layout.interactiveRight + rightInnerPad;
 
     const float pointerAxis = (vertical ? m_pointerDipY : m_pointerDipX) - halfAxis;
     auto targets =
@@ -8021,6 +10265,7 @@ bool DockWindow::Step(float dt) {
 
     m_stepInputs.assign(n, DockSlotInput{});
     constexpr float kBouncePeriod = 0.62f;
+    const bool pressMotion = !mac_hig::a11y::ReducedMotion();
 
     for (size_t i = 0; i < n; ++i) {
         auto& item = *m_items[i];
@@ -8072,8 +10317,10 @@ bool DockWindow::Step(float dt) {
         m_stepInputs[i].appearance = item.appearance.value;
         m_stepInputs[i].shiftX = item.shiftX.value;
         m_stepInputs[i].jumpOffset = bounce.jumpY;
-        m_stepInputs[i].squashX = bounce.scaleX;
-        m_stepInputs[i].squashY = bounce.scaleY;
+        // Veyrell spring.js poses, using MacDock's existing press spring.
+        const float press=pressMotion ? std::clamp((1.f-item.pressDim.value)/.32f,0.f,1.f) : 0.f;
+        m_stepInputs[i].squashX = bounce.scaleX*(1.f-.044f*press);
+        m_stepInputs[i].squashY = bounce.scaleY*(1.f-.072f*press);
         m_stepInputs[i].customWidth = m_stepCustomWidths[i];
     }
 
@@ -8123,24 +10370,25 @@ bool DockWindow::Step(float dt) {
         }
 
         ApplyLayout(m_layout);
-        SyncInputWindowBounds(m_layout);
+        // Item 1 致命时序修复：必须先更新 m_dockForceLayoutPass 再同步输入窗边界，
+        // 避免静态同步瞬间把 m_inputHwnd 永久卡死在膨胀态吞掉浏览器底部按钮点击！
         m_dockForceLayoutPass = dockAnimating;
         m_wasInsideIcons = insideIcons;
+        SyncInputWindowBounds(m_layout);
     }
 
     bool animating = externalAnimating || dockAnimating;
 
     // 3. Tooltip、音乐悬停控制卡片与运行中应用实时缩略图预览
     int hoverIdx = -1;
-    if (insideIcons && !m_extDropActive) {
+    const bool dividerHover=insideIcons && !m_extDropActive && OnDivider(m_pointerDipX,m_pointerDipY);
+    if (insideIcons && !m_extDropActive && !dividerHover) {
         hoverIdx = DockLayout::HitTest(m_layout, m_pointerDipX, m_pointerDipY);
     }
     UpdateWindowPreviewHover(hoverIdx, dt);
     UpdateMusicPopupHover(hoverIdx, dt);
-    if (m_previewCandidateIdx >= 0 && !m_preview.IsVisible()) animating = true;
-    if (m_preview.IsVisible() && !m_preview.IsPointerOver() && hoverIdx < 0) animating = true;
-    if (m_musicHoverSec > 0.0f && !m_musicPopup.IsVisible()) animating = true;
-    if (m_musicPopup.IsVisible() && !m_musicPopup.IsPointerOver() && hoverIdx < 0) animating = true;
+    if (m_previewCandidateIdx != -1 || m_previewGraceSec > 0.0f ||
+        m_musicHoverSec > 0.0f || m_musicGraceSec > 0.0f) animating = true;
 
     const bool isMusicHover = (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_items.size() &&
                                m_items[hoverIdx]->kind == DockSlotKind::Music);
@@ -8153,6 +10401,10 @@ bool DockWindow::Step(float dt) {
         const float anchorDipY = isTopDock ? (lay.y + lay.height) : lay.y;
         const std::wstring dropTip = L"用「" + item.config.name + L"」打开";
         m_tooltip.SetTarget(true, dropTip, lay.centerX, anchorDipY, m_containerDipW, 0.0f, isTopDock);
+    } else if (dividerHover && m_config.enableTooltip && !vertical) {
+        m_tooltip.SetTarget(true,L"拖动调整大小 · 双击还原",m_pointerDipX,
+                            isTopDock ? m_layout.plateY+m_layout.plateHeight : m_layout.plateY,
+                            m_containerDipW,m_config.tooltipDelayMs,isTopDock);
     } else if (m_config.enableTooltip && hoverIdx >= 0 && !m_preview.IsVisible() && !m_musicPopup.IsVisible() &&
                !isMusicHover && static_cast<size_t>(hoverIdx) < m_items.size() &&
                static_cast<size_t>(hoverIdx) < m_layout.items.size()) {
@@ -8178,28 +10430,22 @@ bool DockWindow::Step(float dt) {
         const float instFps = 1.0f / dt;
         m_measuredAnimFps = (m_measuredAnimFps <= 1.0f) ? instFps : (m_measuredAnimFps * 0.85f + instFps * 0.15f);
     }
+    RefreshEdgePolling();
     return animating;
 }
 
 void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
     const float hideDistPx =
         (m_config.iconSize + m_config.paddingY * 2.0f + m_config.bottomMargin + 48.0f) * m_dpiScale;
-    const float hideVal = m_hideProgress.value * hideDistPx;
-    const bool stageVis = (m_hideProgress.value < 0.995f);
+    const auto stage = dock_display::StageMotion::For(
+        layout.orientation, hideDistPx, m_hideProgress.value, m_gameModeActive);
+    m_inputSurface.stage = stage;
     if (m_dockStage) {
-        if (!m_stageVisCacheInit || stageVis != m_lastStageVisible) {
-            m_dockStage.IsVisible(stageVis);
-            m_lastStageVisible = stageVis;
+        if (!m_stageVisCacheInit || stage.visible != m_lastStageVisible) {
+            m_dockStage.IsVisible(stage.visible);
+            m_lastStageVisible = stage.visible;
         }
-        if (layout.orientation == DockOrientation::Bottom) {
-            m_dockStage.Offset({0.0f, hideVal, 0.0f});
-        } else if (layout.orientation == DockOrientation::Top) {
-            m_dockStage.Offset({0.0f, -hideVal, 0.0f});
-        } else if (layout.orientation == DockOrientation::Left) {
-            m_dockStage.Offset({-hideVal, 0.0f, 0.0f});
-        } else {
-            m_dockStage.Offset({hideVal, 0.0f, 0.0f});
-        }
+        m_dockStage.Offset({stage.x, stage.y, 0.0f});
     }
 
     const bool minimalFloat = (m_config.dockTheme == L"minimal_float");
@@ -8230,6 +10476,15 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
         }
     }
 
+    const bool alignPixels =
+        m_hideProgress.value == 0.0f && !m_extDropActive && m_dragPhase == DragPhase::None &&
+        m_insertGapWidth.value <= 0.05f && std::all_of(m_items.begin(), m_items.end(), [](const auto& item) {
+            return item && item->shiftX.IsSettled(0.0f) &&
+                   (item->kind == DockSlotKind::Separator ||
+                    (item->scale.value == 1.0f && item->scale.IsSettled(0.0f) &&
+                     item->appearance.IsSettled(0.0f) && item->bouncesRemaining == 0));
+        });
+    m_inputSurface.aligned = alignPixels;
     const float indHalfWPx = 0.5f * m_effects.IndicatorWidthDip() * m_dpiScale;
     const float indHalfHPx = 0.5f * m_effects.IndicatorHeightDip() * m_dpiScale;
     const float badgeSzPx = m_effects.AttentionBadgeSizeDip() * m_dpiScale;
@@ -8238,16 +10493,17 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
 
     for (size_t i = 0; i < m_items.size() && i < layout.items.size(); ++i) {
         auto& item = *m_items[i];
+        item.displayedIndex = static_cast<int>(i);
         const auto& l = layout.items[i];
-        const float iconWPx = std::max(1.0f, l.width * m_dpiScale);
-        const float iconHPx = std::max(1.0f, l.height * m_dpiScale);
-        item.visual.Offset({l.x * m_dpiScale, l.y * m_dpiScale, 0.0f});
-        item.visual.Size({iconWPx, iconHPx});
+        const auto icon = dock_display::PlaceSprite(item.visual, l.x * m_dpiScale, l.y * m_dpiScale,
+                                                    l.width * m_dpiScale, l.height * m_dpiScale, alignPixels);
 
         if (item.kind == DockSlotKind::Separator) {
-            if (!item.visCacheInit || std::fabs(item.cachedVisualOpacity - 1.0f) > 0.001f) {
-                item.visual.Opacity(1.0f);
-                item.cachedVisualOpacity = 1.0f;
+            const float opacity = std::min(1.0f, std::min(l.width, l.height) * m_dpiScale /
+                                                      std::min(icon.w, icon.h));
+            if (!item.visCacheInit || std::fabs(item.cachedVisualOpacity - opacity) > 0.001f) {
+                item.visual.Opacity(opacity);
+                item.cachedVisualOpacity = opacity;
                 item.visCacheInit = true;
             }
         } else {
@@ -8271,14 +10527,14 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
                 }
                 if (showRefl) {
                     constexpr float kReflScaleY = 0.44f;
-                    const float iconBottomPx = (l.y + l.height) * m_dpiScale;
+                    const float iconBottomPx = alignPixels ? icon.y + icon.h : (l.y + l.height) * m_dpiScale;
                     const float gapPx = 1.5f * m_dpiScale;
                     const float liftDip = std::max(0.0f, baselineDip - (l.y + l.height));
                     const float jumpFade = std::exp(-liftDip * 0.045f);
-                    item.reflectionVisual.Size({iconWPx, iconHPx});
+                    item.reflectionVisual.Size({icon.w, icon.h});
                     item.reflectionVisual.Scale({1.0f, -kReflScaleY, 1.0f});
                     item.reflectionVisual.Offset(
-                        {l.x * m_dpiScale, iconBottomPx + gapPx + iconHPx * kReflScaleY, 0.0f});
+                        {icon.x, iconBottomPx + gapPx + icon.h * kReflScaleY, 0.0f});
                     item.reflectionVisual.Opacity(
                         mathx::Clamp(0.28f * item.pressDim.value * jumpFade, 0.0f, 0.45f));
                 }
@@ -8292,8 +10548,9 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
             }
             if (showInd) {
                 item.indicatorVisual.Opacity(mathx::Clamp(item.indicatorOpacity.value, 0.0f, 1.0f));
-                item.indicatorVisual.Offset(
-                    {l.indicatorX * m_dpiScale - indHalfWPx, l.indicatorY * m_dpiScale - indHalfHPx, 0.0f});
+                dock_display::PlaceSprite(item.indicatorVisual, l.indicatorX * m_dpiScale - indHalfWPx,
+                                          l.indicatorY * m_dpiScale - indHalfHPx, indHalfWPx * 2.0f,
+                                          indHalfHPx * 2.0f, alignPixels);
             }
 
             // 3) 右上角后台新消息 iOS 26 红点数字角标
@@ -8309,16 +10566,17 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
                             mathx::Clamp(l.height / std::max(24.0f, m_config.iconSize), 0.78f, 1.42f);
                         const float bwPx = item.badgeWidthDip * magRatio * m_dpiScale;
                         const float bhPx = item.badgeHeightDip * magRatio * m_dpiScale;
-                        item.badgeVisual.Size({bwPx, bhPx});
                         item.badgeVisual.Opacity(mathx::Clamp(item.badgeOpacity.value, 0.0f, 1.0f));
                         const float rightEdgePx = (l.x + l.width) * m_dpiScale + bhPx * 0.16f;
                         const float topEdgePx = l.y * m_dpiScale - bhPx * 0.15f;
-                        item.badgeVisual.Offset({rightEdgePx - bwPx, topEdgePx, 0.0f});
+                        dock_display::PlaceSprite(item.badgeVisual, rightEdgePx - bwPx, topEdgePx,
+                                                  bwPx, bhPx, alignPixels);
                     } else {
-                        item.badgeVisual.Size({badgeSzPx, badgeSzPx});
                         item.badgeVisual.Opacity(mathx::Clamp(item.badgeOpacity.value, 0.0f, 1.0f));
-                        item.badgeVisual.Offset({(l.x + l.width) * m_dpiScale - badgeSzPx * 0.68f,
-                                                 l.y * m_dpiScale - badgeSzPx * 0.22f, 0.0f});
+                        dock_display::PlaceSprite(item.badgeVisual,
+                                                  (l.x + l.width) * m_dpiScale - badgeSzPx * 0.68f,
+                                                  l.y * m_dpiScale - badgeSzPx * 0.22f,
+                                                  badgeSzPx, badgeSzPx, alignPixels);
                     }
                 }
             }
@@ -8342,81 +10600,60 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
                                       (m_dragCurCenterDipY - drawH * 0.5f) * m_dpiScale, 0.0f});
         m_draggedItem->visual.Opacity(mathx::Clamp(m_dragOpacity.value, 0.0f, 1.0f));
     }
+    RefreshWinDigitTargets();
 }
 
 void DockWindow::SyncInputWindowBounds(const DockLayoutResult& layout) {
-    const bool hideInputInFull = m_gameModeActive ||
-                                 (m_config.hideOnFullscreen && m_fullscreenActive &&
-                                  !m_revealState.revealActive && !m_revealState.revealPending &&
-                                  m_hideProgress.value > 0.72f);
-    if (hideInputInFull) {
-        if (m_inputHwnd && IsWindowVisible(m_inputHwnd)) {
-            ShowWindow(m_inputHwnd, SW_HIDE);
-        }
+    if (!m_inputHwnd) return;
+    const RECT render{m_windowLeftPx, m_windowTopPx, m_windowLeftPx + m_windowWidthPx, m_windowTopPx + m_windowHeightPx};
+    const dock_hide_logic::DockScreenMetrics sm{layout.orientation, m_dpiScale, m_monitorLeftPx, m_monitorTopPx,
+                                                m_monitorRightPx, m_monitorBottomPx, m_windowLeftPx, m_windowTopPx};
+    auto next = dock_display::ShapeForStage(layout, sm, render, m_inputSurface.stage, m_inputSurface.aligned,
+                                            m_pressedIndex >= 0 || m_pointerInside);
+    const bool suppressed = !m_displayAvailable || m_gameModeActive || m_sessionLocked || m_systemSleeping ||
+        (m_config.hideOnFullscreen && m_fullscreenActive && next.collapsed);
+    const HWND overlay = !suppressed && m_screenshotPassThroughActive && m_screenshotOverlayHwnd &&
+                         IsWindow(m_screenshotOverlayHwnd) ? m_screenshotOverlayHwnd : nullptr;
+    const HWND tray = !suppressed && !overlay && m_taskbar.IsSystemTaskbarTemporaryVisible()
+                          ? dock_display::TrayOnDockMonitor(m_monitor) : nullptr;
+    const HWND after = overlay ? overlay : (tray ? tray : HWND_TOPMOST);
+    RECT trayRect{};
+    if (tray && GetWindowRect(tray, &trayRect) &&
+        !workarea_logic::ClipDockInputRectAgainstNativeTaskbar(next.bounds, trayRect)) {
+        next = {};
+        next.bounds = dock_hide_logic::ComputeDockInputBoundsPx(layout, sm, true);
+    }
+    // Hide/through states reject button messages. Retire the press and
+    // release capture first, or a late UP can stick or reach a future layout.
+    if ((suppressed || next.collapsed || m_screenshotPassThroughActive) &&
+        (m_pressedId || m_middlePressedId || m_rightPressedId || m_rightPressedBlank || GetCapture() == m_inputHwnd)) {
+        const auto sequence = m_inputSurface.sequence;
+        ResetInteractionAfterTransition(true);
+        if (!m_inputHwnd || sequence != m_inputSurface.sequence) return;
+    }
+    if (suppressed) {
+        ++m_inputSurface.sequence;
+        m_inputSurface.shape = {};
+        m_lastInputRectPx = {};
+        if (IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
         return;
     }
-    if (m_inputHwnd && !IsWindowVisible(m_inputHwnd)) {
-        if (m_renderHwnd) {
-            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        m_lastInputRectPx = {};
-    }
-    if (m_inputHwnd && IsIconic(m_inputHwnd)) {
-        ShowWindow(m_inputHwnd, SW_RESTORE);
-        m_lastInputRectPx = {};
-    }
-    if (m_renderHwnd && IsIconic(m_renderHwnd)) {
-        ShowWindow(m_renderHwnd, SW_RESTORE);
-    }
-
-    const dock_hide_logic::DockScreenMetrics sm{layout.orientation, m_dpiScale,     m_monitorLeftPx,
-                                                m_monitorTopPx,     m_monitorRightPx, m_monitorBottomPx,
-                                                m_windowLeftPx,     m_windowTopPx};
-    const bool collapsed = (m_hideProgress.value > 0.80f && !m_revealState.revealActive);
-    RECT nextRc = dock_hide_logic::ComputeDockInputBoundsPx(layout, sm, collapsed);
-    const bool activeHoverOrPress = (m_pressedIndex >= 0) || m_pointerInside || m_dockForceLayoutPass;
-    if (!collapsed && activeHoverOrPress) {
-        const LONG hystPx = std::max<LONG>(36, static_cast<LONG>(std::lround(48.0f * m_dpiScale)));
-        const LONG perpPadPx = std::max<LONG>(10, static_cast<LONG>(std::lround(16.0f * m_dpiScale)));
-        const bool wasCollapsedStrip =
-            (m_lastInputRectPx.right <= m_lastInputRectPx.left) ||
-            ((m_lastInputRectPx.bottom - m_lastInputRectPx.top) <= std::max<LONG>(16, hystPx / 2)) ||
-            ((m_lastInputRectPx.right - m_lastInputRectPx.left) <= std::max<LONG>(16, hystPx / 2));
-        if (!wasCollapsedStrip &&
-            nextRc.left >= m_lastInputRectPx.left && nextRc.top >= m_lastInputRectPx.top &&
-            nextRc.right <= m_lastInputRectPx.right && nextRc.bottom <= m_lastInputRectPx.bottom) {
-            return;
-        }
-        // 仅在鼠标悬停/按压 Dock 期间预留鱼眼放大缓冲边距（点击过程零 SetWindowPos 抖动）；
-        // 鼠标离开 Dock 回到空闲态后立即收紧回 ComputeDockInputBoundsPx，绝不遮挡上方窗口底边点击！
-        if (layout.orientation == DockOrientation::Bottom) {
-            nextRc.left = std::max(sm.monLeftPx, nextRc.left - hystPx);
-            nextRc.right = std::min(sm.monRightPx, nextRc.right + hystPx);
-            nextRc.top = std::max(sm.monTopPx, nextRc.top - perpPadPx);
-        } else if (layout.orientation == DockOrientation::Top) {
-            nextRc.left = std::max(sm.monLeftPx, nextRc.left - hystPx);
-            nextRc.right = std::min(sm.monRightPx, nextRc.right + hystPx);
-            nextRc.bottom = std::min(sm.monBottomPx, nextRc.bottom + perpPadPx);
-        } else if (layout.orientation == DockOrientation::Left) {
-            nextRc.top = std::max(sm.monTopPx, nextRc.top - hystPx);
-            nextRc.bottom = std::min(sm.monBottomPx, nextRc.bottom + hystPx);
-            nextRc.right = std::min(sm.monRightPx, nextRc.right + perpPadPx);
-        } else {
-            nextRc.top = std::max(sm.monTopPx, nextRc.top - hystPx);
-            nextRc.bottom = std::min(sm.monBottomPx, nextRc.bottom + hystPx);
-            nextRc.left = std::max(sm.monLeftPx, nextRc.left - perpPadPx);
+    const bool through = m_screenshotPassThroughActive || next.collapsed;
+    const bool wasUsable = !IsRectEmpty(&m_lastInputRectPx) || GetCapture() == m_inputHwnd;
+    const auto epoch = m_inputEpoch;
+    const auto current = [&] {
+        return epoch == m_inputEpoch && m_displayAvailable && !m_gameModeActive && !m_sessionLocked && !m_systemSleeping;
+    };
+    if (!m_inputSurface.Seat(m_inputHwnd, m_renderHwnd, after, render, std::move(next), through,
+                             m_lastInputRectPx, m_lastInputInsertAfter, current)) {
+        if (wasUsable) ResetInteractionAfterTransition();
+        // Do not leave a visible, unprotected icon or a stale transparent
+        // blocker. The existing patrol retries only the affected pair.
+        if (IsRectEmpty(&m_lastInputRectPx)) {
+            if (IsWindowVisible(m_inputHwnd)) ShowWindow(m_inputHwnd, SW_HIDE);
+            if (m_renderHwnd && IsWindowVisible(m_renderHwnd)) ShowWindow(m_renderHwnd, SW_HIDE);
         }
     }
-    if (EqualRect(&nextRc, &m_lastInputRectPx)) {
-        return;
-    }
-    m_lastInputRectPx = nextRc;
-    SetWindowPos(m_inputHwnd, HWND_TOPMOST, nextRc.left, nextRc.top,
-                 std::max<LONG>(1, nextRc.right - nextRc.left),
-                 std::max<LONG>(1, nextRc.bottom - nextRc.top), SWP_NOACTIVATE | SWP_NOSENDCHANGING);
 }
 
 void DockWindow::ApplyTheme(const Theme& theme) {
@@ -8432,11 +10669,7 @@ void DockWindow::ApplyTheme(const Theme& theme) {
     for (auto& sb : m_secondaryMenuBars) {
         if (sb) sb->ApplyTheme(m_theme);
     }
-    for (size_t i = 0; i < m_secondaryDocks.size(); ++i) {
-        if (!m_secondaryDocks[i]) continue;
-        const int secTopPx = QuerySecondaryTopMenuReservePx(m_secondaryDocks[i]->Monitor());
-        m_secondaryDocks[i]->UpdateConfigAndTheme(m_config, m_theme, secTopPx);
-    }
+    RefreshSecondaryDockConfig();
     m_iphoneMirror.ApplyTheme(m_theme);
     m_stageManager.ApplyTheme(m_theme);
     {
@@ -8481,51 +10714,107 @@ void DockWindow::RefreshAllTypography() {
     Wake();
 }
 
+void DockWindow::RefreshWinDigitTargets() {
+    if (!m_config.enableWinDigitHotkeys) return;
+    std::array<uint64_t, 9> ids{};
+    size_t ordinal = 0;
+    for (const auto& item : m_items) {
+        if (!item || (item->kind != DockSlotKind::Pinned && item->kind != DockSlotKind::Recent)) continue;
+        ids[ordinal++] = item->activationId;
+        if (ordinal == ids.size()) break;
+    }
+    if (ids != m_winDigitTargetIds) {
+        // Only the UI publishes its visible order. The hook carries the cancellation
+        // generation, never a pointer into the changing item list.
+        m_winDigitTargetIds = ids;
+        m_hotkeys.CancelQueuedWinDigitRequests();
+    }
+}
+
 void DockWindow::Wake() {
     if (m_onWake) m_onWake();
 }
 
-void DockWindow::CreateTrayIcon() {
-    if (m_trayIconOwned && m_trayIcon.hIcon) {
-        DestroyIcon(m_trayIcon.hIcon);
-        m_trayIcon.hIcon = nullptr;
-        m_trayIconOwned = false;
+// A broadcast may arrive inside an Explorer, COM or display callback.
+// Invalidate synchronously but never rebuild the window lists on that stack.
+void DockWindow::QueueExplorerRebind() {
+    ++m_explorerGeneration;
+    m_shellRebindPending = true;
+    m_shellMaintenancePending = true;
+    if (!m_shellCallbacksReady) return;
+    m_taskbar.InvalidateExplorerRegistration();
+    m_menuBar.HandleTaskbarCreated();
+    for (const auto& bar : m_secondaryMenuBars) if (bar) bar->HandleTaskbarCreated();
+    Wake();
+}
+
+void DockWindow::FlushExplorerChanges() {
+    if (!m_shellMaintenancePending || !m_shellCallbacksReady || m_flushingShell) return;
+    m_shellMaintenancePending = false;
+    const auto generation = m_explorerGeneration;
+    const HWND owner = m_renderHwnd;
+    const auto active = [&] {
+        return owner && owner == m_renderHwnd && m_shellCallbacksReady &&
+               generation == m_explorerGeneration && !m_sessionLocked && !m_systemSleeping &&
+               m_displayAvailable && !m_changingDisplays && !m_updatingMonitor;
+    };
+    if (!active()) return;
+    m_flushingShell = true;
+    struct Guard { bool& flag; ~Guard() { flag = false; } } guard{m_flushingShell};
+    if (m_shellRebindPending) {
+        const auto shell = AppBarExplorer::Current();
+        const auto current = [&] { return active() && shell.Ready(); };
+        if (!current()) return;  // the existing low-rate poll will retry
+        LOG(L"BootGuard: Explorer rebind at %llu ms", GetTickCount64());
+        m_workAreaRepairRetries = 0;
+        m_secondaryWorkAreaRepairRetries.clear();
+        m_taskbar.ReapplyExplorerRegistration();
+        if (!current()) return;
+        RemoveTrayIcon();
+        if (!current()) return;
+        CreateTrayIcon();
+        if (!current()) return;
+        const bool hooked = RegisterShellHookWindow(owner) != FALSE;
+        if (!current()) return;
+        m_shellHookRegistered = hooked || m_shellHookRegistered;
+        m_recycleBin.Unregister();
+        m_recycleBin.Register(owner, kRecycleMessage, kRecycleReady);
+        ApplySuiteModules(kSuiteMenuBar);
+        if (!current()) return;
+        ApplyTaskbarMode();
+        if (!current()) return;
+        if (m_config.hideDesktopIcons) {
+            SystemControl::SetDesktopIconsVisible(false);
+            if (!current()) return;
+            m_desktopIconHideRetries = 12;
+        }
+        m_shellRebindPending = false;
     }
-    m_trayIcon = {};
-    m_trayIcon.cbSize = sizeof(m_trayIcon);
-    m_trayIcon.hWnd = m_renderHwnd;
-    m_trayIcon.uID = kTrayId;
-    m_trayIcon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    m_trayIcon.uCallbackMessage = kTrayMessage;
-    HICON loadedIcon = static_cast<HICON>(LoadImageW(
-        m_hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-        GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-    if (loadedIcon) {
-        m_trayIcon.hIcon = loadedIcon;
-        m_trayIconOwned = true;
-    } else {
-        m_trayIcon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        m_trayIconOwned = false;
-    }
-    swprintf_s(m_trayIcon.szTip, L"MacDock v%s (爱运动的Cc) - 双击打开偏好设置", kMacDockVersionW);
-    m_trayAdded = Shell_NotifyIconW(NIM_ADD, &m_trayIcon) != FALSE;
-    if (!m_trayAdded && m_trayIconOwned && m_trayIcon.hIcon) {
-        DestroyIcon(m_trayIcon.hIcon);
-        m_trayIcon.hIcon = nullptr;
-        m_trayIconOwned = false;
+
+    if (m_gameModeActive || m_fullscreenActive) return;
+    m_trayIcon.RetryUnavailable();
+    m_taskbar.CheckAppBarHost();
+    if (!active()) return;
+    m_menuBar.RetryPendingAppBar();
+    if (!active()) return;
+    // A late APPBAR callback can reconfigure the monitor list. Hold this
+    // snapshot only through the low-rate pass; Shutdown rejects stale work.
+    const auto bars = m_secondaryMenuBars;
+    for (const auto& bar : bars) {
+        if (!active()) break;
+        if (bar) bar->RetryPendingAppBar();
     }
 }
 
+void DockWindow::CreateTrayIcon() {
+    wchar_t tip[128]{};
+    swprintf_s(tip, L"MacDock v%s (爱运动的Cc) - 双击打开偏好设置", kMacDockVersionW);
+    if (!m_trayIcon.Show(m_renderHwnd, kTrayId, kTrayMessage, m_hInst, IDI_APPICON, tip))
+        LOG(L"Tray: notification request not submitted");
+}
+
 void DockWindow::RemoveTrayIcon() {
-    if (m_trayAdded) {
-        Shell_NotifyIconW(NIM_DELETE, &m_trayIcon);
-        m_trayAdded = false;
-    }
-    if (m_trayIconOwned && m_trayIcon.hIcon) {
-        DestroyIcon(m_trayIcon.hIcon);
-    }
-    m_trayIcon.hIcon = nullptr;
-    m_trayIconOwned = false;
+    if (!m_trayIcon.Hide()) LOG(L"Tray: cleanup request not submitted");
 }
 
 LRESULT CALLBACK DockWindow::RenderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -8541,6 +10830,9 @@ LRESULT CALLBACK DockWindow::RenderWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 }
 
 LRESULT CALLBACK DockWindow::InputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+#if !defined(MACDOCK_INTERNAL_VERIFY) && !defined(MACDOCK_TEST_SOURCE_ROOT)
+    if (msg==WM_NCDESTROY) instance_gate::Retire(hwnd);
+#endif
     DockWindow* self = nullptr;
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -8554,33 +10846,125 @@ LRESULT CALLBACK DockWindow::InputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 
 LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == m_taskbar.TaskbarCreatedMessage() && msg != 0) {
-        m_taskbar.HandleTaskbarCreated();
-        RemoveTrayIcon();
-        CreateTrayIcon();
-        if (m_renderHwnd) {
-            m_shellHookRegistered = (RegisterShellHookWindow(m_renderHwnd) != FALSE);
-            m_recycleBin.Unregister();
-            m_recycleBin.Register(m_renderHwnd, kRecycleMessage);
-        }
-        ApplySuiteModules(kSuiteMenuBar);
-        ApplyTaskbarMode();
-        // Explorer 重启后若用户已配置隐藏桌面图标，触发幂等自动重隐
-        if (m_config.hideDesktopIcons) {
-            SystemControl::SetDesktopIconsVisible(false);
-            m_desktopIconHideRetries = 12;
-        }
+        QueueExplorerRebind();
         return 0;
     }
     if (msg == HotkeyManager::StageSwitchMessage()) {
-        m_hotkeys.HandleStageSwitchMessage(wParam, lParam);
+        if (CanDeliverQueuedHotkey(hwnd, static_cast<DWORD>(GetMessageTime())))
+            m_hotkeys.HandleStageSwitchMessage(wParam, lParam);
         return 0;
     }
     if (msg == HotkeyManager::WinDigitSwitchMessage()) {
-        HandleWinDigitShortcut(static_cast<int>(wParam), lParam != 0);
+        if (hwnd != m_renderHwnd || !m_shellCallbacksReady || HotkeyInputSuppressed() ||
+            !m_config.enableWinDigitHotkeys) return 0;
+        // Revalidate even when delivery precedes the next layout pass.
+        RefreshWinDigitTargets();
+        int ordinal = 0;
+        bool shift = false;
+        if (m_hotkeys.DecodeWinDigitRequest(wParam, lParam, ordinal, shift) &&
+            m_winDigitTargetIds[static_cast<size_t>(ordinal - 1)] != 0) {
+            HandleWinDigitShortcut(ordinal, shift);
+        }
+        return 0;
+    }
+    if (msg == Launcher::kActivationReceipt) {
+        if (!SetTimer(hwnd, kTimerActivationReceipt, 50, nullptr)) Launcher::PollActivationReceipt(true);
+        return 0;
+    }
+    if (msg == Launcher::kLaunchFailed) {
+        const DWORD code = static_cast<DWORD>(wParam);
+        // 软性/瞬态回执（请求已送达应用、短暂焦点竞争或超时）仅记录日志，严禁在右上角频繁弹通知横幅打扰用户！
+        if (code == Launcher::kTrayRequestUnconfirmed ||
+            code == Launcher::kTrayMenuUnconfirmed ||
+            code == Launcher::kActivationDenied ||
+            code == Launcher::kTrayInputExpired) {
+            return 0;
+        }
+        // 其余提示改用程序坞上方轻量浮层胶囊（自动淡出、不污染通知中心历史、不再在右上角反复弹大横幅）
+        if (!m_fullscreenActive && !m_gameModeActive) {
+            std::wstring tip;
+            switch (code) {
+                case ERROR_FILE_NOT_FOUND:
+                case ERROR_PATH_NOT_FOUND:
+                    tip = L"未找到原应用路径，请重新固定该图标";
+                    break;
+                case ERROR_FILE_INVALID:
+                    tip = L"快捷方式已失效，请重新固定";
+                    break;
+                case ERROR_NO_ASSOCIATION:
+                    tip = L"没有关联的打开方式";
+                    break;
+                case Launcher::kElevatedActivationDenied:
+                case Launcher::kTrayAccessDenied:
+                    tip = L"该应用权限较高，请直接点击其窗口或系统托盘操作";
+                    break;
+                case Launcher::kExitPrompt:
+                    tip = L"请先在应用弹窗中选择保存或退出";
+                    break;
+                case Launcher::kExitResident:
+                case Launcher::kExitPending:
+                case Launcher::kExitNoWindow:
+                case Launcher::kExitUnverified:
+                    tip = L"该应用仍在运行，请在应用自身菜单中退出";
+                    break;
+                case Launcher::kFilesPartial:
+                    tip = L"部分文件未能提交给应用，请核对";
+                    break;
+                case Launcher::kRecycleIncomplete:
+                    tip = L"部分项目未移入回收站，请核对";
+                    break;
+                case Launcher::kTrayChanged:
+                    tip = L"目标应用状态已变化，请重试";
+                    break;
+                case Launcher::kTrayActionDenied:
+                    tip = L"暂无法直接唤醒该托盘应用，请从应用主程序打开";
+                    break;
+                default:
+                    tip = L"未能打开目标应用或文件";
+                    break;
+            }
+            m_floatingTip.ShowTip(tip, m_monitor, m_config.dockPosition,
+                                  m_config.iconSize, m_config.bottomMargin, m_theme, m_config.useAppleFont);
+        }
+        return 0;
+    }
+    if (msg == notification_activation::kFailed) {
+        if (!m_fullscreenActive && !m_gameModeActive) {
+            m_floatingTip.ShowTip(notification_activation::FailureHint(wParam), m_monitor, m_config.dockPosition,
+                                  m_config.iconSize, m_config.bottomMargin, m_theme, m_config.useAppleFont);
+        }
+        return 0;
+    }
+    if (msg == kMsgConfigSaveFailed) {
+        const auto receipt = m_saveWarnings.Consume(static_cast<std::uintptr_t>(lParam));
+        if (receipt.resolved) return 0;
+        const ULONGLONG now = GetTickCount64();
+        if (receipt.commit && !m_saveWarningThrottle.Accept(static_cast<DWORD>(wParam),now,*receipt.commit)) return 0;
+        SystemNotificationItem notice;
+        notice.appId = L"macdock";
+        notice.appName = L"MacDock";
+        notice.title = L"设置未能保存";
+        notice.body = wParam == ERROR_REVISION_MISMATCH ?
+            L"磁盘配置已变更或来自较新版本，未覆盖。请核对后重新加载再修改。" :
+            wParam == ERROR_BUSY ? L"配置正在写入，本次更改未提交，请稍后重试。" :
+            L"请检查配置文件是否被占用、目录写入权限和磁盘空间，然后重试。";
+        const bool notMuted = m_notificationFeed.RecordConfigSaveReceipt(notice);
+        if (notMuted && m_config.showNotificationBanners) {
+            m_notificationCenter.ShowBanner(notice, m_monitor, m_dpiScale, m_theme);
+        }
         return 0;
     }
     if (msg == kMsgSyncIslandConfigFromDisk) {
+        m_islandSyncBudget = 4;
         SyncIslandConfigFromDisk();
+        return 0;
+    }
+    if (msg == kMsgIslandPipeCommand) {
+        ProcessPendingIslandPipeCommands();
+        return 0;
+    }
+    if (m_secondInstanceWakeMsg != 0 && msg == m_secondInstanceWakeMsg) {
+        HandleSecondInstanceWake();
         return 0;
     }
     if (msg == kMsgTriggerSplitScreen) {
@@ -8604,18 +10988,22 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         // 注意：微信 4.x / NTQQ 主窗口标题平时不含 (N)，收到普通 HSHELL_REDRAW (6) 时绝不能盲目清空未读角标！
         // 仅当该窗口已处于前台，或此前确实观测到其窗口标题含 (N) 未读数且现已归零时，才清除提醒。
         if (wParam == 0x8006) {
-            TriggerAttentionForHwndOrPid(reinterpret_cast<HWND>(lParam), 0);
+            TriggerAttentionForHwndOrPid(reinterpret_cast<HWND>(lParam), 0, false, true);
         } else if (wParam == 6 && lParam != 0) {
             HWND targetHwnd = reinterpret_cast<HWND>(lParam);
             if (IsWindow(targetHwnd)) {
                 if (targetHwnd == GetForegroundWindow()) {
                     ClearAttentionForHwndOrPid(targetHwnd, 0);
                 } else {
+                    DWORD tPid = 0;
+                    GetWindowThreadProcessId(targetHwnd, &tPid);
+                    const std::wstring tExeLow =
+                        (tPid != 0) ? AppResolver::NormalizeLower(workarea_logic::QueryProcessExeNameSafe(tPid))
+                                    : std::wstring{};
+                    const bool isQqTarget = (tExeLow == L"qq.exe" || tExeLow == L"tim.exe");
                     wchar_t wTitle[256]{};
                     InternalGetWindowText(targetHwnd, wTitle, ARRAYSIZE(wTitle));
-                    if (notif_layout::ExtractUnreadCountFromText(wTitle, true) == 0) {
-                        DWORD tPid = 0;
-                        GetWindowThreadProcessId(targetHwnd, &tPid);
+                    if (notif_layout::ExtractUnreadCountFromText(wTitle, !isQqTarget) == 0) {
                         bool hadTitleUnread = false;
                         for (const auto& ptr : m_items) {
                             if (!ptr || !ptr->needsAttention) continue;
@@ -8644,39 +11032,40 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
-        case WM_HOTKEY:
-            if (m_hotkeys.HandleHotkeyMessage(wParam)) return 0;
+        case WM_HOTKEY: {
+            const auto queuedAt = static_cast<DWORD>(GetMessageTime());
+            if (!CanDeliverQueuedHotkey(hwnd, queuedAt)) return 0;
+            if (m_hotkeys.IsCurrentRegistration(wParam, lParam) && m_settings.NotifyHotkeyCollision()) return 0;
+            if (!CanDeliverQueuedHotkey(hwnd, queuedAt)) return 0;
+            if (m_hotkeys.HandleHotkeyMessage(wParam, lParam)) return 0;
             break;
+        }
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
-            CancelDrag();
-            m_contextMenu.Hide();
-            m_preview.Hide();
-            m_musicPopup.Hide();
-            m_trayPopup.Hide();
-            m_stackPopup.Hide();
-            m_tooltip.HideImmediately();
-            UpdateMonitorMetrics(m_monitor);
-            RebuildVisuals();
-            ApplySuiteModules();
-            ApplyTaskbarMode();
-            m_wallpaperMgr.OnDisplayOrDeviceChanged();
-            SyncRunningApps();
-            Wake();
+            RefreshDisplayTopology();
             return 0;
         case WM_SETTINGCHANGE:
+            mac_hig::a11y::Refresh();
+            m_genie.SetDurationSec(m_config.genieDurationSec);
             if (workarea_logic::IsThemeSettingChange(wParam, lParam)) {
                 ApplyTheme(Theme::Detect());
             }
             return 0;
-        case 0x02B1 /* WM_WTSSESSION_CHANGE */:
+        case 0x02B1 /* WM_WTSSESSION_CHANGE */: {
+            std::optional<HotkeyTransitionScope> shortcuts;
+            if (wParam == 0x7 || wParam == 0x8 || wParam == 0x5) shortcuts.emplace(*this);
             // 锁屏 (0x7) / 解锁 (0x8) / 登录 (0x5) 时立即重置低级键盘钩子 Win 修饰键缓存，并同步三级节流锁屏冻结态！
             if (wParam == 0x7) {
+                m_sessionLocked = true;
+                PauseAudioPulseIfNeeded();
                 perf_state::SetSessionLocked(true);
             } else if (wParam == 0x8 || wParam == 0x5) {
+                m_sessionLocked = false;
+                PauseAudioPulseIfNeeded();
                 perf_state::SetSessionLocked(false);
             }
             if (wParam == 0x7 || wParam == 0x8 || wParam == 0x5) {
+                ResetInteractionAfterTransition();
                 m_hotkeys.ResetModifierStates();
                 m_doubleCtrl.ResetState();
                 if (wParam == 0x8 || wParam == 0x5) {
@@ -8684,11 +11073,19 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     for (auto& sb : m_secondaryMenuBars) {
                         if (sb) sb->RefreshStatus();
                     }
+                    m_windowTracker.Refresh();
+                    SyncRunningApps();
+                    m_effects.EnsureSurfacesHealthy(true);
+                    for (auto& sd : m_secondaryDocks) {
+                        if (sd) sd->EnsureIndicatorHealthy();
+                    }
+                    m_dockForceLayoutPass = true;
                     CheckOcclusion();
                     Wake();
                 }
             }
             return 0;
+        }
         case WM_POWERBROADCAST:
             if (wParam == PBT_POWERSETTINGCHANGE || wParam == PBT_APMPOWERSTATUSCHANGE) {
                 perf_state::SetPowerSaverActive(SystemAudio::QueryPowerSaverEnabled());
@@ -8700,7 +11097,17 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 if (m_controlCenter.IsVisible()) m_controlCenter.RefreshBatteryState();
                 m_desktopWidgets.RefreshBatteryWidgets();
-            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            } else if (wParam == PBT_APMSUSPEND) {
+                const HotkeyTransitionScope shortcuts{*this};
+                m_systemSleeping = true;
+                PauseAudioPulseIfNeeded();
+                ResetInteractionAfterTransition();
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
+                       wParam == PBT_APMRESUMECRITICAL) {
+                const HotkeyTransitionScope shortcuts{*this};
+                m_systemSleeping = false;
+                PauseAudioPulseIfNeeded();
+                ResetInteractionAfterTransition();
                 // 系统休眠/睡眠唤醒后刷新多屏拓扑、任务栏工作区、网络与电池状态，并清空修饰键缓存
                 m_hotkeys.ResetModifierStates();
                 m_doubleCtrl.ResetState();
@@ -8713,42 +11120,73 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 if (m_controlCenter.IsVisible()) m_controlCenter.RefreshBatteryState();
                 m_desktopWidgets.RefreshBatteryWidgets();
+                m_windowTracker.Refresh();
                 SyncRunningApps();
+                m_effects.EnsureSurfacesHealthy(true);
+                for (auto& sd : m_secondaryDocks) {
+                    if (sd) sd->EnsureIndicatorHealthy();
+                }
+                m_dockForceLayoutPass = true;
                 CheckOcclusion();
                 Wake();
             }
             return TRUE;
-        case kRecycleMessage: {
+        case kRecycleMessage:
+            m_recycleBin.HandleNotify(wParam, lParam);
+            return 0;
+        case kRecycleReady: {
             bool hasItems = false;
-            if (m_recycleBin.HandleNotify(wParam, lParam, hasItems)) {
+            if (m_recycleBin.ConsumeResult(wParam, hasItems)) {
                 RefreshTrashIcon(hasItems);
             }
             return 0;
         }
         case kWindowEventMessage:
+            if (wParam == 0) {
+                m_windowTracker.ScheduleRefresh(lParam, kTimerWindowSync, 45);
+                return 0;
+            }
             if (wParam == 1 && lParam != 0) {
-                HWND minHwnd = reinterpret_cast<HWND>(lParam);
-                m_windowTracker.TakeLastMinimizedHwnd();
+                HWND minHwnd = m_windowTracker.TakeWindowEvent(1, lParam);
+                if (!minHwnd) return 0;
                 if (m_config.enableMinimizeAnim && !m_gameModeActive && !m_fullscreenActive) {
                     TriggerMinimizeTrailForHwnd(minHwnd);
                 }
             } else if (wParam == 3 && lParam != 0) {
+                HWND fgNow = m_windowTracker.TakeWindowEvent(3, lParam);
+                if (!fgNow) return 0;
+                m_genie.UpdatePreSuppressedForegroundWindow(
+                    fgNow, m_config.enableMinimizeAnim && !m_gameModeActive && !m_fullscreenActive);
                 // 前台切换 350ms 后异步缓存该窗口实景快照，确保后续点击标题栏最小化按钮 100% 带有真实画面吸入沙漏！
                 if (m_config.enableMinimizeAnim && !m_gameModeActive && !m_fullscreenActive) {
                     SetTimer(hwnd, kTimerSnapCache, 350, nullptr);
                 }
+            } else {
+                return 0;
             }
             SetTimer(hwnd, kTimerWindowSync, 45, nullptr);
             return 0;
         case kToastInterceptedMessage:
+            if (wParam == 2) { DispatchPendingNotifications(); return 0; }
             // 已拦截并隐藏右下角原生 Toast，立即安排拉取最新通知并交由灵动岛或右上角菜单栏弹出
             SetTimer(hwnd, kTimerToastFetch, 90, nullptr);
             return 0;
-        case kAttentionPopupMessage:
-            // 捕获到微信/QQ/抖音/Telegram 右下角消息卡片或 120ms 后台消息提示音脉冲，立即触发 Dock 与顶栏闪烁弹跳！
-            // 注意：此处传入 hwnd=nullptr，防止被 IsInternalTrayOrAuxiliaryWindow 的 ToastWnd/Popup 过滤规则误吞！
-            TriggerAttentionForHwndOrPid(nullptr, static_cast<DWORD>(wParam), false);
+        case kAudioPulseReady:
+            if (!m_audioPulseWatch || !m_audioPulseWatch->Take(wParam) || m_closingDisplays ||
+                m_sessionLocked || m_systemSleeping || m_gameModeActive || m_fullscreenActive) return 0;
+            // A sound is only a refresh hint. Never synthesize an unread badge
+            // or infer a conversation from a PID or peak value.
+            if (!SetTimer(hwnd, kTimerToastFetch, 90, nullptr)) m_notificationFeed.RequestRefresh();
             return 0;
+        case kAttentionPopupMessage: {
+            const HWND popup = reinterpret_cast<HWND>(lParam);
+            const DWORD pid = static_cast<DWORD>(wParam);
+            DWORD actual = 0;
+            if (!GetWindowThreadProcessId(popup, &actual) || actual != pid) return 0;
+            if (!m_notificationFeed.QueueWeChatPopup(popup, pid))
+                TriggerAttentionForHwndOrPid(popup, pid, false);
+            return 0;
+        }
         case kWindowShakeAlertMessage:
             // 捕获到多开微信/QQ聊天窗口高频往返抖动，提取具体聊天窗口会话标题并同步推送至灵动岛与通知中心！
             TriggerAttentionForHwndOrPid(reinterpret_cast<HWND>(lParam), static_cast<DWORD>(wParam), true);
@@ -8844,17 +11282,67 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     }
                 }
             } else if (wParam == 4) {
-                // 在线升级包已校验通过并成功拉起安装程序：主动落盘配置并优雅退出当前旧实例，
-                // 彻底根治旧版进程占用锁死 MacDock.exe / 单实例互斥锁导致的卡顿或覆写失败！
-                SaveConfigSync(m_config);
-                PostMessageW(m_renderHwnd, WM_CLOSE, 0, 0);
+                // Shell receipt only. The installer may already have sent
+                // WM_CLOSE, or its preflight may still fail. This notification
+                // refreshes status above and is not a save/close trigger.
             }
             return 0;
         }
         case WM_TIMER:
-            if (wParam == kTimerLpPrewarm) {
+            if (wParam == kTimerActivationReceipt) {
+                if (!Launcher::PollActivationReceipt()) KillTimer(hwnd, kTimerActivationReceipt);
+                return 0;
+            }
+            if (wParam == kTimerBootShellReady) {
+                ++m_bootShellWaitTicks;
+                const bool desktopReady = IsExplorerDesktopShellReady();
+                const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+                const bool hasTray = tray && !IsHungAppWindow(tray);
+                // LTSC can omit the desktop view. Never mark a *missing or hung*
+                // taskbar ready merely because an interval expired.
+                if (!hasTray && m_bootShellWaitTicks == 35) {
+                    SetTimer(hwnd, kTimerBootShellReady, 1500, nullptr);
+                    LOG(L"BootGuard: Explorer still unavailable; continue at low frequency.");
+                }
+                if (desktopReady || (hasTray && m_bootShellWaitTicks >= 35)) {
+                    KillTimer(hwnd, kTimerBootShellReady);
+                    m_bootShellReady = true;
+                    LOG(L"BootGuard: shell accepted at %llu ms, ticks=%d, desktop=%d",
+                        GetTickCount64(), m_bootShellWaitTicks, desktopReady ? 1 : 0);
+                    HealExplorerDesktopSurface();
+                    ApplySuiteModules(kSuiteStage | kSuiteWidgets | kSuiteBoxes | kSuiteWallpaper);
+                    ApplyTaskbarMode();
+                    if (m_config.hideDesktopIcons) {
+                        if (!SystemControl::SetDesktopIconsVisible(false)) {
+                            m_desktopIconHideRetries = 24;
+                        } else {
+                            m_desktopIconHideRetries = 6;
+                        }
+                    } else if (!SystemControl::AreDesktopIconsVisible()) {
+                        // 自愈修复：若上次关机/异常超时曾遗留未配置隐藏但被误隐的 SysListView32，自动恢复可见与桌面右键
+                        SystemControl::SetDesktopIconsVisible(true);
+                    }
+                    HealExplorerDesktopSurface();
+                    m_windowTracker.Refresh();
+                    SyncRunningApps();
+                    CheckOcclusion();
+                    Wake();
+                }
+            } else if (wParam == kTimerLpPrewarm) {
                 KillTimer(hwnd, kTimerLpPrewarm);
                 m_launchpad.PrewarmAsync(m_config, m_dpiScale);
+            } else if (wParam == kTimerOnboarding) {
+                KillTimer(hwnd, kTimerOnboarding);
+                if (m_config.runtimeStartupOnboardingMode != 0 &&
+                    m_config.onboardingSeenVersion != kMacDockVersionStr && !m_onboarding.IsVisible()) {
+                    if ((m_fullscreenActive || m_gameModeActive) && m_onboardingDeferCount < 3) {
+                        ++m_onboardingDeferCount;
+                        SetTimer(hwnd, kTimerOnboarding, 5000, nullptr);
+                    } else if (!m_fullscreenActive && !m_gameModeActive) {
+                        m_onboarding.Show(m_config.runtimeStartupOnboardingMode, m_theme, m_monitor, m_dpiScale,
+                                          m_config.useAppleFont);
+                    }
+                }
             } else if (wParam == kTimerSnapCache) {
                 KillTimer(hwnd, kTimerSnapCache);
                 if (perf_state::IsUiAnimating()) {
@@ -8866,19 +11354,41 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     return 0;
                 }
                 if (m_config.enableMinimizeAnim && !m_genie.IsAnimating() && !m_stageManager.IsFlyAnimating() &&
-                    !m_launchpad.IsVisible() && !m_pointerInside && !m_gameModeActive && !m_fullscreenActive) {
-                    if (HWND fg = GetForegroundWindow()) {
+                    !m_launchpad.IsVisible() && !m_gameModeActive && !m_fullscreenActive) {
+                    if (m_pointerInside) {
+                        // Item 2 修复：鼠标正悬停 Dock 时不直接丢弃，延后 450ms 重试补拍，避免外部点最小化缺少缓存！
+                        SetTimer(hwnd, kTimerSnapCache, 450, nullptr);
+                    } else if (HWND fg = GetForegroundWindow()) {
                         DWORD fgPid = 0;
                         GetWindowThreadProcessId(fg, &fgPid);
-                        if (fgPid != 0 && fgPid != GetCurrentProcessId()) {
+                        if (fgPid != 0 && fgPid != GetCurrentProcessId() &&
+                            !(ShouldBypassGenieMinimize(fg) && ShouldBypassGenieRestore(fg))) {
                             m_genie.CacheWindowSnapshot(fg);
                         }
                     }
                 }
             } else if (wParam == kTimerRefitWorkArea) {
                 KillTimer(hwnd, kTimerRefitWorkArea);
-                if (m_monitor) {
-                    TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+                if (!m_fullscreenActive && !m_gameModeActive) {
+                    m_menuBar.EnsureWorkAreaReserved();
+                    for (auto& sb : m_secondaryMenuBars) {
+                        if (sb) sb->EnsureWorkAreaReserved();
+                    }
+                    if (m_monitor) {
+                        MONITORINFO miRefit{sizeof(miRefit)};
+                        if (GetMonitorInfoW(m_monitor, &miRefit) && m_menuBar.IsOccupyingWorkArea()) {
+                            const UINT mbEdge = m_menuBar.Edge();
+                            const int mbThick = m_menuBar.ThicknessPx();
+                            const bool stillLost =
+                                (mbEdge == ABE_TOP && miRefit.rcWork.top < miRefit.rcMonitor.top + mbThick - 1) ||
+                                (mbEdge == ABE_LEFT && miRefit.rcWork.left < miRefit.rcMonitor.left + mbThick - 1) ||
+                                (mbEdge == ABE_RIGHT && miRefit.rcWork.right > miRefit.rcMonitor.right - mbThick + 1);
+                            if (stillLost) {
+                                ApplyTaskbarMode();
+                            }
+                        }
+                        TaskbarController::RefitMaximizedWindowsToWorkArea(m_monitor);
+                    }
                 }
                 CheckOcclusion();
             } else if (wParam == kTimerWindowSync) {
@@ -8890,17 +11400,16 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     m_windowSyncDeferStartMs = 0;
                 } else {
                     const ULONGLONG nowSyncMs = GetTickCount64();
-                    const bool dockActivelyMoving =
-                        m_dockForceLayoutPass || (m_dragPhase == DragPhase::Active);
-                    const bool dockHovering = m_pointerInside || dockActivelyMoving;
-                    if (dockActivelyMoving) {
+                    const bool dockDragging = (m_dragPhase == DragPhase::Active);
+                    const bool dockHovering = m_pointerInside || m_dockForceLayoutPass || dockDragging;
+                    if (dockDragging) {
                         if (m_windowSyncDeferStartMs == 0) {
                             m_windowSyncDeferStartMs = nowSyncMs;
                         }
-                        if ((nowSyncMs - m_windowSyncDeferStartMs) < 3000ULL) {
-                            // 正在进行 144Hz 鱼眼放大/拖拽动画期间延后窗口全量同步（静止后 25ms 立即自动补发），彻底消除扫动中途微掉帧！
+                        if ((nowSyncMs - m_windowSyncDeferStartMs) < 600ULL) {
+                            // 仅在主动拖拽图标重排期间短暂延后窗口同步，不再因普通鼠标悬停鱼眼阻塞长达 3000ms（根治二次点击无法收起）！
                             m_deferredWindowSyncWhileHover = true;
-                            SetTimer(hwnd, kTimerWindowSync, 220, nullptr);
+                            SetTimer(hwnd, kTimerWindowSync, 160, nullptr);
                             return 0;
                         }
                     }
@@ -8925,47 +11434,47 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 KillTimer(hwnd, kTimerToastDispatch);
                 DispatchPendingNotifications();
             } else if (wParam == kTimerSnapHover) {
+                if (InputSuppressed()) {
+                    m_snapPopup.Hide();
+                    return 0;
+                }
                 if (m_pointerInside || m_dockForceLayoutPass) {
                     return 0;
                 }
                 const bool snapSuspended = m_gameModeActive || m_fullscreenActive ||
                                            m_launchpad.IsVisible() || m_missionControl.IsVisible() ||
                                            m_contextMenu.IsVisible() || m_dragPhase == DragPhase::Active;
-                m_snapPopup.PollHover(true, snapSuspended, m_dpiScale, m_theme);
+                // Item 17：严格尊重 m_config.enableSnapHotkeys 开关（默认 false，零后台误弹窗），不再硬编码传入 true！
+                m_snapPopup.PollHover(m_config.enableSnapHotkeys, snapSuspended, m_dpiScale, m_theme);
             } else if (wParam == kTimerEdgeReveal) {
-                const bool suppressEdge = m_gameModeActive;
-                if (!m_occludedHide || suppressEdge || m_revealState.revealActive) {
-                    KillTimer(hwnd, kTimerEdgeReveal);
-                } else {
-                    POINT curPt{};
-                    if (GetCursorPos(&curPt)) {
-                        const dock_hide_logic::DockScreenMetrics sm{
-                            DockLayout::ParseOrientation(m_config.dockPosition), m_dpiScale,
-                            m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx,
-                            m_windowLeftPx, m_windowTopPx};
-                        if (dock_hide_logic::IsPointAtDockWakeEdge(curPt, sm)) {
-                            m_pointerDipX = static_cast<float>(curPt.x - m_windowLeftPx) / m_dpiScale;
-                            m_pointerDipY = static_cast<float>(curPt.y - m_windowTopPx) / m_dpiScale;
-                            m_pointerInside = true;
-                            m_revealState.revealPending = true;
-                            if (m_fullscreenActive && m_renderHwnd) {
-                                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                                if (m_inputHwnd) {
-                                    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                                    m_lastInputRectPx = {};
-                                }
-                            }
-                            Wake();
-                        }
-                    }
+                RefreshEdgePolling();  // KillTimer does not drain a previously queued WM_TIMER.
+                if (!m_edgePollArmed) return 0;
+                for (auto& sd : m_secondaryDocks) {
+                    if (sd && sd->NeedsEdgePoll()) sd->PollEdgeReveal();
                 }
+                WakeDockAtEdge(nullptr);
             } else if (wParam == kTimerOcclusion) {
+                CollectTrashIcon();
+                // Only after an IPC signal that raced another writer.
+                if (m_islandSyncBudget) SyncIslandConfigFromDisk();
+                // Coalesce nested DPI changes and retry transient detach failures.
+                if (m_displayRefreshPending || !m_displayAvailable) {
+                    RefreshDisplayTopology();
+                    return 0;
+                }
+                if (m_sessionLocked || m_systemSleeping) return 0;
+                if (m_wallpaperMgr.DrainCatalog()) m_settings.RefreshDynamicPanels();
                 // 高刷流畅防线：启动台进场/翻页、神奇沙漏或台前调度飞入动画进行中跳过重型 EnumWindows/后台轮询，
                 // 彻底消除 0.52s 漏斗中途被 220ms 巡检打断导致的掉帧卡顿！
                 if ((m_launchpad.IsVisible() && m_launchpad.IsAnimating()) ||
                     m_genie.IsAnimating() || m_stageManager.IsFlyAnimating()) {
+                    return 0;
+                }
+                // A nested display/settings update may have interrupted a box callback.
+                // Rebuild once with the latest state, not a stale config snapshot.
+                if (m_shellCallbacksReady && !m_changingDisplays && !m_updatingMonitor &&
+                    m_desktopBoxes.NeedsConfiguration()) {
+                    m_desktopBoxes.Configure(m_config.desktopBoxesEnabled, m_config, m_monitor, m_dpiScale, m_theme);
                     return 0;
                 }
                 if (m_deferredWindowSyncWhileGenie) {
@@ -8977,21 +11486,22 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 const bool hoverHighRefresh =
                     m_pointerInside || m_dockForceLayoutPass || (m_dragPhase == DragPhase::Active);
                 const bool runHeavyBackground = !hoverHighRefresh || (nowOccMs - m_lastHoverBgPollMs >= 900);
+                if (!runHeavyBackground) FullscreenDetector::RefreshRecentHint();
                 if (runHeavyBackground) {
                     m_lastHoverBgPollMs = nowOccMs;
                     if (HWND progman = FindWindowW(L"Progman", nullptr); progman && IsIconic(progman)) {
                         ShowWindowAsync(progman, SW_RESTORE);
                     }
                 }
-                if (m_desktopIconHideRetries > 0 && m_config.hideDesktopIcons) {
+                if (m_bootShellReady && m_desktopIconHideRetries > 0 && m_config.hideDesktopIcons) {
                     --m_desktopIconHideRetries;
                     if (SystemControl::AreDesktopIconsVisible()) {
                         SystemControl::SetDesktopIconsVisible(false);
                     }
                 }
                 if (m_extDropActive) {
-                    const bool anyMouseDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                                              ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                    const bool anyMouseDown = ReadDockButton(VK_LBUTTON) ||
+                                              ReadDockButton(VK_RBUTTON);
                     if (!anyMouseDown) {
                         m_extDropStaleSec += 0.22f;
                         if (m_extDropStaleSec >= 0.30f) {
@@ -9015,10 +11525,8 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             return false;
                         }
                         if (IsIconic(h) != FALSE) {
-                            wchar_t cls[64]{};
-                            if (GetClassNameW(h, cls, ARRAYSIZE(cls)) > 0 && wcscmp(cls, L"ApplicationFrameWindow") == 0) {
-                                return false;
-                            }
+                            // Item 5 修复：与 WindowTracker 保持一致，最小化窗口被系统临时 DWMWA_CLOAKED 时不误判为陈旧消失
+                            return false;
                         }
                         return true;
                     };
@@ -9038,8 +11546,29 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                                 break;
                             }
                             for (const auto& w : it->windows) {
+                                const bool curIconic = (IsIconic(w.hwnd) != FALSE);
+                                const bool monMoved =
+                                    m_config.dockPerMonitorApps && !curIconic && w.monitor &&
+                                    (MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) != w.monitor);
                                 if (!w.hwnd || !IsWindow(w.hwnd) || !IsWindowVisible(w.hwnd) ||
-                                    isStaleCloaked(w.hwnd) || ((IsIconic(w.hwnd) != FALSE) != w.minimized)) {
+                                    isStaleCloaked(w.hwnd) || (curIconic != w.minimized) || monMoved) {
+                                    hasStaleTrackedWindow = true;
+                                    break;
+                                }
+                            }
+                            if (hasStaleTrackedWindow) break;
+                        }
+                    }
+                    if (!hasStaleTrackedWindow && m_config.dockPerMonitorApps) {
+                        for (const auto& off : m_offPrimaryItems) {
+                            if (!off) continue;
+                            for (const auto& w : off->windows) {
+                                const bool curIconic = (IsIconic(w.hwnd) != FALSE);
+                                const bool monMoved =
+                                    !curIconic && w.monitor &&
+                                    (MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) != w.monitor);
+                                if (!w.hwnd || !IsWindow(w.hwnd) || !IsWindowVisible(w.hwnd) ||
+                                    isStaleCloaked(w.hwnd) || (curIconic != w.minimized) || monMoved) {
                                     hasStaleTrackedWindow = true;
                                     break;
                                 }
@@ -9057,39 +11586,42 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (m_dragPhase != DragPhase::Active && !m_extDropActive &&
                     (m_pointerInside || m_preview.IsVisible() || m_musicPopup.IsVisible())) {
                     POINT curPt{};
-                    if (GetCursorPos(&curPt)) {
-                        RECT inputRc{};
-                        const bool inInput =
-                            m_inputHwnd && GetWindowRect(m_inputHwnd, &inputRc) && PtInRect(&inputRc, curPt);
+                    if (ReadDockCursor(curPt)) {
                         const float cDipX = static_cast<float>(curPt.x - m_windowLeftPx) / m_dpiScale;
                         const float cDipY = static_cast<float>(curPt.y - m_windowTopPx) / m_dpiScale;
+                        const DockOrientation curOri = DockLayout::ParseOrientation(m_config.dockPosition);
                         const bool inZone =
                             (m_layout.interactiveRight > m_layout.interactiveLeft) &&
-                            cDipX >= m_layout.interactiveLeft - 20.0f && cDipX <= m_layout.interactiveRight + 20.0f &&
-                            cDipY >= m_layout.interactiveTop - 20.0f && cDipY <= m_layout.interactiveBottom + 20.0f;
+                            cDipX >= m_layout.interactiveLeft - ((curOri == DockOrientation::Right) ? 4.0f : 10.0f) &&
+                            cDipX <= m_layout.interactiveRight + ((curOri == DockOrientation::Left) ? 4.0f : 10.0f) &&
+                            cDipY >= m_layout.interactiveTop - ((curOri == DockOrientation::Bottom) ? 4.0f : 10.0f) &&
+                            cDipY <= m_layout.interactiveBottom + ((curOri == DockOrientation::Top) ? 4.0f : 10.0f);
                         const dock_hide_logic::DockScreenMetrics dockSm{
-                            DockLayout::ParseOrientation(m_config.dockPosition), m_dpiScale,
+                            curOri, m_dpiScale,
                             m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx,
                             m_windowLeftPx, m_windowTopPx};
                         const bool atWakeEdge =
-                            m_occludedHide && m_revealState.revealPending &&
+                            m_occludedHide && (m_revealState.revealPending || m_revealState.revealActive) &&
                             dock_hide_logic::IsPointAtDockWakeEdge(curPt, dockSm);
                         bool needWake = false;
-                        if (m_pointerInside && !inInput && !inZone && !atWakeEdge) {
+                        if (m_pointerInside && !inZone && !atWakeEdge) {
                             m_pointerInside = false;
                             m_trackingLeave = false;
                             m_pressedIndex = -1;
                             needWake = true;
                         }
-                        if (m_preview.IsVisible() && !inInput && !inZone && !m_preview.IsPointerOver()) {
-                            m_preview.Hide();
-                            m_previewShownIdx = -1;
-                            m_previewGraceSec = 0.0f;
+                        bool inSecDockZone = false;
+                        for (const auto& sd : m_secondaryDocks) {
+                            if (sd && sd->IsPointInInteractiveZone(curPt)) {
+                                inSecDockZone = true;
+                                break;
+                            }
+                        }
+                        // Wake the normal grace timers; a watchdog tick must not bypass the crossing gap.
+                        if (m_preview.IsVisible() && !inZone && !inSecDockZone && !m_preview.IsPointerOver()) {
                             needWake = true;
                         }
-                        if (m_musicPopup.IsVisible() && !inInput && !inZone && !m_musicPopup.IsPointerOver()) {
-                            m_musicPopup.Hide();
-                            m_musicGraceSec = 0.0f;
+                        if (m_musicPopup.IsVisible() && !inZone && !inSecDockZone && !m_musicPopup.IsPointerOver()) {
                             needWake = true;
                         }
                         if (needWake) Wake();
@@ -9126,49 +11658,68 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case kTrayMessage:
             if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
                 POINT pt{};
-                GetCursorPos(&pt);
+                ReadDockCursor(pt);
                 ShowGlobalContextMenu(pt.x, pt.y);
             } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
                 m_settings.Show(m_config, m_theme, m_dpiScale);
             }
             return 0;
-        case WM_ENDSESSION:
-            WatchdogGuard::NotifyGracefulExit();
-            m_stopAudioPulseThread.store(true, std::memory_order_release);
-            if (wParam) {
-                m_doubleCtrl.Shutdown();
-                m_fileIndex.Shutdown();
-                m_bugService.Shutdown();
-                m_clipboardService.Shutdown();
-                ShutdownConfigSaveThread();
-                m_islandProcess.Stop();
-                m_iphoneMirror.StopEngine();
-                m_notificationFeed.ConfigureNativeToastSuppression(false, nullptr, 0, false, false, 0);
-                m_hotkeys.DisableAll();
-                m_stageManager.RestoreAllManagedWindows();
-                for (auto& sd : m_secondaryDocks) {
-                    if (sd) sd->Shutdown();
-                }
-                m_secondaryDocks.clear();
-                for (auto& sb : m_secondaryMenuBars) {
-                    if (sb) sb->Shutdown();
-                }
-                m_secondaryMenuBars.clear();
-                m_menuBar.Shutdown();
-                m_taskbar.RestoreAll();
+        case WM_CLOSE:
+            // Save the latest snapshot here, not when the Shell request was
+            // posted. Refuse an upgrade close on failed persistence; the
+            // installer observes the original process and never force-kills.
+            if (m_updateChecker.BeginClose() && !SaveConfigSync(m_config)) {
+                m_updateChecker.ResumeAfterBlockedClose();
+                return 0;
             }
-            return 0;
-        case WM_DESTROY:
-            WatchdogGuard::NotifyGracefulExit();
+            break;
+        case WM_ENDSESSION:
+            // 取消注销时进程继续运行，不能通知守护进程退出或拆除后台服务。
+            if (!wParam) return 0;
+            m_updateChecker.BeginShutdown();
+            m_shellCallbacksReady = false;
+            m_closingDisplays = true;
+            RetireSecondInstanceWake();
+            // 优先立即执行轻量关键系统状态还原，防止被 WaitToKillAppTimeout 强杀遗留色温/DWM/任务栏脏状态！
+            SystemControl::RestoreGammaRamp();
+            GenieMinimizeOverlay::EmergencyRestoreDwmTransitions();
+            m_hotkeys.DisableAll();
+            m_stageManager.RestoreAllManagedWindows();
+            m_taskbar.RestoreAll();
+            m_notificationFeed.ConfigureNativeToastSuppression(false, nullptr, 0, false, false, 0);
+            SetEdgePolling(false);
+            if (!m_trayIcon.Shutdown()) LOG(L"Tray: cleanup deferred at shutdown");
+            ShutdownConfigSaveThread();
+            m_islandProcess.Stop();
+            m_iphoneMirror.StopEngine();
+            island_ipc::HostPipeServer::Instance().Stop();
+            SystemAudio::ShutdownTelemetryWorker();
+            StopAudioPulseWatch();
             m_doubleCtrl.Shutdown();
             m_fileIndex.Shutdown();
             m_bugService.Shutdown();
             m_clipboardService.Shutdown();
+            m_desktopBoxes.ShutdownDissolve();
+            ShutdownSecondaryDisplays();
+            m_menuBar.Shutdown();
+            WatchdogGuard::NotifyGracefulExit();
+            return 0;
+        case WM_DESTROY:
+            m_updateChecker.BeginShutdown();
+            m_shellCallbacksReady = false;
+            m_closingDisplays = true;
+            RetireSecondInstanceWake();
+            if (!m_trayIcon.Shutdown()) LOG(L"Tray: cleanup deferred at shutdown");
+            SetEdgePolling(false);
+            island_ipc::HostPipeServer::Instance().Stop();
+            SystemAudio::ShutdownTelemetryWorker();
+            m_doubleCtrl.Shutdown();
+            m_fileIndex.Shutdown();
+            m_bugService.Shutdown();
+            m_clipboardService.Shutdown();
+            m_desktopBoxes.ShutdownDissolve();
             ShutdownConfigSaveThread();
-            m_stopAudioPulseThread.store(true, std::memory_order_release);
-            if (m_audioPulseThread.joinable()) {
-                m_audioPulseThread.join();
-            }
+            StopAudioPulseWatch();
             if (m_powerNotify) {
                 UnregisterPowerSettingNotification(m_powerNotify);
                 m_powerNotify = nullptr;
@@ -9181,15 +11732,18 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 UnregisterSessionChangeNotification(hwnd);
                 m_wtsRegistered = false;
             }
+            KillTimer(hwnd, kTimerActivationReceipt);
             KillTimer(hwnd, kTimerWindowSync);
             KillTimer(hwnd, kTimerOcclusion);
-            KillTimer(hwnd, kTimerEdgeReveal);
             KillTimer(hwnd, kTimerToastFetch);
             KillTimer(hwnd, kTimerToastDispatch);
             KillTimer(hwnd, kTimerLpPrewarm);
             KillTimer(hwnd, kTimerSnapHover);
             KillTimer(hwnd, kTimerSnapCache);
             KillTimer(hwnd, kTimerRefitWorkArea);
+            KillTimer(hwnd, kTimerOnboarding);
+            KillTimer(hwnd, kTimerBootShellReady);
+            m_onboarding.Hide(false, false);
             m_snapPopup.Hide();
             m_floatingTip.Shutdown();
             if (m_shellHookRegistered) {
@@ -9203,14 +11757,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             m_windowTracker.Stop();
             m_recycleBin.Unregister();
             m_stageManager.RestoreAllManagedWindows();
-            for (auto& sd : m_secondaryDocks) {
-                if (sd) sd->Shutdown();
-            }
-            m_secondaryDocks.clear();
-            for (auto& sb : m_secondaryMenuBars) {
-                if (sb) sb->Shutdown();
-            }
-            m_secondaryMenuBars.clear();
+            ShutdownSecondaryDisplays();
             m_menuBar.Shutdown();
             m_taskbar.RestoreAll();
             RemoveTrayIcon();
@@ -9226,58 +11773,68 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// Legacy verification messages are not a settings API. Only the dedicated
+// offline receiver on its own non-input desktop may mutate its in-memory
+// fixture. No save, real monitor adjustment, file drop or module startup.
+bool DockWindow::AllowsDiagnosticMutation(HWND hwnd) const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    if (!m_internalProbe || m_shellCallbacksReady || m_sessionLocked || m_systemSleeping || m_closingDisplays ||
+        !m_mediaSession.IsOffline() || !m_notificationFeed.IsOffline() || !hwnd || hwnd != m_inputHwnd ||
+        !m_renderHwnd || m_renderHwnd == hwnd) return false;
+    const auto own = [](HWND window) {
+        DWORD pid = 0;
+        return GetWindowThreadProcessId(window, &pid) == GetCurrentThreadId() && pid == GetCurrentProcessId();
+    };
+    if (!own(hwnd) || !own(m_renderHwnd)) return false;
+    const HDESK desktop = GetThreadDesktop(GetCurrentThreadId());
+    BOOL input = TRUE;
+    DWORD bytes = 0;
+    return desktop && GetUserObjectInformationW(desktop, UOI_IO, &input, sizeof(input), &bytes) && !input;
+#else
+    (void)hwnd;
+    return false;
+#endif
+}
+
+bool DockWindow::OnDivider(float x,float y) const {
+    if (m_dpiScale<=0 || !m_inputSurface.stage.visible || m_inputSurface.shape.collapsed ||
+        m_inputSurface.PaintedIconAtPixel(m_layout,m_dpiScale,x,y)>=0) return false;
+    return divider::Hit(m_layout,x-m_inputSurface.stage.x/m_dpiScale,y-m_inputSurface.stage.y/m_dpiScale);
+}
+
 LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg==WM_CANCELMODE || msg==WM_CAPTURECHANGED || msg==WM_DESTROY) m_sizeDrag.reset();
+    // Hiding or click-through alone does not cancel already queued button messages.
+    if (InputSuppressed() || IsRectEmpty(&m_lastInputRectPx) || m_inputSurface.shape.collapsed) {
+        if (m_sizeDrag) {
+            m_sizeDrag.reset();
+            if (GetCapture()==hwnd) ReleaseCapture();
+        }
+        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATEANDEAT;
+        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return 0;
+        if (msg == WM_DROPFILES) {
+            DragFinish(reinterpret_cast<HDROP>(wParam));
+            return 0;
+        }
+    }
     switch (msg) {
         case WM_NCHITTEST: {
-            // BUG-01 核心修复：程序坞处于隐藏收起态，或鼠标落在真实程序坞视觉包围盒外围（> 8 DIP）时，
-            // 必须返回 HTTRANSPARENT 彻底透传给底层窗口（最大化浏览器底栏/视频进度条/滚动条），严禁形成点击黑洞！
-            if (m_dragPhase != DragPhase::Active && !m_extDropActive && m_pressedIndex < 0) {
-                if (m_hideProgress.value > 0.72f && !m_revealState.revealActive) {
-                    return HTTRANSPARENT;
-                }
-                const int sx = GET_X_LPARAM(lParam);
-                const int sy = GET_Y_LPARAM(lParam);
-                const float dipX = static_cast<float>(sx - m_windowLeftPx) / m_dpiScale;
-                const float dipY = static_cast<float>(sy - m_windowTopPx) / m_dpiScale;
-                if (m_layout.interactiveRight > m_layout.interactiveLeft &&
-                    m_layout.interactiveBottom > m_layout.interactiveTop) {
-                    const float pad = 8.0f;
-                    const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
-                    const float minX = (ori == DockOrientation::Left) ? 0.0f : (m_layout.interactiveLeft - pad);
-                    const float maxX = (ori == DockOrientation::Right) ? m_containerDipW : (m_layout.interactiveRight + pad);
-                    const float minY = (ori == DockOrientation::Top) ? 0.0f : (m_layout.interactiveTop - pad);
-                    const float maxY = (ori == DockOrientation::Bottom) ? m_containerDipH : (m_layout.interactiveBottom + pad);
-                    if (dipX < minX || dipX > maxX || dipY < minY || dipY > maxY) {
-                        return HTTRANSPARENT;
-                    }
-                }
-            }
-            return HTCLIENT;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            return m_inputSurface.shape.ContainsPoint(pt) ? HTCLIENT : HTTRANSPARENT;
         }
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
         default:
+            if (m_secondInstanceWakeMsg != 0 && msg == m_secondInstanceWakeMsg) {
+                HandleSecondInstanceWake();
+                return 0;
+            }
             if (msg == TaskbarController::EdgeGuardHoverMessage()) {
-                const bool suppressEdge = m_gameModeActive;
-                if (m_occludedHide && !suppressEdge && !m_revealState.revealActive) {
-                    const int sx = static_cast<int>(static_cast<intptr_t>(wParam));
-                    const int sy = static_cast<int>(static_cast<intptr_t>(lParam));
-                    m_pointerDipX = static_cast<float>(sx - m_windowLeftPx) / m_dpiScale;
-                    m_pointerDipY = static_cast<float>(sy - m_windowTopPx) / m_dpiScale;
-                    m_pointerInside = true;
-                    m_revealState.revealPending = true;
-                    if (m_fullscreenActive && m_renderHwnd) {
-                        SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                        if (m_inputHwnd) {
-                            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            m_lastInputRectPx = {};
-                        }
-                    }
-                    Wake();
-                }
+                const POINT origin{static_cast<LONG>(static_cast<intptr_t>(wParam)),
+                                   static_cast<LONG>(static_cast<intptr_t>(lParam))};
+                WakeDockAtEdge(&origin);
                 return 0;
             }
             break;
@@ -9289,17 +11846,36 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 m_trackingLeave = true;
             }
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
+            if (m_inputSurface.passive.id && (!mapped || !m_inputSurface.passive.Near(pt, m_dpiScale))) {
+                m_inputSurface.passive = {};
+                m_pressedId = 0;
+                m_pressedIndex = -1;
+            }
+            if (!mapped) return 0;
             m_pointerDipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
             m_pointerDipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
             m_pointerInside = true;
 
-            if (m_occludedHide && !m_revealState.revealActive && !m_gameModeActive) {
+            if (m_sizeDrag || (m_dragPhase==DragPhase::None && OnDivider(m_pointerDipX,m_pointerDipY))) {
+                SetCursor(LoadCursorW(nullptr,divider::Vertical(m_layout.orientation)?IDC_SIZEWE:IDC_SIZENS));
+            }
+            if (m_sizeDrag) {
+                const float size=m_sizeDrag->Size(pt.x,pt.y);
+                if (size!=m_sizeDrag->preview && GetCapture()==hwnd) {
+                    m_sizeDrag->preview=size;
+                    m_floatingTip.ShowTip(L"图标大小  " + std::to_wstring(static_cast<int>(size)) + L"  ·  松开应用",
+                        m_monitor,m_config.dockPosition,m_config.iconSize,m_config.bottomMargin,m_theme,m_config.useAppleFont);
+                }
+                return 0;
+            }
+            if (CanWakeDockAtEdge()) {
                 m_revealState.revealPending = true;
             }
 
             if (m_dragPhase == DragPhase::Pending && m_pressedIndex >= 0 &&
                 static_cast<size_t>(m_pressedIndex) < m_items.size() &&
+                activation_click::Matches(m_pressedId, DisplayedActivationId(m_pressedIndex)) &&
                 IsDraggableSlot(m_items[m_pressedIndex]->kind)) {
                 const float dx = m_pointerDipX - m_dragStartDipX;
                 const float dy = m_pointerDipY - m_dragStartDipY;
@@ -9319,18 +11895,40 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_MOUSELEAVE:
+            m_inputSurface.passive = {};
+            m_middlePressedId = 0;
+            if (GetCapture() != hwnd) {
+                m_rightPressedId = 0;
+                m_rightPressedBlank = false;
+            }
             m_trackingLeave = false;
             m_revealState.revealPending = false;
             m_revealState.revealHoldSec = 0.0f;
             if (m_dragPhase != DragPhase::Active && GetCapture() != hwnd) {
                 m_pointerInside = false;
                 m_pressedIndex = -1;
-                m_pressedItemPtr = nullptr;
+                m_pressedId = 0;
             }
             Wake();
             return 0;
 
         case WM_LBUTTONDOWN: {
+            m_inputSurface.passive = {};
+            m_middlePressedId = 0;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
+            const auto epoch = m_inputEpoch;
+            // Snapshot this message and the painted identity before popups or
+            // SetCapture can dispatch nested messages and change the layout.
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
+            const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
+            const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+            const int hit = mapped ? m_inputSurface.Hit(m_layout, m_dpiScale, dipX, dipY) : -1;
+            const uint64_t id = DisplayedActivationId(hit);
+            const auto proof = dock_display::PassivePress::Observe(id, epoch, hit, pt);
+            const bool onDivider=mapped && !m_extDropActive && OnDivider(dipX,dipY);
+            if (!onDivider) m_dividerTap=0;
             // 修复残影关键防线：若上一次拖拽尚未清理，先执行归位清理再开启新按压！
             if (m_dragPhase == DragPhase::Active || m_draggedItem) {
                 CancelDrag();
@@ -9339,26 +11937,34 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DismissPreview(true);
             m_trayPopup.Hide();
             m_stackPopup.Hide();
+            if (epoch != m_inputEpoch || InputSuppressed() || (GetCapture() && GetCapture() != hwnd)) return 0;
             SetCapture(hwnd);
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
-            const DWORD msgPos = GetMessagePos();
-            const POINT hwPt{GET_X_LPARAM(msgPos), GET_Y_LPARAM(msgPos)};
-            if (std::abs(hwPt.x - pt.x) <= 64 && std::abs(hwPt.y - pt.y) <= 64) {
-                pt = hwPt;
+            const HWND owner = GetCapture();
+            if (epoch != m_inputEpoch || InputSuppressed() || (owner && owner != hwnd)) {
+                if (owner == hwnd) ReleaseCapture();
+                return 0;
             }
-            const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
-            const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+            if (onDivider) {
+                m_pressedId=0;
+                m_pressedIndex=-1;
+                m_dragPhase=DragPhase::None;
+                if (owner==hwnd) m_sizeDrag=divider::Drag{m_layout.orientation,m_config.iconSize,m_dpiScale,
+                                                         pt.x,pt.y,epoch,m_config.iconSize};
+                Wake();
+                return 0;
+            }
+            if (!owner && (!mapped || !activation_click::Matches(id, DisplayedActivationId(hit)) ||
+                           !m_inputSurface.ArmPassive(hwnd, m_renderHwnd, m_layout, m_dpiScale,
+                                                     proof, dipX, dipY, m_trackingLeave))) return 0;
             m_pointerDipX = dipX;
             m_pointerDipY = dipY;
             m_pointerInside = true;
-            m_pressedIndex = DockLayout::HitTest(m_layout, dipX, dipY);
-            m_pressedItemPtr = (m_pressedIndex >= 0 && static_cast<size_t>(m_pressedIndex) < m_items.size())
-                                   ? m_items[m_pressedIndex].get()
-                                   : nullptr;
+            m_pressedId = id;
+            m_pressedIndex = activation_click::Matches(id, DisplayedActivationId(hit)) ? hit : -1;
+            m_dragPhase = DragPhase::None;
             m_pressDownMs = GetTickCount64();
             m_pressStaleSec = 0.0f;
-            if (m_pressedIndex >= 0) {
+            if (m_pressedIndex >= 0 && owner == hwnd) {
                 m_dragPhase = DragPhase::Pending;
                 m_dragStartDipX = dipX;
                 m_dragStartDipY = dipY;
@@ -9368,59 +11974,104 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_LBUTTONUP: {
+            if (m_sizeDrag) {
+                const auto drag=*m_sizeDrag;
+                m_sizeDrag.reset();
+                if (GetCapture()!=hwnd) return 0;
+                POINT pos{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+                const bool mapped=ClientToScreen(hwnd,&pos)!=FALSE;
+                m_releasingCapture=true;
+                ReleaseCapture();
+                m_releasingCapture=false;
+                if (!mapped || InputSuppressed() || !drag.Current(m_inputEpoch,m_layout.orientation,
+                                                                  m_dpiScale,m_config.iconSize)) return 0;
+                float size=drag.Size(pos.x,pos.y);
+                const auto now=GetTickCount64();
+                if (size==drag.original && std::abs(pos.x-drag.x)<4*m_dpiScale &&
+                    std::abs(pos.y-drag.y)<4*m_dpiScale) {
+                    if (m_dividerTap && now-m_dividerTap<=GetDoubleClickTime() &&
+                        std::abs(pos.x-m_dividerTapPoint.x)<=GetSystemMetrics(SM_CXDOUBLECLK) &&
+                        std::abs(pos.y-m_dividerTapPoint.y)<=GetSystemMetrics(SM_CYDOUBLECLK)) {
+                        size=48.f;
+                        m_dividerTap=0;
+                    } else {
+                        m_dividerTap=now;
+                        m_dividerTapPoint=pos;
+                    }
+                } else m_dividerTap=0;
+                if (size!=drag.original) {
+                    DockConfig next=m_config;
+                    next.iconSize=size;
+                    ApplyLiveConfig(next,true);
+                    m_settings.SyncConfig(m_config);
+                    m_floatingTip.ShowTip(L"图标大小  "+std::to_wstring(static_cast<int>(size)),
+                        m_monitor,m_config.dockPosition,size,m_config.bottomMargin,m_theme,m_config.useAppleFont);
+                }
+                Wake();
+                return 0;
+            }
+            const auto epoch = m_inputEpoch;
             const DragPhase phase = m_dragPhase;
-            int pressedIdx = m_pressedIndex;
-            const ItemEntry* pressedPtr = m_pressedItemPtr;
+            const uint64_t dragId = phase == DragPhase::Active && m_draggedItem
+                                        ? m_draggedItem->activationId : 0;
+            const HMONITOR dragMonitor = m_monitor;
+            const int dragLeft = m_windowLeftPx;
+            const int dragTop = m_windowTopPx;
+            const float dragDpi = m_dpiScale;
+            const auto ownsDrag = [&] {
+                return dragId && m_dragPhase == DragPhase::Active && !m_pressedId && m_draggedItem &&
+                       m_draggedItem->activationId == dragId;
+            };
+            if (phase != DragPhase::None && GetCapture() != hwnd) {
+                if (phase == DragPhase::Active || m_draggedItem) CancelDrag();
+                m_dragPhase = DragPhase::None;
+                m_pressedIndex = -1;
+                m_pressedId = 0;
+                return 0;
+            }
+            const auto passive = m_inputSurface.passive;
+            m_inputSurface.passive = {};
+            uint64_t pressed = (phase == DragPhase::Pending || (phase == DragPhase::None && passive.id)) &&
+                               m_pressedIndex >= 0 ? m_pressedId : 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool mapped = ClientToScreen(hwnd, &pt) != FALSE;
+            const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
+            const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+            if (passive.id && (!mapped || !passive.Fresh(pressed, epoch, m_pressedIndex, pt, m_dpiScale) ||
+                !m_inputSurface.ExactPoint(hwnd, m_renderHwnd, m_layout, m_dpiScale, pt, dipX, dipY, m_pressedIndex))) {
+                pressed = 0;
+            }
+            m_pressedId = 0;
             m_releasingCapture = true;
             if (GetCapture() == hwnd) ReleaseCapture();
             m_releasingCapture = false;
-
-            // 若按压期间 SyncRunningApps 增删了临时槽位导致下标漂移，通过稳定的 ItemEntry* 指针实时重定位！
-            if (pressedPtr) {
-                int resolved = -1;
-                for (size_t i = 0; i < m_items.size(); ++i) {
-                    if (m_items[i].get() == pressedPtr) {
-                        resolved = static_cast<int>(i);
-                        break;
-                    }
-                }
-                pressedIdx = resolved;
+            if (epoch != m_inputEpoch || InputSuppressed()) {
+                if (ownsDrag()) CancelDrag();
+                return 0;
             }
-
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ClientToScreen(hwnd, &pt);
-            const DWORD msgPos = GetMessagePos();
-            const POINT hwPt{GET_X_LPARAM(msgPos), GET_Y_LPARAM(msgPos)};
-            if (std::abs(hwPt.x - pt.x) <= 64 && std::abs(hwPt.y - pt.y) <= 64) {
-                pt = hwPt;
-            }
-            const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
-            const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
 
             if (phase == DragPhase::Active) {
+                if (!ownsDrag()) return 0;
+                if (!mapped || hwnd != m_inputHwnd || m_monitor != dragMonitor ||
+                    m_windowLeftPx != dragLeft || m_windowTopPx != dragTop || m_dpiScale != dragDpi) {
+                    CancelDrag();
+                    return 0;
+                }
+                // Commit the release position, never a stale/coalesced MOVE.
+                UpdateDrag(dipX, dipY, false);
+                if (!ownsDrag()) return 0;
                 FinishDrag(true);
+                if (epoch != m_inputEpoch || InputSuppressed() || m_pressedId ||
+                    m_dragPhase != DragPhase::None) return 0;
                 m_pointerDipX = dipX;
                 m_pointerDipY = dipY;
                 m_pointerInside = (dipX >= m_layout.interactiveLeft && dipX <= m_layout.interactiveRight &&
                                    dipY >= m_layout.interactiveTop && dipY <= m_layout.interactiveBottom);
                 m_trackingLeave = false;
             } else {
-                const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-                int clickIdx = -1;
-                if (pressedIdx >= 0 && pressedIdx == hit) {
-                    clickIdx = hit;
-                } else if (pressedIdx >= 0 && static_cast<size_t>(pressedIdx) < m_layout.items.size()) {
-                    // 放大倍率或布局微动时，只要松手仍在原按压图标扩展热区（±10 DIP）内，依然精准响应点击！
-                    const auto& pl = m_layout.items[pressedIdx];
-                    if (dipX >= pl.x - 10.0f && dipX <= pl.x + pl.width + 10.0f &&
-                        dipY >= pl.y - 12.0f && dipY <= pl.y + pl.height + 24.0f) {
-                        clickIdx = pressedIdx;
-                    }
-                } else if (hit >= 0 && pressedIdx < 0) {
-                    // 终极防吞单击兜底：快速移入 Dock 立即单击、或按下瞬间布局/捕获微动导致 pressedIdx==-1 时，
-                    // 只要非拖拽态且松手稳稳落在有效图标上，直接立即响应，彻底消除“单击无反应需要双击打开”！
-                    clickIdx = hit;
-                }
+                const int clickIdx = m_inputSurface.Release(
+                    m_layout, m_dpiScale, mapped ? pressed : 0, dipX, dipY,
+                    [this](int i) { return DisplayedActivationId(i); });
                 if (clickIdx >= 0 && static_cast<size_t>(clickIdx) < m_items.size() &&
                     static_cast<size_t>(clickIdx) < m_layout.items.size()) {
                     const DockOrientation ori = DockLayout::ParseOrientation(m_config.dockPosition);
@@ -9431,10 +12082,17 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                       : (ori == DockOrientation::Bottom) ? l.y : l.centerY;
                     const int ax = m_windowLeftPx + static_cast<int>(std::lround(axDip * m_dpiScale));
                     const int ay = m_windowTopPx + static_cast<int>(std::lround(ayDip * m_dpiScale));
+    #ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_internalProbe) {
+                    m_probeLastHit = DisplayedActivationId(clickIdx);
+                    ++m_probeClickCount;
+                }
+                else
+#endif
                     HandleSlotLeftClick(static_cast<size_t>(clickIdx), ax, ay, m_monitor);
                 }
                 POINT curPt{};
-                if (GetCursorPos(&curPt)) {
+                if (ReadDockCursor(curPt)) {
                     const float cDipX = static_cast<float>(curPt.x - m_windowLeftPx) / m_dpiScale;
                     const float cDipY = static_cast<float>(curPt.y - m_windowTopPx) / m_dpiScale;
                     m_pointerDipX = cDipX;
@@ -9449,41 +12107,64 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             m_dragPhase = DragPhase::None;
             m_pressedIndex = -1;
-            m_pressedItemPtr = nullptr;
+            m_pressedId = 0;
             m_pressStaleSec = 0.0f;
             Wake();
             return 0;
         }
 
         case WM_DROPFILES: {
+            const auto epoch = m_inputEpoch;
             HDROP hDrop = reinterpret_cast<HDROP>(wParam);
             POINT pt{};
-            if (DragQueryPoint(hDrop, &pt)) {
-                ClientToScreen(hwnd, &pt);
-            } else {
-                GetCursorPos(&pt);
-            }
+            // Use the drop message, never the cursor position at dispatch time.
+            const bool hasDropPoint = DragQueryPoint(hDrop, &pt) && ClientToScreen(hwnd, &pt);
+            auto dropSlot = [&] {
+                return ExternalDropHit(static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale,
+                                       static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale, true);
+            };
+            const int before = hasDropPoint ? dropSlot() : -1;
+            const uint64_t id = DisplayedActivationId(before);
             const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
             std::vector<std::wstring> paths;
-            paths.reserve(count);
+            paths.reserve(std::min<UINT>(count, 256));
             for (UINT i = 0; i < count; ++i) {
                 const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-                if (len == 0) continue;
+                if (!len || len > 32767) break;
                 std::wstring buf(len + 1, L'\0');
-                if (DragQueryFileW(hDrop, i, buf.data(), len + 1) > 0) {
-                    buf.resize(wcslen(buf.c_str()));
-                    if (!buf.empty()) paths.push_back(std::move(buf));
-                }
+                if (DragQueryFileW(hDrop, i, buf.data(), len + 1) != len) break;
+                buf.resize(len);
+                paths.push_back(std::move(buf));
             }
             DragFinish(hDrop);
-            if (!paths.empty()) {
+            if (!hasDropPoint || paths.empty() || paths.size() != count || epoch != m_inputEpoch ||
+                InputSuppressed() || hwnd != m_inputHwnd) return 0;
+            const int after = dropSlot();
+            if (before == after && (before < 0 || activation_click::Matches(id, DisplayedActivationId(after))))
                 HandleExternalDrop(pt, paths);
-            }
             return 0;
         }
 
+        case WM_CANCELMODE:
+            m_inputSurface.passive = {};
+            ++m_inputEpoch;
+            m_middlePressedId = 0;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
+            m_pressedId = 0;
+            if (m_dropTarget) m_dropTarget->CancelDragSession();
+            if (m_extDropActive) HandleExternalDragLeave();
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_CAPTURECHANGED: {
+            m_inputSurface.passive = {};
+            m_middlePressedId = 0;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
             if (m_releasingCapture) return 0;
+            ++m_inputEpoch;
+            m_pressedId = 0;
+            if (m_dropTarget) m_dropTarget->CancelDragSession();
+            if (m_extDropActive) HandleExternalDragLeave();
             if (m_dragPhase == DragPhase::Active || m_draggedItem) {
                 CancelDrag();
             } else {
@@ -9491,7 +12172,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 m_pressedIndex = -1;
             }
             POINT curPt{};
-            if (GetCursorPos(&curPt)) {
+            if (!InputSuppressed() && !IsRectEmpty(&m_lastInputRectPx) && ReadDockCursor(curPt)) {
                 const float cDipX = static_cast<float>(curPt.x - m_windowLeftPx) / m_dpiScale;
                 const float cDipY = static_cast<float>(curPt.y - m_windowTopPx) / m_dpiScale;
                 m_pointerInside =
@@ -9505,66 +12186,109 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_MBUTTONDOWN: {
+            m_middlePressedId = 0;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (m_dragPhase == DragPhase::None && ClientToScreen(hwnd, &pt)) {
+                const float x = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
+                const float y = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+                m_middlePressedId = DisplayedActivationId(m_inputSurface.Hit(m_layout, m_dpiScale, x, y));
+            }
+            return 0;
+        }
         case WM_MBUTTONUP: {
-            // UX-21：中键点击 Dock 应用图标直接新开一个窗口/实例（对齐 Windows 任务栏肌肉记忆）
-            if (m_dragPhase != DragPhase::Active) {
+            const uint64_t pressed = m_middlePressedId;
+            m_middlePressedId = 0;
+            if (pressed && m_dragPhase == DragPhase::None) {
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ClientToScreen(hwnd, &pt);
+                if (!ClientToScreen(hwnd, &pt)) return 0;
                 const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
                 const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
-                const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
+                const int hit = m_inputSurface.Release(m_layout, m_dpiScale, pressed, dipX, dipY,
+                                                          [this](int i) { return DisplayedActivationId(i); });
                 if (hit >= 0 && static_cast<size_t>(hit) < m_items.size()) {
                     auto& it = *m_items[static_cast<size_t>(hit)];
                     if ((it.kind == DockSlotKind::Pinned || it.kind == DockSlotKind::Recent) &&
                         !it.config.target.empty()) {
-                        Launcher::Launch(it.config.target, it.config.args, m_monitor, it.config.name);
-                        if (m_config.enableBounce) {
-                            it.bouncesRemaining = 1;
-                            it.bounceElapsed = 0.0f;
-                            Wake();
-                        }
+                        const auto config = it.config;
+                        Launcher::Launch(config.target, config.args, m_monitor, config.name);
+                        BounceIfStillCurrent(pressed, 1);
+                        Wake();
                     }
                 }
             }
             return 0;
         }
 
-        case WM_RBUTTONDOWN:
-            if (m_dragPhase != DragPhase::Active) {
-                m_dragPhase = DragPhase::None;
-                m_pressedIndex = -1;
-            }
+        case WM_RBUTTONDOWN: {
+            m_middlePressedId = 0;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
+            if (m_dragPhase == DragPhase::Active) return 0;
+            m_dragPhase = DragPhase::None;
+            m_pressedIndex = -1;
+            m_pressedId = 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (!ClientToScreen(hwnd, &pt)) return 0;
+            const float x = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
+            const float y = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+            const int hit = OnDivider(x,y) ? -1 : m_inputSurface.Hit(m_layout, m_dpiScale, x, y);
+            m_rightPressedId = DisplayedActivationId(hit);
+            m_rightPressedBlank = hit < 0;
             DismissPreview(true);
             m_trayPopup.Hide();
             m_stackPopup.Hide();
             return 0;
+        }
 
-        case WM_RBUTTONUP:
-            if (m_dragPhase != DragPhase::Active) {
-                m_dragPhase = DragPhase::None;
-                m_pressedIndex = -1;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ClientToScreen(hwnd, &pt);
-                const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
-                const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
-                const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-                if (hit >= 0 && static_cast<size_t>(hit) < m_items.size() &&
-                    static_cast<size_t>(hit) < m_layout.items.size()) {
-                    const bool isTop =
-                        (DockLayout::ParseOrientation(m_config.dockPosition) == DockOrientation::Top);
-                    const auto& l = m_layout.items[hit];
-                    const int anchorX = m_windowLeftPx + static_cast<int>(std::lround(l.centerX * m_dpiScale));
-                    const int anchorY =
-                        m_windowTopPx + static_cast<int>(std::lround((isTop ? (l.y + l.height) : l.y) * m_dpiScale));
-                    ShowItemContextMenu(static_cast<size_t>(hit), anchorX, anchorY);
-                } else {
-                    ShowGlobalContextMenu(pt.x, pt.y);
+        case WM_RBUTTONUP: {
+            const auto epoch = m_inputEpoch;
+            const uint64_t pressed = m_rightPressedId;
+            const bool blank = m_rightPressedBlank;
+            m_rightPressedId = 0;
+            m_rightPressedBlank = false;
+            if (m_dragPhase != DragPhase::None || (!pressed && !blank)) return 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (!ClientToScreen(hwnd, &pt)) return 0;
+            if (GetCapture() == hwnd) {
+                m_releasingCapture = true;
+                ReleaseCapture();
+                m_releasingCapture = false;
+            }
+            if (epoch != m_inputEpoch || InputSuppressed()) return 0;
+            const float dipX = static_cast<float>(pt.x - m_windowLeftPx) / m_dpiScale;
+            const float dipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
+            const int hit = OnDivider(dipX,dipY) ? -1 : m_inputSurface.Hit(m_layout, m_dpiScale, dipX, dipY);
+            if (hit >= 0 && activation_click::Matches(pressed, DisplayedActivationId(hit))) {
+                const bool isTop = DockLayout::ParseOrientation(m_config.dockPosition) == DockOrientation::Top;
+                const auto& l = m_layout.items[static_cast<size_t>(hit)];
+                const POINT anchor = m_inputSurface.MenuPoint(l, isTop, m_dpiScale, m_windowLeftPx,
+                    m_windowTopPx, {m_monitorLeftPx, m_monitorTopPx, m_monitorRightPx, m_monitorBottomPx});
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_internalProbe) {
+                    m_probeMenuHit = pressed;
+                    ++m_probeMenuCount;
+                    return 0;
                 }
+#endif
+                ShowItemContextMenu(static_cast<size_t>(hit), anchor.x, anchor.y);
+            } else if (blank && hit < 0) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_internalProbe) {
+                    m_probeMenuHit = 0;
+                    ++m_probeMenuCount;
+                    return 0;
+                }
+#endif
+                ShowGlobalContextMenu(pt.x, pt.y);
             }
             return 0;
+        }
 
         case WM_APP + 10: {
+            const bool probeWrites = AllowsDiagnosticMutation(hwnd);
             if (lParam == 3) {
                 if (m_settings.IsWindowMinimized() && m_settings.Hwnd()) {
                     RestoreOrActivateWindow(m_settings.Hwnd(), 0, 0, m_monitor, L"macdock_settings");
@@ -9584,10 +12308,12 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     const bool isTop =
                         (DockLayout::ParseOrientation(m_config.dockPosition) == DockOrientation::Top);
                     const auto& l = m_layout.items[idx];
+                    m_musicOwnerMon = m_monitor;
+                    m_musicOwnerDpi = m_dpiScale;
                     m_musicPopup.Show(m_windowLeftPx + static_cast<int>(std::lround(l.centerX * m_dpiScale)),
                                       m_windowTopPx +
                                           static_cast<int>(std::lround((isTop ? (l.y + l.height) : l.y) * m_dpiScale)),
-                                      m_theme, m_dpiScale);
+                                      m_theme, m_dpiScale, isTop ? 1 : 0, m_monitor);
                 }
                 return 0;
             }
@@ -9598,9 +12324,10 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (lParam == 12) {
-                m_config.desktopWidgetsEnabled = true;
-                for (auto& w : m_config.widgets) w.enabled = true;
-                ApplySuiteModules();
+                if (probeWrites) {
+                    m_config.desktopWidgetsEnabled = true;
+                    for (auto& w : m_config.widgets) w.enabled = true;
+                }
                 return static_cast<LRESULT>(m_desktopWidgets.ActiveWidgetCount());
             }
             if (lParam == 13) { return m_menuBar.HasRealUserAvatar() ? 1 : 0; }
@@ -9662,15 +12389,10 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return -1;
             }
             if (lParam == 28) {
-                // 实时压测「启用顶部 macOS 毛玻璃菜单栏（Finder）」切换无卡死，并返回最新工作区 top (px)
-                DockConfig next = m_config;
-                next.menuBarEnabled = (wParam != 0);
-                ApplyLiveConfig(next, false);
-                m_settings.SyncConfig(m_config);
-                MONITORINFO mi{};
-                mi.cbSize = sizeof(mi);
-                if (m_monitor && GetMonitorInfoW(m_monitor, &mi)) {
-                    return static_cast<LRESULT>(mi.rcWork.top);
+                // The ordinary receiver can observe, not change the live top bar.
+                if (probeWrites) {
+                    m_config.menuBarEnabled = wParam != 0;
+                    return m_config.menuBarEnabled ? 1 : 0;
                 }
                 return m_menuBar.IsEnabled() ? 1 : 0;
             }
@@ -9686,24 +12408,19 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (lParam == 30) {
                 // 验证启动台无弹窗程序化添加应用 / 绿色软件与移除往返
-                if (wParam == 1) {
-                    if (!m_launchpad.IsVisible()) ToggleLaunchpad();
-                    const size_t added = m_launchpad.AddCustomAppPaths({L"C:\\Windows\\System32\\notepad.exe"});
-                    return static_cast<LRESULT>(added);
-                }
-                if (wParam == 2) {
-                    // 清理测试项，不污染用户真实配置
-                    m_config.launchpadCustomApps.erase(
-                        std::remove_if(m_config.launchpadCustomApps.begin(), m_config.launchpadCustomApps.end(),
-                                       [](const DockItemConfig& c) {
-                                           return AppResolver::NormalizeLower(c.target) ==
-                                                  L"c:\\windows\\system32\\notepad.exe";
-                                       }),
-                        m_config.launchpadCustomApps.end());
-                    SaveConfigSync(m_config);
-                    m_launchpad.SyncConfig(m_config, m_theme);
-                    m_settings.SyncConfig(m_config);
-                    return static_cast<LRESULT>(m_config.launchpadCustomApps.size());
+                if (probeWrites && (wParam == 1 || wParam == 2)) {
+                    auto& fixtures = m_config.launchpadCustomApps;
+                    const auto marker = [](const DockItemConfig& c) {
+                        return c.target == L"offline-fixture:synthetic-app";
+                    };
+                    if (wParam == 1) {
+                        if (std::any_of(fixtures.begin(), fixtures.end(), marker)) return 0;
+                        DockItemConfig fixture;
+                        fixture.target = L"offline-fixture:synthetic-app";
+                        fixtures.push_back(std::move(fixture));
+                        return 1;
+                    }
+                    std::erase_if(fixtures, marker);
                 }
                 return static_cast<LRESULT>(m_config.launchpadCustomApps.size());
             }
@@ -9724,25 +12441,17 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (lParam == 32) {
                 // 实时验证「任意窗口最大化自动隐藏 Dock 栏与顶部栏」动态开关与无阻塞生效
-                if (wParam == 0 || wParam == 1) {
-                    DockConfig next = m_config;
-                    next.hideOnMaximized = (wParam == 1);
-                    if (next.hideOnMaximized) next.dockHideOnMaximized = false;
-                    ApplyLiveConfig(next, false);
-                    CheckOcclusion();
-                    m_settings.SyncConfig(m_config);
+                if (probeWrites && (wParam == 0 || wParam == 1)) {
+                    m_config.hideOnMaximized = wParam == 1;
+                    if (m_config.hideOnMaximized) m_config.dockHideOnMaximized = false;
                 }
                 return m_config.hideOnMaximized ? 1 : 0;
             }
             if (lParam == 33) {
                 // 实时验证「窗口最大化时仅隐藏 Dock 栏（保留顶部菜单栏）」开关、Dock 隐藏状态与菜单栏常驻状态
-                if (wParam == 0 || wParam == 1) {
-                    DockConfig next = m_config;
-                    next.dockHideOnMaximized = (wParam == 1);
-                    if (next.dockHideOnMaximized) next.hideOnMaximized = false;
-                    ApplyLiveConfig(next, false);
-                    CheckOcclusion();
-                    m_settings.SyncConfig(m_config);
+                if (probeWrites && (wParam == 0 || wParam == 1)) {
+                    m_config.dockHideOnMaximized = wParam == 1;
+                    if (m_config.dockHideOnMaximized) m_config.hideOnMaximized = false;
                 }
                 const int flagBit = m_config.dockHideOnMaximized ? 1 : 0;
                 const int dockHiddenBit = m_occludedHide ? 2 : 0;
@@ -9752,7 +12461,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (lParam == 34) {
                 // 返回实测 Dock/Genie 动画帧率 * 100（如 14400 = 144.00 FPS，用于高刷验证）
-                if (wParam == 1) {
+                if (probeWrites && wParam == 1) {
                     m_measuredAnimFps = 0.0f;
                     return 0;
                 }
@@ -9787,27 +12496,19 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (lParam == 38) {
                 // 实测模拟向程序坞拖入桌面快捷图标，验证非模态悬浮胶囊提示及不生成脆弱桌面 .lnk 槽位
-                if (wParam == 1) {
-                    POINT dropPt{(m_monitorLeftPx + m_monitorRightPx) / 2, m_monitorBottomPx - 36};
-                    HandleExternalDrop(dropPt, {L"C:\\Users\\Public\\Desktop\\Google Chrome.lnk"});
-                }
+                // Observe the existing tip only. Never drop a sample path into a user's Dock.
                 return static_cast<LRESULT>((m_floatingTip.IsVisible() ? 1 : 0) |
                                             ((m_floatingTip.ShowCount() & 0xFF) << 8));
             }
             if (lParam == 39) {
-                if (wParam == 0) {
-                    SaveConfigSync(m_config);
+                // A diagnostic must neither flush the user's live configuration
+                // nor fabricate a secondary monitor on their desktop.
+                if (wParam == 1 && probeWrites) {
+                    m_config.dockTheme = L"lume_liquid";
+                    m_config.widgetTransparent = true;
                     return 1;
                 }
-                if (wParam == 1) {
-                    DockConfig next = m_config;
-                    next.dockTheme = L"lume_liquid";
-                    next.widgetTransparent = true;
-                    ApplyLiveConfig(next, true);
-                    SaveConfigSync(m_config);
-                    return (m_config.dockTheme == L"lume_liquid" && m_config.widgetTransparent) ? 1 : 0;
-                }
-                if (wParam == 2) {
+                if (wParam == 2 && !m_secondaryDocks.empty()) {
                     auto checkSecVisibleOnThread = []() -> bool {
                         struct VisFlags {
                             bool rVis = false;
@@ -9827,30 +12528,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             reinterpret_cast<LPARAM>(&flags));
                         return flags.rVis && flags.iVis;
                     };
-                    if (!m_secondaryDocks.empty()) {
-                        return checkSecVisibleOnThread() ? 1 : 0;
-                    }
-                    auto sec = std::make_unique<SecondaryDockWindow>();
-                    SecondaryDockWindow::Callbacks cbs{};
-                    cbs.onWake = [this]() { Wake(); };
-                    sec->Initialize(m_hInst, m_comp, m_gfx, m_monitor, m_config, m_theme, std::move(cbs),
-                                    QuerySecondaryTopMenuReservePx(m_monitor));
-                    std::vector<SecondaryDockSlotView> views;
-                    for (const auto& item : m_items) {
-                        if (!item) continue;
-                        SecondaryDockSlotView v{};
-                        v.kind = item->kind;
-                        v.name = item->config.name;
-                        v.running = item->running;
-                        v.iconSurface = item->surface;
-                        views.push_back(std::move(v));
-                    }
-                    sec->SyncSlots(views);
-                    sec->CheckOcclusion(m_gameModeActive);
-                    sec->Step(0.016f, false);
-                    const bool ok = checkSecVisibleOnThread();
-                    sec->Shutdown();
-                    return ok ? 1 : 0;
+                    return checkSecVisibleOnThread() ? 1 : 0;
                 }
                 return 0;
             }
@@ -9863,7 +12541,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     ShowItemContextMenu(idx,
                                         m_windowLeftPx + static_cast<int>(std::lround(l.centerX * m_dpiScale)),
                                         m_windowTopPx + static_cast<int>(std::lround((isTop ? (l.y + l.height) : l.y) * m_dpiScale)));
-                } else {
+                } else if (probeWrites) {
                     m_items[idx]->running = true;
                     if (lParam == 1) {
                         m_items[idx]->bouncesRemaining = 3;

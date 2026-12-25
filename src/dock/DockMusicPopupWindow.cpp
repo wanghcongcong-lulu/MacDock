@@ -19,6 +19,23 @@ constexpr float kCardW = 328.0f;
 constexpr float kCardH = 218.0f;
 constexpr float kShadowPad = 14.0f;
 constexpr UINT_PTR kTimerMediaTick = 601;
+constexpr UINT_PTR kTimerAudioDeviceSync = 602;
+
+uint64_t ComputeAlbumArtHash(const IconBitmap& bmp) {
+    if (bmp.Empty()) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(bmp.width));
+    mix(static_cast<uint64_t>(bmp.height));
+    const size_t n = bmp.bgra.size();
+    mix(static_cast<uint64_t>(n));
+    const size_t step = std::max<size_t>(1, n / 64);
+    for (size_t i = 0; i < n; i += step) mix(bmp.bgra[i]);
+    return h ? h : 1ULL;
+}
 
 std::wstring FormatMmSs(double sec) {
     if (sec < 0.0) sec = 0.0;
@@ -31,8 +48,10 @@ std::wstring FormatMmSs(double sec) {
 }  // namespace
 
 DockMusicPopupWindow::~DockMusicPopupWindow() {
+    m_cachedArtBmp = nullptr;
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerMediaTick);
+        KillTimer(m_hwnd, kTimerAudioDeviceSync);
         DestroyWindow(m_hwnd);
     }
 }
@@ -70,19 +89,40 @@ void DockMusicPopupWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Gr
 }
 
 void DockMusicPopupWindow::Show(int anchorScreenX, int anchorScreenY, const Theme& theme, float dpiScale,
-                                int sideMode) {
+                                int sideMode, HMONITOR owner) {
     if (!m_hwnd) return;
-    m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
+    const uint64_t request = ++m_placement;
+    CancelPress();
+    if (request != m_placement) return;
+    m_pointerOver = false;
     m_hoverId = HitId::None;
-    m_draggingVol = false;
+
+    // LOCAL-313: a shared panel must not jump to the primary display on unplug.
+    const POINT anchor{anchorScreenX, anchorScreenY};
+    const HMONITOR mon = owner ? owner : MonitorFromPoint(anchor, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{sizeof(mi)};
+    if (!mon || !GetMonitorInfoW(mon, &mi) || IsRectEmpty(&mi.rcMonitor)) {
+        Hide();
+        return;
+    }
 
     if (m_media) {
         m_media->RequestRefresh();
-        m_snap = m_media->Snapshot();
+        auto snapshot = m_media->Snapshot();
+        if (request != m_placement) return;
+        m_snap = std::move(snapshot);
     }
-    SystemAudio::GetVolume(m_volume, m_muted);
-    m_audioDevices = SystemAudio::EnumerateOutputDevices();
+    float volume = m_volume;
+    bool muted = m_muted;
+    SystemAudio::GetVolume(volume, muted);
+    if (request != m_placement) return;
+    auto devices = SystemAudio::EnumerateOutputDevices();
+    if (request != m_placement) return;
+    m_volume = volume;
+    m_muted = muted;
+    m_audioDevices = std::move(devices);
+    m_theme = theme;
+    m_dpiScale = std::max(1.0f, dpiScale);
 
     m_glass.ConfigureCard(kCardW, kCardH, kShadowPad, 22.0f, m_dpiScale, m_theme, 30.0f,
                           m_theme.dark ? 0.36f : 0.48f);
@@ -93,13 +133,6 @@ void DockMusicPopupWindow::Show(int anchorScreenX, int anchorScreenY, const Them
     m_lyricNextFmt =
         m_glass.CreateTextFormat(10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_smallFmt = m_glass.CreateTextFormat(10.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-
-    HMONITOR mon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) {
-        mi.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
 
     const int winW = m_glass.WindowWidthPx();
     const int winH = m_glass.WindowHeightPx();
@@ -124,19 +157,50 @@ void DockMusicPopupWindow::Show(int anchorScreenX, int anchorScreenY, const Them
     top = std::clamp(top, minTop, maxTop);
 
     Redraw();
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SetTimer(m_hwnd, kTimerMediaTick, 250, nullptr);
+    const auto sameScreen = [&] {
+        MONITORINFO current{sizeof(current)};
+        return GetMonitorInfoW(mon, &current) && EqualRect(&current.rcMonitor, &mi.rcMonitor);
+    };
+    const bool placed = request == m_placement && sameScreen() &&
+                        SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!placed || request != m_placement || !sameScreen()) {
+        if (request == m_placement && m_visible) {
+            Hide();
+        } else if (!m_visible) {
+            if (placed) ShowWindow(m_hwnd, SW_HIDE);
+            if (!m_visible) {
+                m_cachedArtBmp = nullptr;
+                m_cachedArtHash = 0;
+                m_glass.ReleaseSurfaces();
+            }
+        }
+        return;
+    }
     m_visible = true;
+    SetTimer(m_hwnd, kTimerMediaTick, 250, nullptr);
+}
+
+void DockMusicPopupWindow::CancelPress() {
+    m_pressedId = HitId::None;
+    m_draggingVol = false;
+    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
 }
 
 void DockMusicPopupWindow::Hide() {
-    if (!m_visible) return;
+    ++m_placement;
+    const bool wasVisible = m_visible;
     m_visible = false;
     m_pointerOver = false;
-    m_draggingVol = false;
-    if (GetCapture() == m_hwnd) ReleaseCapture();
-    KillTimer(m_hwnd, kTimerMediaTick);
+    if (wasVisible) {
+        KillTimer(m_hwnd, kTimerMediaTick);
+        KillTimer(m_hwnd, kTimerAudioDeviceSync);
+    }
+    CancelPress();
+    if (!wasVisible || m_visible) return;
     ShowWindow(m_hwnd, SW_HIDE);
+    if (m_visible) return;  // A synchronous callback already displayed the next card.
+    m_cachedArtBmp = nullptr;
+    m_cachedArtHash = 0;
     m_glass.ReleaseSurfaces();
 }
 
@@ -159,7 +223,10 @@ DockMusicPopupWindow::HitId DockMusicPopupWindow::HitTest(float lx, float ly) co
 }
 
 void DockMusicPopupWindow::CycleNextAudioOutputDevice() {
-    m_audioDevices = SystemAudio::EnumerateOutputDevices();
+    const uint64_t placement = m_placement;
+    auto devices = SystemAudio::EnumerateOutputDevices();
+    if (!m_visible || placement != m_placement) return;
+    m_audioDevices = std::move(devices);
     if (m_audioDevices.size() < 2) {
         Redraw();
         return;
@@ -172,21 +239,27 @@ void DockMusicPopupWindow::CycleNextAudioOutputDevice() {
         }
     }
     const size_t nextIdx = (curIdx + 1) % m_audioDevices.size();
-    if (SystemAudio::SetDefaultOutputDevice(m_audioDevices[nextIdx].id)) {
-        Sleep(40);
-        m_audioDevices = SystemAudio::EnumerateOutputDevices();
-        SystemAudio::GetVolume(m_volume, m_muted);
-        if (m_callbacks.onStateChanged) m_callbacks.onStateChanged();
+    // COM calls may dispatch a nested transfer. Do not pass a reference into
+    // a vector that can be replaced before the endpoint change returns.
+    const auto deviceId = m_audioDevices[nextIdx].id;
+    const bool switched = SystemAudio::SetDefaultOutputDevice(deviceId);
+    if (!m_visible || placement != m_placement) return;
+    if (switched) {
+        // 异步定时器刷新切换后的设备状态，禁止 UI 线程 Sleep(40)
+        if (m_hwnd) SetTimer(m_hwnd, kTimerAudioDeviceSync, 60, nullptr);
     }
     Redraw();
 }
 
-void DockMusicPopupWindow::UpdateVolumeFromX(float lx) {
+void DockMusicPopupWindow::UpdateVolumeFromX(float lx, bool forceCommit) {
     const float ratio = mathx::Clamp((lx - m_rcVolBar.x) / std::max(1.0f, m_rcVolBar.w), 0.0f, 1.0f);
     m_volume = ratio;
-    m_muted = (ratio < 0.01f);
-    SystemAudio::SetVolume(ratio);
-    if (!m_muted) SystemAudio::SetMute(false);
+    m_muted = (ratio <= 0.005f);
+    const ULONGLONG now = GetTickCount64();
+    if (forceCommit || (now - m_lastVolWriteMs >= 16ULL)) {
+        m_lastVolWriteMs = now;
+        SystemAudio::SetVolume(ratio);
+    }
     Redraw();
 }
 
@@ -200,7 +273,7 @@ void DockMusicPopupWindow::Redraw() {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s);
 
-        winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, lyricB, cardBg, hoverB, accentB,
+        winrt::com_ptr<ID2D1SolidColorBrush> textB, subB, lyricB, cardBg, accentB,
             pinkB, trackB, whiteB;
         D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
         sc.a *= 0.66f;
@@ -214,9 +287,6 @@ void DockMusicPopupWindow::Redraw() {
             FAILED(ctx->CreateSolidColorBrush(
                 m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(1, 1, 1, 0.42f), cardBg.put())) ||
             !cardBg ||
-            FAILED(ctx->CreateSolidColorBrush(
-                m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(1, 1, 1, 0.66f), hoverB.put())) ||
-            !hoverB ||
             FAILED(ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.95f),
                                               accentB.put())) ||
             !accentB ||
@@ -235,23 +305,33 @@ void DockMusicPopupWindow::Redraw() {
                 cardBg.get());
         }
 
-        // 1. 封面图（56x56 圆角）
+        // 1. 封面图（56x56 圆角，按内容哈希复用 GPU 纹理，杜绝 250ms 重复上传）
         const D2D1_RECT_F artRect = D2D1::RectF(14.0f * s, 14.0f * s, 70.0f * s, 70.0f * s);
         const D2D1_ROUNDED_RECT artRR = D2D1::RoundedRect(artRect, 12.0f * s, 12.0f * s);
         bool drewArt = false;
         if (!m_snap.albumArt.Empty()) {
-            const auto props = D2D1::BitmapProperties1(
-                D2D1_BITMAP_OPTIONS_NONE,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            winrt::com_ptr<ID2D1Bitmap1> bmp;
-            if (SUCCEEDED(ctx->CreateBitmap(
-                    D2D1::SizeU(static_cast<UINT32>(m_snap.albumArt.width),
-                                static_cast<UINT32>(m_snap.albumArt.height)),
-                    m_snap.albumArt.bgra.data(), static_cast<UINT32>(m_snap.albumArt.width) * 4, props,
-                    bmp.put())) &&
-                bmp) {
+            const uint64_t artHash = ComputeAlbumArtHash(m_snap.albumArt);
+            // LOCAL-316: a regular 64-sample stride can miss every interior
+            // pixel of a square cover. Honor the media service's revision too.
+            if (!m_cachedArtBmp || m_cachedArtRevision != m_snap.artRevision || m_cachedArtHash != artHash) {
+                m_cachedArtBmp = nullptr;
+                m_cachedArtHash = 0;
+                const auto props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                if (SUCCEEDED(ctx->CreateBitmap(
+                        D2D1::SizeU(static_cast<UINT32>(m_snap.albumArt.width),
+                                    static_cast<UINT32>(m_snap.albumArt.height)),
+                        m_snap.albumArt.bgra.data(), static_cast<UINT32>(m_snap.albumArt.width) * 4, props,
+                        m_cachedArtBmp.put())) &&
+                    m_cachedArtBmp) {
+                    m_cachedArtHash = artHash;
+                    m_cachedArtRevision = m_snap.artRevision;
+                }
+            }
+            if (m_cachedArtBmp) {
                 winrt::com_ptr<ID2D1BitmapBrush1> bb;
-                if (SUCCEEDED(ctx->CreateBitmapBrush(bmp.get(), bb.put())) && bb) {
+                if (SUCCEEDED(ctx->CreateBitmapBrush(m_cachedArtBmp.get(), bb.put())) && bb) {
                     const float sx = (artRect.right - artRect.left) / static_cast<float>(m_snap.albumArt.width);
                     const float sy = (artRect.bottom - artRect.top) / static_cast<float>(m_snap.albumArt.height);
                     bb->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) *
@@ -261,6 +341,9 @@ void DockMusicPopupWindow::Redraw() {
                     drewArt = true;
                 }
             }
+        } else {
+            m_cachedArtBmp = nullptr;
+            m_cachedArtHash = 0;
         }
         if (!drewArt) {
             ctx->FillRoundedRectangle(artRR, pinkB.get());
@@ -279,7 +362,7 @@ void DockMusicPopupWindow::Redraw() {
         }
 
         // 2. 歌曲标题 + 歌手/来源 + 进度条
-        const std::wstring title = m_snap.hasSession && !m_snap.title.empty() ? m_snap.title : L"点击打开音乐软件";
+        const std::wstring title = m_snap.hasSession && !m_snap.title.empty() ? m_snap.title : L"尚未播放";
         std::wstring artist = m_snap.artist;
         if (artist.empty()) {
             artist = m_snap.hasSession ? (m_snap.sourceApp.empty() ? L"系统媒体会话" : m_snap.sourceApp)
@@ -317,11 +400,7 @@ void DockMusicPopupWindow::Redraw() {
                            D2D1::RectF(px0, 66.0f * s, px1, 79.0f * s), subB.get());
         }
 
-        // 3. 实时同步歌词卡片（网易云 + LRCLIB 双引擎）
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(14.0f * s, 82.0f * s, (kCardW - 14.0f) * s, 121.0f * s), 10.0f * s,
-                              10.0f * s),
-            cardBg.get());
+        // 3. 实时同步歌词
         std::wstring curLyric;
         if (!m_snap.currentLyric.empty()) {
             curLyric = L"♪ " + m_snap.currentLyric;
@@ -348,13 +427,7 @@ void DockMusicPopupWindow::Redraw() {
         auto drawBtnBg = [&](const RectF& rc, HitId id, bool primary) {
             const D2D1_RECT_F r = D2D1::RectF(rc.x * s, rc.y * s, (rc.x + rc.w) * s, (rc.y + rc.h) * s);
             const float rad = (rc.h * 0.5f) * s;
-            if (primary) {
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), pinkB.get());
-            } else if (m_hoverId == id) {
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), hoverB.get());
-            } else {
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), cardBg.get());
-            }
+            LiquidGlass::DrawGlassPill(ctx, r, rad, m_hoverId == id, primary, pinkB->GetColor(), m_theme.dark, s);
         };
 
         drawBtnBg(m_rcPrev, HitId::Prev, false);
@@ -382,16 +455,8 @@ void DockMusicPopupWindow::Redraw() {
             const float vx0 = m_rcVolBar.x * s;
             const float vx1 = (m_rcVolBar.x + m_rcVolBar.w) * s;
             const float vy = (m_rcVolBar.y + m_rcVolBar.h * 0.5f) * s;
-            const float vh = 4.5f * s;
-            const float val = m_muted ? 0.0f : mathx::Clamp(m_volume, 0.0f, 1.0f);
-            const float kx = vx0 + (vx1 - vx0) * val;
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(vx0, vy - vh * 0.5f, vx1, vy + vh * 0.5f),
-                                                        vh * 0.5f, vh * 0.5f),
-                                      trackB.get());
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(vx0, vy - vh * 0.5f, kx, vy + vh * 0.5f),
-                                                        vh * 0.5f, vh * 0.5f),
-                                      accentB.get());
-            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, vy), 6.2f * s, 6.2f * s), whiteB.get());
+            LiquidGlass::DrawGlassSlider(ctx, vx0, vx1, vy, m_muted ? 0.0f : m_volume, accentB->GetColor(),
+                                         m_theme.dark, s, m_hoverId == HitId::VolumeBar, m_draggingVol);
         }
 
         // 6. 音频输出设备一键切换胶囊（耳机 / 音响直接切换，无需跳 Windows 界面！）
@@ -399,9 +464,8 @@ void DockMusicPopupWindow::Redraw() {
             const D2D1_RECT_F ar =
                 D2D1::RectF(m_rcAudioPill.x * s, m_rcAudioPill.y * s,
                             (m_rcAudioPill.x + m_rcAudioPill.w) * s, (m_rcAudioPill.y + m_rcAudioPill.h) * s);
-            const float arad = 9.0f * s;
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, arad, arad),
-                                      m_hoverId == HitId::AudioDevicePill ? hoverB.get() : cardBg.get());
+            LiquidGlass::DrawGlassPill(ctx, ar, (ar.bottom - ar.top) * 0.5f, m_hoverId == HitId::AudioDevicePill,
+                                       false, {}, m_theme.dark, s);
             std::wstring devName = L"系统默认输出";
             const wchar_t* prefix = L"🔊 ";
             for (const auto& d : m_audioDevices) {
@@ -448,11 +512,11 @@ LRESULT DockMusicPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         case WM_NCHITTEST: {
             // 透明阴影外扩带彻底穿透鼠标，严禁覆盖 Dock 图标顶部边缘吞掉点击！
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ScreenToClient(hwnd, &pt);
+            if (!m_visible || !ScreenToClient(hwnd, &pt)) return HTTRANSPARENT;
             const int padPx = static_cast<int>(std::lround(m_glass.ShadowPadPx()));
             const int cardR = padPx + static_cast<int>(std::lround(m_glass.CardWidthPx()));
             const int cardB = padPx + static_cast<int>(std::lround(m_glass.CardHeightPx()));
-            if (pt.x < padPx || pt.x > cardR || pt.y < padPx || pt.y > cardB) {
+            if (pt.x < padPx || pt.x >= cardR || pt.y < padPx || pt.y >= cardB) {
                 return HTTRANSPARENT;
             }
             return HTCLIENT;
@@ -461,27 +525,84 @@ LRESULT DockMusicPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             return MA_NOACTIVATE;
 
         case WM_TIMER:
+            if (wParam == kTimerAudioDeviceSync) {
+                KillTimer(hwnd, kTimerAudioDeviceSync);
+                if (m_visible) {
+                    const uint64_t placement = m_placement;
+                    auto devices = SystemAudio::EnumerateOutputDevices();
+                    if (!m_visible || placement != m_placement) return 0;
+                    m_audioDevices = std::move(devices);
+                    if (!m_draggingVol) {
+                        float volume = m_volume;
+                        bool muted = m_muted;
+                        SystemAudio::GetVolume(volume, muted);
+                        if (!m_visible || placement != m_placement) return 0;
+                        if (!m_draggingVol) {
+                            m_volume = volume;
+                            m_muted = muted;
+                        }
+                    }
+                    Redraw();
+                    if (m_visible && placement == m_placement && m_callbacks.onStateChanged) {
+                        m_callbacks.onStateChanged();
+                    }
+                }
+                return 0;
+            }
             if (wParam == kTimerMediaTick && m_visible) {
+                const uint64_t placement = m_placement;
+                bool changed = false;
                 if (m_media) {
                     m_media->RequestRefresh();
-                    m_snap = m_media->Snapshot();
+                    auto nextSnap = m_media->Snapshot();
+                    if (!m_visible || placement != m_placement) return 0;
+                    const bool sourceChanged = nextSnap.hasSession != m_snap.hasSession ||
+                        nextSnap.rawAppId != m_snap.rawAppId || nextSnap.sourceApp != m_snap.sourceApp;
+                    if (sourceChanged && (m_pressedId == HitId::OpenPlayer || m_pressedId == HitId::Prev ||
+                                          m_pressedId == HitId::PlayPause || m_pressedId == HitId::Next)) {
+                        CancelPress();
+                        if (!m_visible || placement != m_placement) return 0;
+                    }
+                    if (sourceChanged || nextSnap.playing != m_snap.playing ||
+                        nextSnap.title != m_snap.title || nextSnap.artist != m_snap.artist ||
+                        nextSnap.currentLyric != m_snap.currentLyric || nextSnap.nextLyric != m_snap.nextLyric ||
+                        nextSnap.lyricsLoading != m_snap.lyricsLoading || nextSnap.lyricsChecked != m_snap.lyricsChecked ||
+                        nextSnap.hasSyncedLyrics != m_snap.hasSyncedLyrics || nextSnap.artRevision != m_snap.artRevision ||
+                        std::floor(nextSnap.positionSec) != std::floor(m_snap.positionSec) ||
+                        std::floor(nextSnap.durationSec) != std::floor(m_snap.durationSec) ||
+                        (nextSnap.durationSec > 1.0) != (m_snap.durationSec > 1.0) ||
+                        ComputeAlbumArtHash(nextSnap.albumArt) != ComputeAlbumArtHash(m_snap.albumArt)) {
+                        m_snap = std::move(nextSnap);
+                        changed = true;
+                    }
                 }
-                if (!m_draggingVol) SystemAudio::GetVolume(m_volume, m_muted);
-                Redraw();
+                if (!m_draggingVol) {
+                    float nextVol = m_volume;
+                    bool nextMuted = m_muted;
+                    SystemAudio::GetVolume(nextVol, nextMuted);
+                    if (!m_visible || placement != m_placement) return 0;
+                    if (!m_draggingVol && (std::fabs(nextVol - m_volume) > 0.004f || nextMuted != m_muted)) {
+                        m_volume = nextVol;
+                        m_muted = nextMuted;
+                        changed = true;
+                    }
+                }
+                if (changed) Redraw();
             }
             return 0;
 
         case WM_MOUSEMOVE: {
-            if (!m_pointerOver) {
-                m_pointerOver = true;
+            if (!m_visible) return 0;
+            if (!m_pointerOver && GetCapture() != hwnd) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-                TrackMouseEvent(&tme);
+                m_pointerOver = TrackMouseEvent(&tme) != FALSE;
             }
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             if (m_draggingVol) {
-                UpdateVolumeFromX(lx);
+                if (!(wParam & MK_LBUTTON) || GetCapture() != hwnd) CancelPress();
+                else UpdateVolumeFromX(lx);
                 return 0;
             }
             const HitId hit = HitTest(lx, ly);
@@ -493,38 +614,56 @@ LRESULT DockMusicPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         }
 
         case WM_MOUSELEAVE:
+            // TME_LEAVE is one-shot, even when we keep a captured gesture.
             m_pointerOver = false;
             m_hoverId = HitId::None;
+            if (!m_visible || m_draggingVol || GetCapture() == hwnd) return 0;
+            m_pressedId = HitId::None;
             Redraw();
             if (m_callbacks.onPointerLeave) m_callbacks.onPointerLeave();
             return 0;
 
         case WM_LBUTTONDOWN: {
+            if (!m_visible) return 0;
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-            if (HitTest(lx, ly) == HitId::VolumeBar) {
-                m_draggingVol = true;
-                SetCapture(hwnd);
-                UpdateVolumeFromX(lx);
+            m_pressedId = HitTest(lx, ly);
+            m_draggingVol = false;
+            if (m_pressedId != HitId::None) SetCapture(hwnd);
+            if (m_pressedId == HitId::VolumeBar) {
+                m_draggingVol = GetCapture() == hwnd;
+                if (!m_draggingVol) m_pressedId = HitId::None;
+                UpdateVolumeFromX(lx, true);
             }
             return 0;
         }
 
+        case WM_CANCELMODE:
+            CancelPress();
+            return 0;
+
         case WM_CAPTURECHANGED:
+            m_pressedId = HitId::None;
             m_draggingVol = false;
             return 0;
 
         case WM_LBUTTONUP: {
-            if (m_draggingVol) {
-                m_draggingVol = false;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                return 0;
-            }
+            // LOCAL-314: no unsolicited button release may switch outputs or control playback.
+            const uint64_t placement = m_placement;
+            const HitId pressed = m_pressedId;
+            const bool dragging = m_draggingVol;
+            CancelPress();
+            if (!m_visible || placement != m_placement || pressed == HitId::None) return 0;
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
+            if (dragging) {
+                UpdateVolumeFromX(lx, true);
+                return 0;
+            }
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             const HitId hit = HitTest(lx, ly);
+            if (pressed != hit) return 0;
             if (hit == HitId::OpenPlayer) {
                 Hide();
                 if (m_callbacks.onOpenPlayer) m_callbacks.onOpenPlayer();
@@ -554,9 +693,21 @@ LRESULT DockMusicPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
 
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            SystemAudio::AdjustVolume(delta > 0 ? 0.05f : -0.05f);
-            SystemAudio::GetVolume(m_volume, m_muted);
-            Redraw();
+            if (!m_visible || !delta) return 0;
+            // LOCAL-314: retain the placement check across snapshot access.
+            // Queue a relative change; never write a previous device's level
+            // to the new output when the default endpoint changes.
+            const uint64_t placement = m_placement;
+            float level = m_volume;
+            bool muted = m_muted;
+            SystemAudio::GetVolume(level, muted);
+            if (!m_visible || placement != m_placement) return 0;
+            if (SystemAudio::AdjustVolume(delta > 0 ? 0.05f : -0.05f) &&
+                SystemAudio::GetVolume(level, muted) && m_visible && placement == m_placement) {
+                m_volume = level;
+                m_muted = muted;
+                Redraw();
+            }
             return 0;
         }
     }

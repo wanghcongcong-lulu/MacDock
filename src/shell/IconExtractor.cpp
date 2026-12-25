@@ -1002,7 +1002,7 @@ IconBitmap ExtractCore(const std::wstring& target, int desiredSizePx, bool allow
     }
 
     if (!allowFallback) return {};
-    LOG(L"IconExtractor: using fallback icon for %s", target.c_str());
+    LOG(L"IconExtractor: using fallback icon");
     return FinalizeAndCache(L"", FallbackAppIcon(desiredSizePx), desiredSizePx, false);
 }
 
@@ -1139,9 +1139,13 @@ IconBitmap IconExtractor::ExtractForWindow(HWND hwnd, const std::wstring& exePat
 IconBitmap IconExtractor::ExtractFileImage(const std::wstring& imagePath, int desiredSizePx) {
     if (imagePath.empty()) return {};
     const std::wstring expanded = Str::ExpandEnv(imagePath);
-    if (GetFileAttributesW(expanded.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
-
     const std::wstring cacheKey = IconCache::MakeKey(L"custom://" + expanded, desiredSizePx);
+
+    // Item 9 修复：若用户历史配置的原始外部图片已被移动/清理，优先尝试从本地 IconCache 抢救，绝不直接回落默认图标
+    if (GetFileAttributesW(expanded.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return IconCache::Load(cacheKey);
+    }
+
     if (IconBitmap cached = IconCache::Load(cacheKey); !cached.Empty()) return cached;
 
     IconBitmap bmp = DecodeImageFileWic(expanded);
@@ -1151,4 +1155,57 @@ IconBitmap IconExtractor::ExtractFileImage(const std::wstring& imagePath, int de
         return FinalizeAndCache(cacheKey, std::move(bmp), desiredSizePx, true);
     }
     return bmp;
+}
+
+std::wstring IconExtractor::PersistCustomIconCopy(const std::wstring& srcPath) {
+    if (srcPath.empty()) return {};
+    const std::wstring expanded = Str::ExpandEnv(srcPath);
+    if (GetFileAttributesW(expanded.c_str()) == INVALID_FILE_ATTRIBUTES) return srcPath;
+
+    const std::wstring managedDir = Str::RoamingDataDir() + L"\\custom_icons";
+    const std::wstring managedLow = Str::ToLower(managedDir);
+    const std::wstring srcLow = Str::ToLower(expanded);
+    if (srcLow.rfind(managedLow, 0) == 0) {
+        return expanded;
+    }
+
+    // 读取字节并计算稳定 64-bit FNV-1a 内容哈希（去重存储 + 校验非空可读）
+    std::ifstream ifs(std::filesystem::path(expanded), std::ios::binary);
+    if (!ifs.is_open()) return expanded;
+    std::string bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    if (bytes.empty() || bytes.size() > 32 * 1024 * 1024) return expanded;
+
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : bytes) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    std::wstring ext = std::filesystem::path(expanded).extension().wstring();
+    if (ext.empty() || ext.size() > 10) ext = L".png";
+    wchar_t hexBuf[32]{};
+    swprintf_s(hexBuf, L"ico_%016llx", static_cast<unsigned long long>(h));
+
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(managedDir), ec);
+    const std::wstring dstPath = managedDir + L"\\" + hexBuf + ext;
+    if (GetFileAttributesW(dstPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return dstPath;
+    }
+    const std::wstring tmpPath = dstPath + L".tmp";
+    {
+        std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return expanded;
+        ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!ofs.good()) {
+            ofs.close();
+            DeleteFileW(tmpPath.c_str());
+            return expanded;
+        }
+    }
+    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return expanded;
+    }
+    return dstPath;
 }

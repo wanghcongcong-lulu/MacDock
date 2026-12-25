@@ -26,6 +26,8 @@ struct TrayWakeSpec {
     TrayWakeProtocol protocol = TrayWakeProtocol::None;
     unsigned int callbackMsg = 0;
     bool useNotifyV4NinSelect = false;
+    // Historical field name. Since 4.2.1 it only identifies protocols
+    // supporting an explicit user double-click, never a timeout retry.
     bool allowPhase2Fallback = false;
 };
 
@@ -55,7 +57,8 @@ inline TrayWakeSpec ClassifyTrayCallbackWindow(const wchar_t* cls, const wchar_t
         return {TrayWakeProtocol::ListaryNotifyV4, 0x8055u, false, false};
     }
     if (wcscmp(c, L"tray_icon_app") == 0) {
-        return {TrayWakeProtocol::TauriTray, 0x1772u, false, false};
+        // 允许用户在 Finder 栏/抽屉显式双击（如 Oink 0.3.7 仅响应 WM_LBUTTONDBLCLK 唤醒主窗）
+        return {TrayWakeProtocol::TauriTray, 0x1772u, false, true};
     }
     if (wcscmp(c, L"Gemini.AppLauncher.MessageWindow") == 0) {
         return {TrayWakeProtocol::GeminiTray, 0x8000u /*WM_APP*/, false, false};
@@ -70,15 +73,22 @@ inline TrayWakeSpec ClassifyTrayCallbackWindow(const wchar_t* cls, const wchar_t
         return {TrayWakeProtocol::GameViewerTray, 0x07E9u, false, true};
     }
     if (wcsncmp(c, L"H.NotifyIcon_", 13) == 0) {
-        return {TrayWakeProtocol::HNotifyIconTray, 0x0401u /*WM_USER + 1*/, false, false};
+        return {TrayWakeProtocol::HNotifyIconTray, 0x0401u /*WM_USER + 1*/, false, true};
     }
     if (wcscmp(c, L"WindowMessageSink") == 0 || wcsncmp(c, L"WPFTaskbarIcon", 14) == 0) {
-        return {TrayWakeProtocol::WpfTaskbarIconTray, 0x0400u /*WM_USER*/, false, false};
+        return {TrayWakeProtocol::WpfTaskbarIconTray, 0x0400u /*WM_USER*/, false, true};
     }
     if (wcsncmp(c, L"WindowsForms10.Window.", 22) == 0 && !isVisible) {
-        return {TrayWakeProtocol::WinFormsTray, 0x0800u /*WM_USER + 1024*/, false, false};
+        return {TrayWakeProtocol::WinFormsTray, 0x0800u /*WM_USER + 1024*/, false, true};
     }
     return {};
+}
+
+// 过滤子进程附带的空壳托盘类名（如 steamwebhelper.exe 内的 CEF Chrome_StatusTrayWindow，
+// 真实 Steam 托盘归属 steam.exe），防止产生重复图标或把消息错发给辅助渲染进程。
+inline bool IsIgnoredDummyTrayWindow(const std::wstring& exeNameLower, const wchar_t* cls) {
+    return exeNameLower == L"steamwebhelper.exe" && cls != nullptr &&
+           wcscmp(cls, L"Chrome_StatusTrayWindow") == 0;
 }
 
 inline std::wstring ToLowerSafe(const std::wstring& s) {
@@ -99,9 +109,9 @@ inline bool IsMsixProtectedExePath(const std::wstring& exePath) {
            low.find(L"/windowsapps/") != std::wstring::npos;
 }
 
-// 飞书（Feishu/Lark）基于 Electron 单实例锁（app.requestSingleInstanceLock），
-// 后台关闭至托盘后直接跨进程 ShowWindow(SW_SHOW) 隐藏 Chrome_WidgetWin_1 会绕过 Electron 渲染器与输入路由恢复，
-// 导致窗口弹出却完全无法点击操作；必须优先通过原生单实例重拉起（second-instance 事件）干净恢复主窗与交互！
+// 飞书（Feishu/Lark）与字节豆包（Doubao / DoubaoWork）均基于 Chromium/Electron 单实例锁，
+// 后台关闭至托盘后直接跨进程 ShowWindow(SW_SHOW) / RedrawWindow 隐藏 Chrome_WidgetWin_1 会绕过渲染器与输入路由恢复，
+// 导致窗口弹出后白屏、无法点击或彻底卡死；必须优先通过原生单实例重拉起干净恢复主窗与交互！
 inline bool IsElectronSingleInstanceRelaunchPreferred(const std::wstring& exeName,
                                                       const std::wstring& pinKey) {
     const std::wstring exeLow = ToLowerSafe(exeName);
@@ -110,7 +120,74 @@ inline bool IsElectronSingleInstanceRelaunchPreferred(const std::wstring& exeNam
         basePin.resize(hashPos);
     }
     return exeLow == L"feishu.exe" || exeLow == L"lark.exe" ||
-           basePin == L"feishu" || basePin == L"lark";
+           exeLow == L"doubao.exe" || exeLow == L"doubaowork.exe" || exeLow == L"doubaolauncher.exe" ||
+           basePin == L"feishu" || basePin == L"lark" ||
+           basePin == L"doubao" || basePin == L"doubaowork";
+}
+
+// 识别 Chromium / Electron 顶层壳窗类名（严禁在 Stage B2 中跨进程暴力 SW_SHOW + SC_RESTORE + RedrawWindow）
+inline bool IsChromiumWidgetWindowClass(const wchar_t* cls) {
+    if (!cls || !cls[0]) return false;
+    return wcscmp(cls, L"Chrome_WidgetWin_0") == 0 ||
+           wcscmp(cls, L"Chrome_WidgetWin_1") == 0 ||
+           wcscmp(cls, L"Chrome_WidgetWin_2") == 0;
+}
+
+// 识别跨进程裸调 ShowWindow(SW_SHOW) 会绕过框架 Show() 生命周期导致 GPU 交换链未重建（死黑屏/白屏/空壳/交互失灵）的现代 GUI 顶层窗口类名：
+// 覆盖 Chromium/Electron (豆包/飞书/千牛9.x)、Avalonia UI (v2rayN 7.x / Steam++)、WPF (v2rayN 6.x / PowerToys)、
+// Qt5/Qt6 QWindow (MuMu 多开器 / Snipaste)、CEF 顶层容器 (WeGame CefTopWindow) 与 Tauri/WinUI3。
+inline bool IsModernGpuManagedHiddenWindowClass(const wchar_t* cls) {
+    if (!cls || !cls[0]) return false;
+    if (IsChromiumWidgetWindowClass(cls)) return true;
+    return wcsncmp(cls, L"Avalonia", 8) == 0 ||
+           wcsncmp(cls, L"HwndWrapper[", 12) == 0 ||
+           (wcsncmp(cls, L"Qt", 2) == 0 && wcsstr(cls, L"QWindow") != nullptr) ||
+           wcscmp(cls, L"CefTopWindow") == 0 ||
+           wcsstr(cls, L"CefBrowser") != nullptr ||
+           wcscmp(cls, L"WRY_WEBVIEW") == 0 ||
+           wcscmp(cls, L"TaoWindowClass") == 0 ||
+           wcscmp(cls, L"WinUIDesktopWin32WindowClass") == 0;
+}
+
+// 识别严禁跨进程调用 AttachThreadInput 的现代 GPU / Chromium / Electron / Qt / UWP / Office / 游戏窗口类名：
+// 对这些窗口跨进程强挂输入队列极易在冷启动、GPU 合成或模态切换期引发双端 Win32 死锁卡死！
+inline bool IsUnsafeForCrossProcessAttachInputClass(const wchar_t* cls) {
+    if (!cls || !cls[0]) return false;
+    if (IsChromiumWidgetWindowClass(cls) || IsModernGpuManagedHiddenWindowClass(cls)) return true;
+    return wcscmp(cls, L"ApplicationFrameWindow") == 0 ||
+           wcscmp(cls, L"WeChatMainWndForPC") == 0 ||
+           wcscmp(cls, L"TXGuiFoundation") == 0 ||
+           wcscmp(cls, L"CefTopWindow") == 0 ||
+           wcscmp(cls, L"RCLIENT") == 0 ||
+           wcscmp(cls, L"OpusApp") == 0 ||
+           wcscmp(cls, L"XLMAIN") == 0 ||
+           wcscmp(cls, L"PPTFrameClass") == 0 ||
+           wcscmp(cls, L"RiotWindowClass") == 0 ||
+           wcscmp(cls, L"UnrealWindow") == 0 ||
+           wcscmp(cls, L"UnityWndClass") == 0 ||
+           wcsncmp(cls, L"mmui::", 6) == 0 ||
+           wcsncmp(cls, L"Qt", 2) == 0 ||
+           wcsncmp(cls, L"KSO", 3) == 0 ||
+           wcsstr(cls, L"WPS") != nullptr ||
+           wcsstr(cls, L"CefBrowser") != nullptr;
+}
+
+// 规范化豆包 / 豆包工作双层引导结构路径：
+// ...\Doubao\Application\app\Doubao.exe（或 ...\Application\<ver>\Doubao.exe）-> ...\Doubao\Application\Doubao.exe
+inline std::wstring NormalizeDoubaoLauncherExePath(const std::wstring& exePath) {
+    const std::wstring low = ToLowerSafe(exePath);
+    const size_t lastSlash = low.find_last_of(L"\\/");
+    if (lastSlash == std::wstring::npos || lastSlash < 4) return exePath;
+    const std::wstring fn = low.substr(lastSlash + 1);
+    if (fn != L"doubao.exe" && fn != L"doubaowork.exe") return exePath;
+    const size_t parentSlash = low.find_last_of(L"\\/", lastSlash - 1);
+    if (parentSlash == std::wstring::npos || parentSlash < 2) return exePath;
+    const std::wstring parentDirName = low.substr(parentSlash + 1, lastSlash - parentSlash - 1);
+    const bool isSubVersionDir =
+        (parentDirName == L"app") ||
+        (!parentDirName.empty() && parentDirName[0] >= L'0' && parentDirName[0] <= L'9');
+    if (!isSubVersionDir) return exePath;
+    return exePath.substr(0, parentSlash + 1) + exePath.substr(lastSlash + 1);
 }
 
 // 判定是否应跳过 Stage B2（DirectMainWake 跨进程强显隐藏主窗），防止破坏 Electron / MSIX / Chromium 渲染状态机
@@ -124,9 +201,15 @@ inline bool ShouldSkipDirectHiddenWindowShow(const std::wstring& exeName,
     if (const size_t hashPos = basePin.find(L'#'); hashPos != std::wstring::npos) {
         basePin.resize(hashPos);
     }
-    // QQ NT (QQ.exe) 为 Electron Chrome_WidgetWin_1 架构：跨进程强显隐藏壳窗 + RedrawWindow 会破坏渲染器导致最小化后彻底卡死！
+    // QQ NT、v2rayN (WPF/Avalonia)、WeGame (CEF)、MuMu 多开器 (Qt)、ToDesk 等：
+    // 跨进程强显隐藏壳窗会绕过渲染管线初始化导致死黑屏/空壳或卡死，必须通过托盘协议或 Explorer 原生托盘代理唤醒！
     if (exeLow == L"chatgpt.exe" || exeLow == L"code.exe" ||
-        exeLow == L"qq.exe" || basePin == L"qq") {
+        exeLow == L"qq.exe" || basePin == L"qq" ||
+        exeLow == L"v2rayn.exe" || basePin == L"v2rayn" ||
+        exeLow == L"wegame.exe" || basePin == L"wegame" ||
+        exeLow == L"mumumultiplayer.exe" || exeLow == L"mumunxmain.exe" || exeLow == L"nemumultiplayer.exe" ||
+        exeLow == L"todesk.exe" || basePin == L"todesk" ||
+        exeLow == L"steam++.exe" || exeLow == L"watt toolkit.exe") {
         return true;
     }
     return false;
@@ -220,7 +303,74 @@ inline bool CanRelaunchExeWhenProcessAlive(const std::wstring& exeNameLower,
         basePin == L"leagueclient") {
         return false;
     }
+    if (exeNameLower == L"wegame.exe" || basePin == L"wegame" ||
+        exeNameLower == L"todesk.exe" || basePin == L"todesk" ||
+        exeNameLower == L"mumumultiplayer.exe" || exeNameLower == L"mumunxmain.exe" ||
+        exeNameLower == L"nemumultiplayer.exe" || exeNameLower == L"mumuplayer.exe" ||
+        basePin == L"mumu_multiplayer" || basePin == L"mumuplayer") {
+        return false;
+    }
     return true;
+}
+
+// BUG-17 修复：从千牛工作台 / 阿里旺旺接待中心窗口标题提取跨进程统一账号标识（如 "旗舰店:客服1 - 千牛工作台" 与
+// "旗舰店:客服1 - 接待中心" 均归一为 "旗舰店:客服1"），彻底根治单账号双进程 (AliWorkbench.exe + AliIM.exe) 裂变为双倍托盘图标！
+inline std::wstring ExtractQianniuAccountKey(const std::wstring& rawTitle) {
+    auto trim = [](std::wstring s) {
+        while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+        return s;
+    };
+    std::wstring s = trim(rawTitle);
+    if (s.empty()) return {};
+
+    static constexpr const wchar_t* kPrefixes[] = {
+        L"千牛工作台 - ", L"千牛工作台-", L"千牛 - ", L"千牛-", L"阿里旺旺 - ", L"阿里旺旺-",
+    };
+    for (const wchar_t* pre : kPrefixes) {
+        const size_t plen = wcslen(pre);
+        if (s.size() > plen && s.compare(0, plen, pre) == 0) {
+            s = trim(s.substr(plen));
+            break;
+        }
+    }
+
+    static constexpr const wchar_t* kSuffixes[] = {
+        L" - 千牛工作台", L"-千牛工作台", L" - 接待中心", L"-接待中心",
+        L" - 千牛接待台", L" - 千牛",     L"-千牛",       L" - 阿里旺旺",
+        L"-阿里旺旺",     L" - 工作台",   L"-工作台",
+    };
+    bool stripped = true;
+    while (stripped && !s.empty()) {
+        stripped = false;
+        for (const wchar_t* suf : kSuffixes) {
+            const size_t slen = wcslen(suf);
+            if (s.size() > slen && s.compare(s.size() - slen, slen, suf) == 0) {
+                s = trim(s.substr(0, s.size() - slen));
+                stripped = true;
+                break;
+            }
+        }
+    }
+    return ToLowerSafe(s);
+}
+
+// BUG-6 修复：同目录多主程序隔离（如 MuMuPlayer-12.0\shell 下同时存在多开器 MuMuMultiPlayer.exe 与模拟器实例 MuMuPlayer.exe），
+// 严禁在 CollectAppFamilyPids 同目录扫描中将两个拥有独立主界面与独立托盘的主程序混入同一 familyPids 引发串窗误唤醒！
+inline bool IsIndependentSiblingMainExeInSameDir(const std::wstring& targetNameLower,
+                                                 const std::wstring& candidateNameLower) {
+    if (targetNameLower == candidateNameLower) return false;
+    const auto isMumuMulti = [](const std::wstring& n) {
+        return n == L"mumumultiplayer.exe" || n == L"mumunxmain.exe" || n == L"nemumultiplayer.exe";
+    };
+    const auto isMumuInstance = [](const std::wstring& n) {
+        return n == L"mumuplayer.exe" || n == L"mumunxdevice.exe" || n == L"nemuplayer.exe";
+    };
+    if ((isMumuMulti(targetNameLower) && isMumuInstance(candidateNameLower)) ||
+        (isMumuInstance(targetNameLower) && isMumuMulti(candidateNameLower))) {
+        return true;
+    }
+    return false;
 }
 
 // 过滤微信 4.x 内部隐藏小辅助窗（真机实证：cls='Qt51514QWindowIcon' title='Weixin' vis=0 norm=175x197），
@@ -319,6 +469,101 @@ inline bool IsDedicatedAppInstallDir(const std::wstring& dirLower) {
         if (ch == L'\\' || ch == L'/') ++sepCount;
     }
     return sepCount >= 2;
+}
+
+// 为 Win10/11 隐藏任务栏 UIA 按钮与目标高权窗口打分，严格防跨应用误点（例如点击 WeGame 误点旁边的 Steam）
+inline int ScoreTaskbarButtonForElevatedWindow(const std::wstring& exeLow, const std::wstring& fnLow,
+                                               const std::wstring& stemLow, const std::wstring& titleLow,
+                                               const std::wstring& nm, const std::wstring& aid) {
+    if (nm.empty() && aid.empty()) return 0;
+    if (aid == L"systemtrayicon" || aid == L"startbutton" ||
+        nm == L"开始" || nm == L"start" || nm == L"搜索" || nm == L"search" ||
+        nm == L"任务视图" || nm == L"task view") {
+        return 0;
+    }
+
+    const bool targetIsWeGame =
+        (fnLow == L"wegame.exe" || fnLow == L"tgp_daemon.exe" || stemLow == L"wegame" ||
+         titleLow.find(L"wegame") != std::wstring::npos);
+    const bool targetIsSteam =
+        (fnLow == L"steam.exe" || fnLow == L"steamwebhelper.exe" || stemLow == L"steam" ||
+         stemLow == L"steamwebhelper" || titleLow == L"steam");
+    const bool targetIsFlClash =
+        (fnLow == L"flclash.exe" || stemLow == L"flclash" || titleLow.find(L"flclash") != std::wstring::npos);
+
+    const bool btnMentionsSteam =
+        (nm.find(L"steam") != std::wstring::npos || aid.find(L"steam") != std::wstring::npos);
+    const bool btnMentionsWeGame =
+        (nm.find(L"wegame") != std::wstring::npos || aid.find(L"wegame") != std::wstring::npos);
+    const bool btnMentionsFlClash =
+        (nm.find(L"flclash") != std::wstring::npos || aid.find(L"flclash") != std::wstring::npos);
+
+    // 跨品牌强互斥保护：杜绝 Win10 无 AutomationId 场景下子串误命中相邻游戏平台/代理按钮
+    if (targetIsWeGame && btnMentionsSteam && !btnMentionsWeGame) return 0;
+    if (targetIsSteam && btnMentionsWeGame && !btnMentionsSteam) return 0;
+    if (targetIsFlClash && (btnMentionsSteam || btnMentionsWeGame) && !btnMentionsFlClash) return 0;
+
+    int sc = 0;
+    if (!exeLow.empty() && aid.find(exeLow) != std::wstring::npos) {
+        sc = std::max(sc, 180);
+    } else if (!fnLow.empty() && aid.find(fnLow) != std::wstring::npos) {
+        sc = std::max(sc, 155);
+    } else if (!stemLow.empty() && stemLow.size() >= 3 && aid.find(stemLow) != std::wstring::npos) {
+        sc = std::max(sc, 135);
+    }
+
+    auto isGenericShortName = [](const std::wstring& s) -> bool {
+        return s.size() < 4 || s == L"game" || s == L"play" || s == L"home" || s == L"main" ||
+               s == L"chat" || s == L"browser" || s == L"window";
+    };
+    if (!titleLow.empty() && !nm.empty()) {
+        if (nm == titleLow) {
+            sc = std::max(sc, 170);
+        } else if (titleLow.size() >= 3 && nm.find(titleLow) != std::wstring::npos) {
+            sc = std::max(sc, 150);
+        } else if (!isGenericShortName(nm) && titleLow.size() >= 4 && titleLow.find(nm) != std::wstring::npos) {
+            sc = std::max(sc, 135);
+        }
+    }
+
+    if (fnLow == L"leagueclientux.exe" || stemLow == L"leagueclientux") {
+        if (nm.find(L"league of legends") != std::wstring::npos ||
+            nm.find(L"英雄联盟") != std::wstring::npos ||
+            aid.find(L"leagueclient") != std::wstring::npos ||
+            aid.find(L"riotgames") != std::wstring::npos) {
+            sc = std::max(sc, 165);
+        }
+    } else if (fnLow == L"taskmgr.exe") {
+        if (nm.find(L"任务管理器") != std::wstring::npos ||
+            nm.find(L"task manager") != std::wstring::npos ||
+            aid.find(L"taskmgr") != std::wstring::npos) {
+            sc = std::max(sc, 165);
+        }
+    } else if (targetIsWeGame) {
+        if (btnMentionsWeGame) {
+            sc = std::max(sc, 170);
+        }
+    } else if (targetIsSteam) {
+        if (btnMentionsSteam) {
+            sc = std::max(sc, 170);
+        }
+    } else if (targetIsFlClash) {
+        if (btnMentionsFlClash) {
+            sc = std::max(sc, 170);
+        }
+    } else if (fnLow == L"clash-verge.exe" || stemLow == L"clash-verge") {
+        if (nm.find(L"clash verge") != std::wstring::npos || aid.find(L"clash-verge") != std::wstring::npos) {
+            sc = std::max(sc, 165);
+        }
+    } else if (!stemLow.empty() && stemLow.size() >= 3 && nm.find(stemLow) != std::wstring::npos) {
+        sc = std::max(sc, 115);
+    }
+
+    if (sc > 0 && (nm.find(L"运行中的窗口") != std::wstring::npos ||
+                   nm.find(L"running window") != std::wstring::npos)) {
+        sc += 15;
+    }
+    return sc;
 }
 
 }  // namespace tray_wake

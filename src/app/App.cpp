@@ -13,7 +13,12 @@ int App::Run(HINSTANCE hInst) {
     LOG(L"MacDock starting...");
 
     m_clock.Initialize();
-    const DockConfig cfg = DockConfig::LoadOrCreateDefault();
+    DockConfig cfg = DockConfig::LoadOrCreateDefault();
+    while (cfg.runtimeConfigUnavailable) {
+        if (MessageBoxW(nullptr, L"暂时无法读取配置或备份。请检查文件占用和访问权限后重试。取消将退出，原文件保持不变。",
+                        L"MacDock 配置暂不可用", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 1;
+        cfg = DockConfig::LoadOrCreateDefault();
+    }
     m_dock.Create(hInst, cfg, [this]() { m_animating = true; });
 
     double lastTime = m_clock.Now();
@@ -22,6 +27,7 @@ int App::Run(HINSTANCE hInst) {
     // 轻量动画脉冲性能遥测（0 额外系统调用，仅在连续动画 >= 12 帧结束后每 5 秒最多输出 1 行摘要至 macdock.log）
     struct PerfBurst {
         bool active = false;
+        bool longBurstLogged = false;
         double startSec = 0.0;
         double lastLogSec = -10.0;
         double lastSlowMsgLogSec = -10.0;
@@ -38,6 +44,7 @@ int App::Run(HINSTANCE hInst) {
 
         void Reset(double nowSec) {
             active = true;
+            longBurstLogged = false;
             startSec = nowSec;
             frames = 0;
             slow20 = 0;
@@ -54,11 +61,8 @@ int App::Run(HINSTANCE hInst) {
         void NoteSlowMsg(double nowSec, const MSG& m, double durMs) {
             if ((nowSec - lastSlowMsgLogSec) < 2.0) return;
             lastSlowMsgLogSec = nowSec;
-            wchar_t cls[64]{};
-            if (m.hwnd) GetClassNameW(m.hwnd, cls, ARRAYSIZE(cls));
-            LOG(L"SlowMsg: cls=%s msg=0x%04X wp=0x%IX lp=0x%IX dur=%.1fms",
-                cls[0] ? cls : L"(null)", m.message, static_cast<size_t>(m.wParam),
-                static_cast<size_t>(m.lParam), durMs);
+            // wParam/lParam can hold typed input or application data.
+            LOG(L"SlowMsg: window=%d msg=0x%04X dur=%.1fms", m.hwnd != nullptr, m.message, durMs);
         }
 
         void FlushLogIfReady(double nowSec, int targetHz) {
@@ -80,23 +84,48 @@ int App::Run(HINSTANCE hInst) {
     // 确保本帧 Composition 改动在 VSync 截止前送达 DWM，同时绝不夹带 WM_TIMER / WM_PAINT / WM_MOUSEMOVE 抢占帧预算！
     auto flushCompositionCommit = [&]() {
         for (int i = 0; i < 16; ++i) {
+            // 显式投递的 WM_QUIT 会被范围过滤跳过。只查看已投递消息的队首，
+            // 避免退出请求后的提交回调先执行，也不取走输入、绘制或计时器消息。
+            MSG head{};
+            if (!PeekMessageW(&head, nullptr, 0, 0, PM_NOREMOVE | PM_QS_POSTMESSAGE)) break;
+            // Do not skip a posted click to apply a later layout refresh. Preserve the
+            // explicit quit check before any more composition work (R3).
+            if (head.message < WM_USER) {
+                if (PeekMessageW(&msg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) return false;
+                break;
+            }
             if (!PeekMessageW(&msg, nullptr, WM_USER, 0xFFFF, PM_REMOVE)) break;
+            // PostQuitMessage 生成的退出消息也可能在取走普通消息时返回。
+            if (msg.message == WM_QUIT) return false;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        return true;
     };
 
     // 动画态受限消息泵：单帧最多派发 32 条或 2.5ms，并合并同窗口连续 WM_MOUSEMOVE（1000Hz 高回报率鼠标零阻塞）
+    const auto nextIsEquivalentMove = [](const MSG& current) {
+        MSG next{};
+        return current.message == WM_MOUSEMOVE &&
+               PeekMessageW(&next, nullptr, 0, 0, PM_NOREMOVE) &&
+               next.message == WM_MOUSEMOVE && next.hwnd == current.hwnd && next.wParam == current.wParam;
+    };
+    bool firstStep = true;
+    const auto step = [&](float dt) {
+        // Callbacks may synchronously request another frame during layout.
+        m_animating = false;
+        const bool stillAnimating = m_dock.Step(dt);
+        m_animating = m_animating || stillAnimating;
+        if (firstStep) {
+            firstStep = false;
+            LOG(L"BootGuard: first layout step completed at %llu ms", GetTickCount64());
+        }
+    };
     auto pumpActiveMessages = [&](double startSec) -> bool {
         for (int dispatched = 0; dispatched < 32; ++dispatched) {
             if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) break;
             if (msg.message == WM_QUIT) return false;
-            if (msg.message == WM_MOUSEMOVE) {
-                MSG peekNext{};
-                if (PeekMessageW(&peekNext, msg.hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE)) {
-                    continue;
-                }
-            }
+            if (nextIsEquivalentMove(msg)) continue;
             const double mStart = m_clock.Now();
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -133,10 +162,14 @@ int App::Run(HINSTANCE hInst) {
             const float dt = static_cast<float>(std::clamp(afterPump - lastTime, 0.0001, 0.050));
             lastTime = afterPump;
 
-            m_animating = m_dock.Step(dt);
+            step(dt);
             const double afterStep = m_clock.Now();
 
-            flushCompositionCommit();
+            if (!flushCompositionCommit()) {
+                perf_state::SetUiAnimating(false);
+                m_clock.SetHighRefreshBoost(false);
+                return static_cast<int>(msg.wParam);
+            }
             const double afterFlush = m_clock.Now();
 
             FrameClock::WaitResult wr{};
@@ -161,6 +194,14 @@ int App::Run(HINSTANCE hInst) {
             if (waitMs > perf.maxWaitMs) perf.maxWaitMs = waitMs;
             if (frameMs > perf.maxFrameMs) perf.maxFrameMs = frameMs;
 
+            // P1-2 配套诊断：连续动画超过 8s 输出一次性 LongAnimBurst 诊断日志（不擅自打断合法长动画）
+            if (m_animating && !perf.longBurstLogged && (afterWait - perf.startSec) >= 8.0) {
+                perf.longBurstLogged = true;
+                LOG(L"LongAnimBurst: dur=%.1fs frames=%d targetHz=%d maxFrameMs=%.1f slow20=%d",
+                    afterWait - perf.startSec, perf.frames, m_clock.TargetRefreshHz(),
+                    perf.maxFrameMs, perf.slow20);
+            }
+
             if (!m_animating) {
                 perf_state::SetUiAnimating(false);
                 perf.FlushLogIfReady(afterWait, m_clock.TargetRefreshHz());
@@ -182,9 +223,20 @@ int App::Run(HINSTANCE hInst) {
                     continue;
                 }
                 if (waitRes == WAIT_FAILED) {
-                    Sleep(16);
-                    lastTime = m_clock.Now();
-                    continue;
+                    // A stale device event must never starve WM_QUIT, input or the recovery
+                    // timer. Fall back to a message-only wait for this iteration.
+                    const DWORD plain = MsgWaitForMultipleObjectsEx(0, nullptr, waitTimeout,
+                                                                    QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (plain == WAIT_FAILED) {
+                        LOG(L"Message-only wait failed: %lu", GetLastError());
+                        m_clock.SetHighRefreshBoost(false);
+                        return 1;
+                    }
+                    if (plain == WAIT_TIMEOUT) {
+                        m_clock.ReleaseBoostIfIdle(m_clock.Now());
+                        lastTime = m_clock.Now();
+                        continue;
+                    }
                 }
                 if (waitRes == WAIT_OBJECT_0) {
                     ResetEvent(devEvent);
@@ -192,17 +244,12 @@ int App::Run(HINSTANCE hInst) {
                     lastTime = m_clock.Now();
                     continue;
                 }
-                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                for (int count = 0; count < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++count) {
                     if (msg.message == WM_QUIT) {
                         m_clock.SetHighRefreshBoost(false);
                         return static_cast<int>(msg.wParam);
                     }
-                    if (msg.message == WM_MOUSEMOVE) {
-                        MSG peekNext{};
-                        if (PeekMessageW(&peekNext, msg.hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE)) {
-                            continue;
-                        }
-                    }
+                    if (nextIsEquivalentMove(msg)) continue;
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                     // 一旦唤醒动画，立刻跳出空闲排空进入首帧渲染，绝不被后续排队的后台定时器阻塞首帧！
@@ -225,8 +272,12 @@ int App::Run(HINSTANCE hInst) {
                 perf.Reset(lastTime);
                 m_clock.ResetBurstDeadline(lastTime);
                 m_clock.TouchBoostActivity(lastTime);
-                m_animating = m_dock.Step(1.0f / 240.0f);
-                flushCompositionCommit();
+                step(1.0f / 240.0f);
+                if (!flushCompositionCommit()) {
+                    perf_state::SetUiAnimating(false);
+                    m_clock.SetHighRefreshBoost(false);
+                    return static_cast<int>(msg.wParam);
+                }
                 if (m_animating) {
                     m_clock.WaitForNextFrame();
                 } else {

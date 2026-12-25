@@ -39,33 +39,82 @@ void DockEffects::RebuildResources(float dpiScale, const Theme& theme) {
 
 void DockEffects::ApplyTheme(const Theme& theme) {
     m_theme = theme;
-    if (!m_host || !m_indicatorSurface) return;
+    if (!m_host) return;
     RenderIndicator();
 }
 
 void DockEffects::SetIndicatorStyle(const std::wstring& style) {
-    if (m_indicatorStyle == style) return;
+    if (m_indicatorStyle == style && !m_indicatorDirty && m_indicatorSurface) return;
     m_indicatorStyle = style;
-    if (m_host && m_indicatorSurface) {
+    if (m_host) {
         RenderIndicator();
     }
 }
 
+void DockEffects::ReleaseSurfaces() {
+    m_particles.clear();
+    if (m_root) {
+        m_root.Children().RemoveAll();
+    }
+    if (m_indicatorBrush) m_indicatorBrush.Surface(nullptr);
+    if (m_puffBrush) m_puffBrush.Surface(nullptr);
+    if (m_reflectionMaskBrush) m_reflectionMaskBrush.Surface(nullptr);
+    if (m_badgeBrush) m_badgeBrush.Surface(nullptr);
+    m_indicatorSurface = nullptr;
+    m_puffSurface = nullptr;
+    m_reflectionMaskSurface = nullptr;
+    m_badgeSurface = nullptr;
+    m_indAllocW = 0;
+    m_indAllocH = 0;
+    m_badgeAllocSz = 0;
+    m_indicatorDirty = true;
+    m_badgeDirty = true;
+}
+
+void DockEffects::EnsureSurfacesHealthy(bool forceRepaint) {
+    if (!m_host) return;
+    if (forceRepaint) m_surfaceRetryCount = 0;
+    if (forceRepaint || m_indicatorDirty || !m_indicatorSurface) {
+        RenderIndicator();
+    }
+    if (forceRepaint || m_badgeDirty || !m_badgeSurface) {
+        RenderAttentionBadge();
+    }
+    if (!m_puffSurface) {
+        RenderPuffTexture();
+    }
+    if (!m_reflectionMaskSurface) {
+        RenderReflectionMask();
+    }
+    if (!m_indicatorDirty && !m_badgeDirty) {
+        m_surfaceRetryCount = 0;
+    } else {
+        ++m_surfaceRetryCount;
+    }
+}
+
 void DockEffects::RenderIndicator() {
+    if (!m_host) return;
     const int wPx = std::max(16, static_cast<int>(std::lround(IndicatorWidthDip() * m_dpiScale)));
     const int hPx = std::max(10, static_cast<int>(std::lround(IndicatorHeightDip() * m_dpiScale)));
     if (!m_indicatorSurface) {
         m_indicatorSurface = m_host->CreateDrawingSurface(wPx, hPx);
-        m_indicatorBrush.Surface(m_indicatorSurface);
-    } else {
+        m_indAllocW = wPx;
+        m_indAllocH = hPx;
+        if (m_indicatorBrush) m_indicatorBrush.Surface(m_indicatorSurface);
+    } else if (m_indAllocW != wPx || m_indAllocH != hPx) {
+        // BUG-21 根治：仅在物理像素尺寸真实变更时才 Resize（避免无谓清空 GPU 共享纹理导致瞬态锁屏/睡眠唤醒期永久变全透明）！
         m_indicatorSurface.Resize({wPx, hPx});
+        m_indAllocW = wPx;
+        m_indAllocH = hPx;
+        if (m_indicatorBrush) m_indicatorBrush.Surface(m_indicatorSurface);
     }
 
     const float cx = wPx * 0.5f;
     const float cy = hPx * 0.5f;
     const RgbaColor dot = m_theme.indicator;
 
-    m_host->Draw(m_indicatorSurface, wPx, hPx, [&](ID2D1DeviceContext* ctx) {
+    const bool drawn = m_host->Draw(m_indicatorSurface, wPx, hPx, [&](ID2D1DeviceContext* ctx) {
         if (m_indicatorStyle == L"none") {
             return;
         }
@@ -107,6 +156,10 @@ void DockEffects::RenderIndicator() {
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), coreBrush.get());
         }
     });
+    m_indicatorDirty = !drawn;
+    if (drawn && m_indicatorBrush) {
+        m_indicatorBrush.Surface(m_indicatorSurface);
+    }
 }
 
 void DockEffects::RenderPuffTexture() {
@@ -167,18 +220,22 @@ void DockEffects::RenderReflectionMask() {
 }
 
 void DockEffects::RenderAttentionBadge() {
+    if (!m_host) return;
     const int sz = std::max(24, static_cast<int>(std::lround(AttentionBadgeSizeDip() * m_dpiScale * 1.5f)));
     if (!m_badgeSurface) {
         m_badgeSurface = m_host->CreateDrawingSurface(sz, sz);
-        m_badgeBrush.Surface(m_badgeSurface);
-    } else {
+        m_badgeAllocSz = sz;
+        if (m_badgeBrush) m_badgeBrush.Surface(m_badgeSurface);
+    } else if (m_badgeAllocSz != sz) {
         m_badgeSurface.Resize({sz, sz});
+        m_badgeAllocSz = sz;
+        if (m_badgeBrush) m_badgeBrush.Surface(m_badgeSurface);
     }
 
     const float cx = sz * 0.5f;
     const float cy = sz * 0.5f;
     const float r = sz * 0.34f;
-    m_host->Draw(m_badgeSurface, sz, sz, [&](ID2D1DeviceContext* ctx) {
+    const bool drawn = m_host->Draw(m_badgeSurface, sz, sz, [&](ID2D1DeviceContext* ctx) {
         winrt::com_ptr<ID2D1SolidColorBrush> glowB, ringB, redB, coreB;
         if (FAILED(ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.20f, 0.16f, 0.36f), glowB.put())) || !glowB ||
             FAILED(ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), ringB.put())) || !ringB ||
@@ -193,6 +250,10 @@ void DockEffects::RenderAttentionBadge() {
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), redB.get());
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.32f, r * 0.32f), coreB.get());
     });
+    m_badgeDirty = !drawn;
+    if (drawn && m_badgeBrush) {
+        m_badgeBrush.Surface(m_badgeSurface);
+    }
 }
 
 void DockEffects::SpawnPuff(float centerDipX, float centerDipY, float iconSizeDip,
@@ -279,7 +340,12 @@ void DockEffects::SpawnMinimizeTrail(float startDipX, float startDipY, float tar
 }
 
 bool DockEffects::Step(float dt) {
-    if (m_particles.empty()) return false;
+    if ((m_indicatorDirty || m_badgeDirty) && m_surfaceRetryCount < 5) {
+        EnsureSurfacesHealthy(false);
+    }
+    if (m_particles.empty()) {
+        return ((m_indicatorDirty || m_badgeDirty) && m_surfaceRetryCount < 5);
+    }
 
     const float drag = std::exp(-5.4f * dt);
     for (size_t i = m_particles.size(); i > 0; --i) {

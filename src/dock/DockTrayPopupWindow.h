@@ -75,7 +75,10 @@ private:
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void RefreshIcons(bool useCacheFirst = false);
-    void ShowAppContextMenu(const BackgroundTrayApp& app, int screenX, int screenY);
+    void ShowAppContextMenu(const BackgroundTrayApp& app, int screenX, int screenY, bool exitRequested = false);
+    void ShowTrayFallback(const BackgroundTrayApp& appCopy, int screenX, int screenY);
+    void CancelTrayMenuRequest();
+    int HitTrayPart(float x, float y, bool right, const BackgroundTrayApp*& app) const;
     void RebuildVisibleTrayRects();
     float MaxListScrollDip() const;
     void StepPopAnim();
@@ -95,6 +98,9 @@ private:
     float m_dpiScale = 1.0f;
     bool m_visible = false;
     bool m_outsideGuardPrevDown = false;
+    ULONGLONG m_openedTickMs = 0;
+    ULONGLONG m_lastHideTickMs = 0;
+    ULONGLONG m_lastContextMenuTickMs = 0;
     AnchorSource m_anchorSource = AnchorSource::Dock;
     int m_targetLeftPx = 0;
     int m_targetTopPx = 0;
@@ -112,6 +118,13 @@ private:
     bool m_hoverClose = false;
 
     std::shared_ptr<std::atomic<bool>> m_asyncBusy = std::make_shared<std::atomic<bool>>(false);
+    TrayBridge::TrayPress m_trayPress;
+    TrayBridge::TrayClicks m_trayClicks;
+    TrayBridge::NativeMenuRequest m_trayMenuRequest;
+    bool m_exitViaTrayMenu = false;
+    std::shared_ptr<std::atomic<bool>> m_trayLifetime = std::make_shared<std::atomic<bool>>(false);
+    uint64_t m_trayPressEpoch = 0;
+    bool m_releasingTrayCapture = false;
     std::vector<BackgroundTrayApp> m_bgApps;
     std::vector<VisibleTrayHit> m_trayHits;
     std::vector<QuickTile> m_tiles;

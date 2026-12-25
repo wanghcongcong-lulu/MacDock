@@ -1,4 +1,6 @@
 #pragma once
+#include "UpgradeGuard.h"
+#include "SetupViewport.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -24,7 +26,9 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT kMsgInstallProgress = WM_APP + 101;
 constexpr UINT kMsgInstallDone = WM_APP + 102;
 constexpr UINT kMsgUninstallDone = WM_APP + 103;
+constexpr UINT kMsgLaunchDone = WM_APP + 104;
 constexpr UINT_PTR kTimerAnim = 1;
+constexpr UINT_PTR kTimerRemoval = 2;
 constexpr int kIdPathEdit = 3001;
 
 // DWM 属性常量兼容定义（兼容旧 SDK 与 Windows 10/11）
@@ -38,13 +42,21 @@ struct InstallRequest {
     bool autoStart = true;
     bool createShortcuts = true;
     bool launchAfter = true;
+    bool keepStartup = false; // in-place silent upgrade: keep the original startup choice
 };
 
 struct InstallOutcome {
     bool ok = false;
+    bool helperPending = false;
+    bool autoLaunchPending = false;
+    bool launchRequested = false;
+    bool launchUnconfirmed = false;
+    bool replacing = false;
+    std::wstring launchIssue;
     std::wstring finalInstallDir;
     std::wstring targetExe;
     std::wstring errorMessage;
+    std::wstring warningMessage;
 };
 
 using ProgressCallback = std::function<void(int pct, const std::wstring& stage)>;
@@ -52,7 +64,7 @@ using PickFolderCallback = std::function<bool(HWND owner, std::wstring& ioPath, 
 using ValidatePathCallback = std::function<bool(const std::wstring& rawPath, std::wstring& outNormalized, std::wstring& outReason)>;
 using FormatSpaceCallback = std::function<std::wstring(const std::wstring& dirPath, bool& outLowOrInvalid)>;
 using ExecuteInstallCallback = std::function<InstallOutcome(const InstallRequest& req, const ProgressCallback& onProgress)>;
-using LaunchAppCallback = std::function<void(const std::wstring& targetExe, const std::wstring& installDir)>;
+using LaunchAppCallback = std::function<bool(InstallOutcome&,bool)>;
 
 struct InstallerUiConfig {
     HINSTANCE hInst = nullptr;
@@ -65,14 +77,16 @@ struct InstallerUiConfig {
     std::wstring defaultInstallDir;
     bool defaultAutoStart = true;
     bool defaultCreateShortcuts = true;
-    bool defaultLaunchAfter = true;
+    bool defaultLaunchAfter = false;
     bool previewMode = false;
 
     PickFolderCallback onPickFolder;
     ValidatePathCallback onValidatePath;
     FormatSpaceCallback onFormatSpace;
+    std::function<bool(const std::wstring&)> existingInstall;
     ExecuteInstallCallback onExecuteInstall;
     LaunchAppCallback onLaunchApp;
+    std::function<std::wstring(const std::wstring&)> versionAt;
 };
 
 enum class UiStage {
@@ -100,6 +114,7 @@ enum class HitId {
     BtnFinishClose,
     BtnRetry,
     BtnBackToReady,
+    BtnInstallDetails,
     SlideDot0,
     SlideDot1,
     SlideDot2,
@@ -227,7 +242,6 @@ public:
         m_dpi = QuerySystemDpiSafe();
         m_scale = static_cast<float>(m_dpi) / 96.0f;
         m_curWinH = kCompactH;
-        m_targetWinH = kCompactH;
         RefreshSpaceHint();
     }
 
@@ -259,14 +273,16 @@ public:
         wc.lpszClassName = L"MacDockFlagshipSetupWindow";
         RegisterClassExW(&wc);
 
-        const int pxW = DipToPx(kWinW);
-        const int pxH = DipToPx(kCompactH);
-        const int scrW = GetSystemMetrics(SM_CXSCREEN);
-        const int scrH = GetSystemMetrics(SM_CYSCREEN);
-        const int x = (scrW - pxW) / 2;
-        const int y = (scrH - pxH) / 2;
+        // Size for the *open* drawer once, so expanding it never changes
+        // text, edit-control or pointer scale halfway through the animation.
+        m_work=setup_view::Work(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY));
+        m_scale=setup_view::Fit(m_work,m_dpi,kWinW,kExpandedH);
+        const RECT box=setup_view::Center(m_work,m_scale,kWinW,kCompactH);
+        const int x=box.left,y=box.top,pxW=box.right-x,pxH=box.bottom-y;
+        m_origin={x,y};
+        UpdateMotionPreference();
 
-        const std::wstring title = L"MacDock v" + m_cfg.version + L" 安装程序";
+        const std::wstring title = L"MacDock v" + m_cfg.version + L" 内部候选安装程序";
         m_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title.c_str(),
                                  WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN, x, y, pxW, pxH, nullptr,
                                  nullptr, m_cfg.hInst, this);
@@ -279,14 +295,27 @@ public:
 
         m_startTick = GetTickCount64();
         m_lastFrameTick = m_startTick;
-        SetTimer(m_hwnd, kTimerAnim, 16, nullptr);
+        m_haveTimer = SetTimer(m_hwnd, kTimerAnim, m_reduceMotion?80:32, nullptr)!=0;
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.hwnd==m_hEditPath && msg.message==WM_KEYDOWN &&
+                (msg.wParam==VK_ESCAPE || msg.wParam==VK_RETURN)) {
+                // Never let an edit box consume Escape or beep on Enter.
+                if (msg.wParam==VK_ESCAPE) {
+                    SetFocus(m_hwnd);
+                    SetDrawer(false);
+                } else if (!(msg.lParam & (1LL<<30))) {
+                    SendMessageW(m_hwnd,WM_KEYDOWN,VK_RETURN,msg.lParam);
+                }
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         JoinWorker();
+        if (m_stage==UiStage::Completed && m_exitCode==0 &&
+            (m_launchInFlight || !m_outcome.warningMessage.empty() || !m_outcome.launchIssue.empty())) return 3;
         return m_exitCode;
     }
 
@@ -341,7 +370,7 @@ private:
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
             D2D1_RENDER_TARGET_TYPE_DEFAULT,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            static_cast<float>(m_dpi), static_cast<float>(m_dpi),
+            96.0f * m_scale, 96.0f * m_scale,
             D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
         HRESULT hr = m_d2dFactory->CreateDCRenderTarget(&props, m_rt.ReleaseAndGetAddressOf());
         if (FAILED(hr)) {
@@ -349,7 +378,7 @@ private:
             hr = m_d2dFactory->CreateDCRenderTarget(&props, m_rt.ReleaseAndGetAddressOf());
         }
         if (SUCCEEDED(hr) && m_rt) {
-            m_rt->SetDpi(static_cast<float>(m_dpi), static_cast<float>(m_dpi));
+            m_rt->SetDpi(96.0f * m_scale, 96.0f * m_scale);
             m_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             m_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             m_rt->CreateSolidColorBrush(Rgba(255, 255, 255, 1.0f), m_brush.ReleaseAndGetAddressOf());
@@ -412,10 +441,7 @@ private:
         if (!m_hEditBgBrush) {
             m_hEditBgBrush = CreateSolidBrush(RGB(17, 23, 37));
         }
-        if (m_hEditFont) {
-            DeleteObject(m_hEditFont);
-            m_hEditFont = nullptr;
-        }
+        const HFONT previousFont=m_hEditFont;
         m_hEditFont = CreateFontW(-DipToPx(13.0f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                   DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
@@ -430,6 +456,7 @@ private:
             SendMessageW(m_hEditPath, WM_SETFONT, reinterpret_cast<WPARAM>(m_hEditFont), TRUE);
             LayoutEditControl();
         }
+        if (previousFont) DeleteObject(previousFont);
     }
 
     void LayoutEditControl() {
@@ -448,34 +475,79 @@ private:
     }
 
     void RefreshSpaceHint() {
+        m_spaceCheckAt=0;
         m_pathWarning.clear();
         m_spaceInvalid = false;
+        m_existingInstall = m_cfg.existingInstall && m_cfg.existingInstall(m_installDir);
+        if (m_cfg.versionAt) m_cfg.previousVersion=m_existingInstall ? m_cfg.versionAt(m_installDir) : std::wstring{};
         if (m_cfg.onFormatSpace) {
             m_spaceText = m_cfg.onFormatSpace(m_installDir, m_spaceInvalid);
         } else {
-            m_spaceText = L"支持安装至任意本地磁盘目录 · 完整安装约 20 MB";
+            m_spaceText = L"请核对本地目录，升级时需额外临时空间";
         }
+    }
+
+    void UpdateMotionPreference() {
+        BOOL animations=TRUE;
+        m_reduceMotion=SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0) && !animations;
     }
 
     void SyncWindowHeightToTarget() {
-        const int curPxH = DipToPx(m_curWinH);
+        if (IsIconic(m_hwnd)) return;
+        RECT current{};
+        GetWindowRect(m_hwnd,&current);
+        const auto box=setup_view::Place(m_work,m_scale,kWinW,m_curWinH,m_origin.x,m_origin.y);
+        if (!EqualRect(&box,&current))
+            SetWindowPos(m_hwnd,nullptr,box.left,box.top,box.right-box.left,box.bottom-box.top,
+                         SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+
+    void Refit(const RECT* suggested=nullptr) {
         RECT rc{};
-        GetWindowRect(m_hwnd, &rc);
-        if (rc.bottom - rc.top != curPxH) {
-            SetWindowPos(m_hwnd, nullptr, 0, 0, DipToPx(kWinW), curPxH,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (suggested) rc=*suggested;
+        else if (IsIconic(m_hwnd) || !GetWindowRect(m_hwnd,&rc)) return;
+        m_origin={rc.left,rc.top};
+        m_work=setup_view::Work(MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST));
+        const float scale=setup_view::Fit(m_work,m_dpi,kWinW,kExpandedH);
+        const bool rescale=(scale!=m_scale);
+        m_scale=scale;
+        if (rescale) {
+            m_hits.clear();
+            m_downHit=HitId::None;
+            DiscardRenderTarget();
         }
+        SyncWindowHeightToTarget();
+        if (rescale) CreateOrUpdateEditControl();
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+    }
+
+    void SetDrawer(bool open) {
+        m_customExpanded=open;
+        if (m_reduceMotion || !m_haveTimer) {
+            m_customAnim=open?1.f:0.f;
+            m_curWinH=open?kExpandedH:kCompactH;
+            SyncWindowHeightToTarget();
+            LayoutEditControl();
+        }
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+    }
+
+    std::wstring ReadEditPath() const {
+        // Read the entire edit, never a different truncated destination.
+        const int length=GetWindowTextLengthW(m_hEditPath);
+        std::wstring path(static_cast<size_t>(length)+1,L'\0');
+        path.resize(GetWindowTextW(m_hEditPath,path.data(),length+1));
+        return path;
     }
 
     void StartInstallation() {
+        if ((m_stage!=UiStage::Ready && m_stage!=UiStage::Failed) || m_outcome.helperPending) return;
         if (!m_agreed) {
-            m_agreeShake = 1.0f;
+            m_agreeShake = m_reduceMotion?0.f:1.0f;
             return;
         }
         if (m_hEditPath) {
-            wchar_t buf[MAX_PATH * 2]{};
-            GetWindowTextW(m_hEditPath, buf, ARRAYSIZE(buf));
-            m_installDir = buf;
+            m_installDir=ReadEditPath();
         }
 
         std::wstring normalizedDir = m_installDir;
@@ -483,8 +555,7 @@ private:
         if (m_cfg.onValidatePath && !m_cfg.onValidatePath(m_installDir, normalizedDir, reason)) {
             m_pathWarning = reason.empty() ? L"安装目录无效，请重新选择本地磁盘目录。" : reason;
             if (!m_customExpanded) {
-                m_customExpanded = true;
-                m_targetWinH = kExpandedH;
+                SetDrawer(true);
             }
             return;
         }
@@ -492,35 +563,47 @@ private:
         m_installDir = normalizedDir;
         if (m_hEditPath) SetWindowTextW(m_hEditPath, m_installDir.c_str());
         m_pathWarning.clear();
-        m_customExpanded = false;
-        m_targetWinH = kCompactH;
+        SetDrawer(false);
         LayoutEditControl();
 
         m_stage = UiStage::Installing;
+        m_exitCode=1; // an interrupted worker is not a completed install
+        m_spaceCheckAt=0;
         m_targetPct = 4.0f;
         m_displayPct = 0.0f;
-        m_stageText = L"正在准备安装环境与校验安全路径…";
+        m_stageText = L"正在检查安装目录…";
         m_slideIndex = 0;
         m_slideElapsed = 0.0f;
         m_installStartTick = GetTickCount64();
-        m_workerDone = false;
         m_finishPending = false;
 
         InstallRequest req;
         req.installDir = m_installDir;
-        req.autoStart = m_autoStart;
-        req.createShortcuts = m_createShortcuts;
+        const auto prefs=upgrade_guard::InteractivePreferences(
+            m_cfg.existingInstall && m_cfg.existingInstall(m_installDir),m_autoEdited,m_shortcutsEdited,
+            m_autoStart,m_createShortcuts);
+        req.autoStart=prefs.autoStart;
+        req.keepStartup=prefs.keepStartup;
+        req.createShortcuts=prefs.createShortcuts;
         req.launchAfter = m_launchAfter;
 
         JoinWorker();
+        {
+            std::lock_guard<std::mutex> lk(m_progressMu);
+            m_resultReady = false;
+            m_pendingPct = 0;
+            m_pendingStage.clear();
+            m_outcome={};
+        }
         HWND notifyHwnd = m_hwnd;
 
+        try {
         if (m_cfg.previewMode) {
             // 预览模式：丝滑演示全部安装阶段与轮播动画，绝不修改本机磁盘！
             m_worker = std::thread([this, req, notifyHwnd]() {
                 const std::pair<int, const wchar_t*> kDemoSteps[] = {
                     {12, L"正在检查系统环境并准备无损升级…"},
-                    {28, L"正在释放 iOS 26 液态玻璃渲染核心…"},
+                    {28, L"正在解压程序坞与渲染组件…"},
                     {48, L"正在部署贴顶灵动岛与 Finder 增强套件…"},
                     {68, L"正在部署 44 款 4K 动态壁纸与双生态镜像引擎…"},
                     {86, L"正在校验核心文件版本号与完整性…"},
@@ -544,6 +627,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(m_progressMu);
                     m_outcome = std::move(out);
+                    m_resultReady = true;
                 }
                 PostMessageW(notifyHwnd, kMsgInstallDone, 0, 0);
             });
@@ -552,37 +636,156 @@ private:
 
         m_worker = std::thread([this, req, notifyHwnd]() {
             InstallOutcome out;
-            if (m_cfg.onExecuteInstall) {
-                out = m_cfg.onExecuteInstall(req, [this, notifyHwnd](int pct, const std::wstring& stage) {
-                    {
-                        std::lock_guard<std::mutex> lk(m_progressMu);
-                        m_pendingPct = std::clamp(pct, 0, 100);
-                        m_pendingStage = stage;
-                    }
-                    PostMessageW(notifyHwnd, kMsgInstallProgress, 0, 0);
-                });
+            try {
+                if (m_cfg.onExecuteInstall) {
+                    out = m_cfg.onExecuteInstall(req, [this, notifyHwnd](int pct, const std::wstring& stage) {
+                        {
+                            std::lock_guard<std::mutex> lk(m_progressMu);
+                            m_pendingPct = std::clamp(pct, 0, 100);
+                            m_pendingStage = stage;
+                        }
+                        PostMessageW(notifyHwnd, kMsgInstallProgress, 0, 0);
+                    });
+                }
+            } catch (...) {
+                out.ok = false;
+                if (out.errorMessage.empty()) {
+                    out.errorMessage = L"安装过程遇到意外异常，请确认目标目录权限与磁盘空间后重试。";
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(m_progressMu);
                 m_outcome = std::move(out);
+                m_resultReady = true;
             }
             PostMessageW(notifyHwnd, kMsgInstallDone, 0, 0);
         });
+        } catch (...) {
+            m_outcome={};
+            m_outcome.errorMessage=L"无法创建安装工作线程，未开始安装。";
+            m_stage=UiStage::Failed;
+            m_exitCode=1;
+        }
+    }
+
+    // Installation warnings belong to the file/registration transaction.
+    // A launch failure can be retried separately without rewriting its result.
+    void StartLaunch(bool automatic) {
+        if (m_stage!=UiStage::Completed || m_launchInFlight || m_cfg.previewMode ||
+            m_outcome.launchRequested || m_outcome.launchUnconfirmed || !m_outcome.ok) return;
+        m_outcome.autoLaunchPending=false;
+        if (!m_cfg.onLaunchApp || m_outcome.targetExe.empty()) {
+            m_outcome.launchIssue=L"启动入口不可用，未提交启动请求。请核对安装目录。";
+            InvalidateRect(m_hwnd,nullptr,FALSE);
+            return;
+        }
+        m_launchInFlight=true;
+        m_launchManual=!automatic;
+        m_downHit=HitId::None;
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+        try {
+            // Installation has published its terminal result. Reap that
+            // worker before using the slot, with no progress lock held.
+            JoinWorker();
+            const HWND target=m_hwnd;
+            m_worker=std::thread([this,target,automatic,out=m_outcome]() mutable {
+                try {
+                    out.launchIssue.clear();
+                    if (m_cfg.onLaunchApp(out,automatic)) out.launchRequested=true;
+                    if (!out.launchRequested && out.launchIssue.empty())
+                        out.launchIssue=L"未能发出启动请求。请核对权限和安装目录。";
+                } catch (...) {
+                    // Unknown submission: never permit another launch from this page.
+                    out.launchUnconfirmed=true;
+                    out.launchIssue=L"未能核实启动请求。请先核对已运行的程序，勿重复启动。";
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m_progressMu);
+                    m_launchReply=std::move(out);
+                    m_launchReplyReady=true;
+                }
+                PostMessageW(target,kMsgLaunchDone,0,0);
+            });
+        } catch (...) {
+            m_launchInFlight=false;
+            m_outcome.launchIssue=L"未能创建启动任务，未提交启动请求。可稍后重试。";
+        }
+    }
+
+    bool ConsumeLaunchResult() {
+        if (!m_launchInFlight) return false;
+        {
+            std::lock_guard<std::mutex> lk(m_progressMu);
+            if (!m_launchReplyReady) return false;
+            m_launchReplyReady=false;
+            m_outcome.launchRequested=m_launchReply.launchRequested;
+            m_outcome.launchUnconfirmed=m_launchReply.launchUnconfirmed;
+            m_outcome.launchIssue=std::move(m_launchReply.launchIssue);
+        }
+        m_launchInFlight=false;
+        m_downHit=HitId::None;
+        if (m_launchManual && m_outcome.launchRequested && !m_outcome.launchUnconfirmed) {
+            DestroyWindow(m_hwnd);
+            return true;
+        }
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+        return false;
+    }
+
+    void LaunchIfReady() {
+        if (m_stage==UiStage::Completed && m_outcome.autoLaunchPending && !m_cfg.previewMode)
+            StartLaunch(true);
+    }
+
+    // Completion messages are hints only. Poll the published result from the
+    // existing animation timer too, in case the message queue was full.
+    void ConsumeInstallResult() {
+        if (m_stage!=UiStage::Installing || m_finishPending) return;
+        {
+            std::lock_guard<std::mutex> lk(m_progressMu);
+            if (!m_resultReady) return;
+            m_resultReady=false;
+            if (m_outcome.ok) {
+                m_targetPct = 100.0f;
+                m_stageText = L"部署与版本验收完成，即将就绪…";
+                m_finishPending = m_haveTimer;
+                m_finishDelay = 0.0f;
+                if (!m_haveTimer) {
+                    m_stage=UiStage::Completed;
+                    m_doneAnim=1.0f;
+                    m_downHit=HitId::None;
+                    m_exitCode=0;
+                }
+            } else {
+                m_stage = UiStage::Failed;
+                m_exitCode = 1;
+                m_downHit=HitId::None;
+            }
+        }
+        LaunchIfReady();
+        InvalidateRect(m_hwnd,nullptr,FALSE);
     }
 
     void OnTick() {
+        if (ConsumeLaunchResult()) return;
+        ConsumeInstallResult();
         const ULONGLONG now = GetTickCount64();
+        const bool hintDue=m_stage==UiStage::Ready && m_spaceCheckAt && now>=m_spaceCheckAt;
+        if (hintDue) RefreshSpaceHint();
+        if (m_stage!=UiStage::Installing && (IsIconic(m_hwnd) || (m_reduceMotion && !hintDue))) return;
         const float dt = ClampF(static_cast<float>(now - m_lastFrameTick) / 1000.0f, 0.004f, 0.05f);
         m_lastFrameTick = now;
-        m_timeSec = static_cast<float>(now - m_startTick) / 1000.0f;
+        m_timeSec = m_reduceMotion ? 0.f : static_cast<float>(now - m_startTick) / 1000.0f;
 
         // 弹簧平滑展开/收起自定义抽屉高度
         const float targetAnim = m_customExpanded ? 1.0f : 0.0f;
-        m_customAnim += (targetAnim - m_customAnim) * std::min(1.0f, dt * 13.0f);
-        if (std::fabs(m_customAnim - targetAnim) < 0.004f) m_customAnim = targetAnim;
-        m_curWinH = LerpF(kCompactH, kExpandedH, SmoothStep(m_customAnim));
-        SyncWindowHeightToTarget();
-        LayoutEditControl();
+        if (m_customAnim!=targetAnim) {
+            m_customAnim += (targetAnim - m_customAnim) * std::min(1.0f, dt * 13.0f);
+            if (std::fabs(m_customAnim - targetAnim) < 0.004f) m_customAnim = targetAnim;
+            m_curWinH = LerpF(kCompactH, kExpandedH, SmoothStep(m_customAnim));
+            SyncWindowHeightToTarget();
+            LayoutEditControl();
+        }
 
         if (m_agreeShake > 0.0f) {
             m_agreeShake = std::max(0.0f, m_agreeShake - dt * 2.8f);
@@ -606,15 +809,20 @@ private:
                 m_finishDelay += dt;
                 if (m_finishDelay >= 0.34f) {
                     m_finishPending = false;
-                    m_doneAnim = 0.0f;
-                    m_stage = m_outcome.ok ? UiStage::Completed : UiStage::Failed;
-                    m_exitCode = m_outcome.ok ? 0 : 1;
-                    // 若在安装前勾选了“完成后立即启动”，我们在完成页仍优雅呈现仪式感卡片，由用户一键「立即体验」或点击关闭；
-                    // 这样既符合腾讯微信/QQ安装包的“安装完成 -> 立即体验”高端体验，又绝不会窗口突然消失！
+                    m_doneAnim = m_reduceMotion ? 1.f : 0.0f;
+                    bool okNow = false;
+                    {
+                        std::lock_guard<std::mutex> lk(m_progressMu);
+                        okNow = m_outcome.ok;
+                    }
+                    m_stage = okNow ? UiStage::Completed : UiStage::Failed;
+                    m_exitCode = okNow ? 0 : 1;
+                    LaunchIfReady();
+                    m_downHit=HitId::None;
                 }
             }
         } else if (m_stage == UiStage::Completed) {
-            m_doneAnim = std::min(1.0f, m_doneAnim + dt * 2.2f);
+            m_doneAnim = m_reduceMotion ? 1.f : std::min(1.0f, m_doneAnim + dt * 2.2f);
         }
 
         InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -762,7 +970,7 @@ private:
             const bool sameVer = (m_cfg.previousVersion == m_cfg.version);
             const std::wstring upgBadge = sameVer
                                               ? (L"已安装 v" + m_cfg.previousVersion + L" · 覆盖修复安装")
-                                              : (L"已检测到 v" + m_cfg.previousVersion + L" · 无损平滑升级");
+                                              : (L"已检测到 v" + m_cfg.previousVersion + L" · 安装前核对版本");
             const D2D1_RECT_F upgRc = D2D1::RectF(164.0f, 16.0f, 368.0f, 35.0f);
             DrawGlassPill(upgRc, 9.5f, Rgba(16, 185, 129, 0.20f), Rgba(6, 182, 212, 0.14f),
                           Rgba(110, 231, 183, 0.46f), Rgba(34, 211, 238, 0.26f), 1.0f);
@@ -895,12 +1103,12 @@ private:
         // 主标题 & 副标题
         DrawTextCenter(L"MacDock", m_fmtHeroTitle, D2D1::RectF(40.0f, 192.0f, W - 40.0f, 234.0f),
                        Rgba(248, 251, 255, 0.99f));
-        const std::wstring sub = L"一眼，恍若原生 Mac · 原生 C++20 空间液态玻璃桌面体验套件";
+        const std::wstring sub = L"内部测试候选（未签名），请勿覆盖日用版";
         DrawTextCenter(sub, m_fmtHeroSub, D2D1::RectF(40.0f, 236.0f, W - 40.0f, 258.0f),
                        Rgba(186, 204, 232, 0.92f));
 
         // 3 枚极简微玻璃亮点胶囊
-        const wchar_t* chips[3] = {L"240Hz 液态玻璃", L"0% 静止 CPU 占用", L"100% 无损保留配置"};
+        const wchar_t* chips[3] = {L"液态玻璃外观", L"空闲时降频", L"保留已有配置"};
         const float chipW = 148.0f;
         const float chipGap = 12.0f;
         const float startX = cx - (chipW * 3.0f + chipGap * 2.0f) * 0.5f;
@@ -917,7 +1125,7 @@ private:
         if (!m_cfg.previousVersion.empty()) {
             primaryLabel = (m_cfg.previousVersion == m_cfg.version)
                                ? (L"覆盖安装 / 修复 v" + m_cfg.version)
-                               : (L"立即升级至 v" + m_cfg.version);
+                               : (L"安装 v" + m_cfg.version);
         }
         const D2D1_RECT_F btnRc = D2D1::RectF(cx - 134.0f, 324.0f, cx + 134.0f, 376.0f);
         DrawPrimaryLiquidButton(HitId::BtnPrimary, btnRc, primaryLabel, m_agreed, false);
@@ -976,8 +1184,8 @@ private:
 
             // 底部 3 枚简洁开关
             if (m_customAnim > 0.7f) {
-                DrawCheckbox(HitId::ChkAutoStart, 48.0f, 559.0f, m_autoStart, L"开机零延迟自动启动");
-                DrawCheckbox(HitId::ChkShortcuts, 248.0f, 559.0f, m_createShortcuts, L"创建桌面与开始菜单快捷方式");
+                DrawCheckbox(HitId::ChkAutoStart, 48.0f, 559.0f, m_autoStart, m_existingInstall && !m_autoEdited ? L"沿用开机设置" : L"开机自动启动");
+                DrawCheckbox(HitId::ChkShortcuts, 248.0f, 559.0f, m_createShortcuts, m_existingInstall && !m_shortcutsEdited ? L"保留原快捷方式" : L"创建桌面及菜单快捷方式");
                 DrawCheckbox(HitId::ChkLaunchAfter, 486.0f, 559.0f, m_launchAfter, L"安装后自动启动");
             }
         }
@@ -1108,9 +1316,9 @@ private:
             m_rt->DrawLine(b, D2D1::Point2F(LerpF(b.x, c.x, p2), LerpF(b.y, c.y, p2)), m_brush.Get(), 3.6f);
         }
 
-        const std::wstring doneTitle = m_cfg.previousVersion.empty()
+        const std::wstring doneTitle = !m_outcome.replacing
                                            ? (L"MacDock v" + m_cfg.version + L" 安装完成")
-                                           : (L"已平滑升级至 MacDock v" + m_cfg.version);
+                                           : (L"已更新至 MacDock v" + m_cfg.version);
         DrawTextCenter(doneTitle, m_fmtSlideTitle, D2D1::RectF(40.0f, 190.0f, W - 40.0f, 224.0f),
                        Rgba(248, 251, 255, 0.98f));
 
@@ -1121,10 +1329,15 @@ private:
         DrawTextCenter(L"安装目录：" + m_outcome.finalInstallDir, m_fmtSmall,
                        D2D1::RectF(infoCard.left + 20.0f, infoCard.top + 14.0f, infoCard.right - 20.0f, infoCard.top + 38.0f),
                        Rgba(214, 230, 252, 0.92f));
-        const std::wstring note =
-            m_cfg.previewMode
-                ? L"✨ 预览模式演示完毕（未改动本机文件）· 正式运行将无损保留所有个人配置与固定栏"
-                : L"✨ 个人配置与 Dock 排序已自动无损保留 · 可随时通过桌面或开始菜单启动";
+        const std::wstring note = m_cfg.previewMode ? L"预览结束，未改动本机文件。"
+            : m_launchInFlight ? L"正在等待 Windows 响应启动请求，请勿重复启动。"
+            : m_outcome.launchUnconfirmed ? L"启动结果待核实，勿重复启动。点击查看详情。"
+            : !m_outcome.launchIssue.empty() ? L"未启动，请点击查看原因；核实后可重试。"
+            : !m_outcome.warningMessage.empty() ? L"部分项目需要核对，点击这里查看详情。"
+            : m_outcome.launchRequested ? L"已发出启动请求，请等待客户端显示。"
+                                        : L"文件已安装，可从安装目录运行 MacDock.exe。";
+        if(!m_outcome.warningMessage.empty() || !m_outcome.launchIssue.empty())
+            m_hits.push_back({HitId::BtnInstallDetails,infoCard});
         DrawTextCenter(note, m_fmtSmall,
                        D2D1::RectF(infoCard.left + 20.0f, infoCard.top + 44.0f, infoCard.right - 20.0f, infoCard.top + 70.0f),
                        Rgba(167, 243, 208, 0.88f));
@@ -1132,11 +1345,11 @@ private:
         // 立即体验主按钮 + 完成退出
         const D2D1_RECT_F launchRc = D2D1::RectF(cx - 134.0f, 348.0f, cx + 134.0f, 400.0f);
         DrawPrimaryLiquidButton(HitId::BtnFinishLaunch, launchRc,
-                                m_cfg.previewMode ? L"结束预览" : L"立即体验 MacDock", true, true);
+                                m_cfg.previewMode ? L"结束预览" : m_launchInFlight ? L"正在等待系统响应" : (m_outcome.launchRequested || m_outcome.launchUnconfirmed) ? L"完成" : L"立即体验 MacDock", true, true);
 
         const D2D1_RECT_F closeRc = D2D1::RectF(cx - 104.0f, 412.0f, cx + 104.0f, 438.0f);
         const bool chov = (m_hoverHit == HitId::BtnFinishClose);
-        DrawTextCenter(L"暂不启动，关闭窗口", m_fmtSmallCenter, closeRc,
+        DrawTextCenter(m_launchInFlight ? L"等待系统响应后可关闭" : (m_outcome.launchRequested || m_outcome.launchUnconfirmed) ? L"关闭窗口" : L"暂不启动，关闭窗口", m_fmtSmallCenter, closeRc,
                        Rgba(178, 198, 228, chov ? 0.98f : 0.78f));
         m_hits.push_back({HitId::BtnFinishClose, closeRc});
         (void)H;
@@ -1152,7 +1365,7 @@ private:
         DrawTextCenter(L"!", m_fmtHeroTitle, D2D1::RectF(cx - 42.0f, 86.0f, cx + 42.0f, 170.0f),
                        Rgba(255, 241, 242, 0.98f));
 
-        DrawTextCenter(L"安装未能完成", m_fmtSlideTitle, D2D1::RectF(40.0f, 188.0f, W - 40.0f, 222.0f),
+        DrawTextCenter(m_outcome.helperPending ? L"正在等待安装助手" : L"安装未能完成", m_fmtSlideTitle, D2D1::RectF(40.0f, 188.0f, W - 40.0f, 222.0f),
                        Rgba(254, 226, 226, 0.98f));
 
         const D2D1_RECT_F errCard = D2D1::RectF(68.0f, 236.0f, W - 68.0f, 330.0f);
@@ -1160,12 +1373,17 @@ private:
                       Rgba(252, 165, 165, 0.40f), Rgba(239, 68, 68, 0.18f), 1.0f);
         const std::wstring errMsg =
             m_outcome.errorMessage.empty()
-                ? L"请确认磁盘空间充足、已关闭安全软件误拦截，或更换其他安装目录后重试。"
+                ? L"请检查磁盘空间和安装目录的写入权限。"
                 : m_outcome.errorMessage;
         DrawTextCenter(errMsg, m_fmtBody,
                        D2D1::RectF(errCard.left + 20.0f, errCard.top + 12.0f, errCard.right - 20.0f, errCard.bottom - 12.0f),
                        Rgba(254, 226, 226, 0.92f));
 
+        if(!m_outcome.errorMessage.empty()) m_hits.push_back({HitId::BtnInstallDetails,errCard});
+        if(m_outcome.helperPending) {
+            DrawPrimaryLiquidButton(HitId::BtnFinishClose,D2D1::RectF(cx-106,358,cx+106,404),L"关闭此窗口",true,false);
+            return;
+        }
         const D2D1_RECT_F retryRc = D2D1::RectF(cx - 166.0f, 358.0f, cx - 10.0f, 404.0f);
         DrawPrimaryLiquidButton(HitId::BtnRetry, retryRc, L"重试安装", true, false);
 
@@ -1235,7 +1453,25 @@ private:
     }
 
     void HandleClick(HitId id) {
+        if (m_launchInFlight && id!=HitId::BtnMin) {
+            ConsumeLaunchResult();
+            return;
+        }
+        if (m_stage==UiStage::Installing && id!=HitId::BtnMin &&
+            !(id>=HitId::SlideDot0 && id<=HitId::SlideDot3)) return;
+        if(m_stage==UiStage::Failed && m_outcome.helperPending && id!=HitId::BtnMin &&
+           id!=HitId::BtnClose && id!=HitId::BtnFinishClose && id!=HitId::BtnInstallDetails) return;
         switch (id) {
+            case HitId::BtnInstallDetails:
+                if (m_stage==UiStage::Failed || m_stage==UiStage::Completed) {
+                    auto text=m_stage==UiStage::Failed ? m_outcome.errorMessage : m_outcome.warningMessage;
+                    if (m_stage==UiStage::Completed && !m_outcome.launchIssue.empty()) {
+                        if (!text.empty()) text+=L"\n";
+                        text+=m_outcome.launchIssue;
+                    }
+                    if (!text.empty()) MessageBoxW(m_hwnd,text.c_str(),L"安装详情",MB_OK|MB_ICONINFORMATION);
+                }
+                break;
             case HitId::BtnMin:
                 ShowWindow(m_hwnd, SW_MINIMIZE);
                 break;
@@ -1258,8 +1494,7 @@ private:
                 LayoutEditControl();
                 break;
             case HitId::BtnToggleCustom:
-                m_customExpanded = !m_customExpanded;
-                m_targetWinH = m_customExpanded ? kExpandedH : kCompactH;
+                SetDrawer(!m_customExpanded);
                 if (m_customExpanded && m_hEditPath) {
                     SetWindowTextW(m_hEditPath, m_installDir.c_str());
                 }
@@ -1280,9 +1515,11 @@ private:
                 break;
             }
             case HitId::ChkAutoStart:
+                m_autoEdited=true;
                 m_autoStart = !m_autoStart;
                 break;
             case HitId::ChkShortcuts:
+                m_shortcutsEdited=true;
                 m_createShortcuts = !m_createShortcuts;
                 break;
             case HitId::ChkLaunchAfter:
@@ -1294,14 +1531,15 @@ private:
                 break;
             case HitId::BtnBackToReady:
                 m_stage = UiStage::Ready;
-                m_customExpanded = true;
-                m_targetWinH = kExpandedH;
+                SetDrawer(true);
                 break;
             case HitId::BtnFinishLaunch:
-                if (!m_cfg.previewMode && m_cfg.onLaunchApp && !m_outcome.targetExe.empty()) {
-                    m_cfg.onLaunchApp(m_outcome.targetExe, m_outcome.finalInstallDir);
+                if(m_stage!=UiStage::Completed || m_launchInFlight) return;
+                if (m_cfg.previewMode || m_outcome.launchRequested || m_outcome.launchUnconfirmed) {
+                    DestroyWindow(m_hwnd);
+                    return;
                 }
-                DestroyWindow(m_hwnd);
+                StartLaunch(false);
                 break;
             case HitId::SlideDot0:
             case HitId::SlideDot1:
@@ -1368,10 +1606,13 @@ private:
 
             case WM_COMMAND:
                 if (LOWORD(wParam) == kIdPathEdit && HIWORD(wParam) == EN_CHANGE && m_hEditPath) {
-                    wchar_t buf[MAX_PATH * 2]{};
-                    GetWindowTextW(m_hEditPath, buf, ARRAYSIZE(buf));
-                    m_installDir = buf;
-                    RefreshSpaceHint();
+                    m_installDir=ReadEditPath();
+                    // Coalesce typing. The actual install revalidates synchronously
+                    // regardless of this advisory disk-space hint.
+                    m_pathWarning.clear();
+                    m_spaceInvalid=false;
+                    if (m_haveTimer) m_spaceCheckAt=GetTickCount64()+200;
+                    else RefreshSpaceHint();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -1418,13 +1659,18 @@ private:
                 return 0;
             }
 
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                m_downHit=HitId::None;
+                return DefWindowProcW(hwnd,msg,wParam,lParam);
             case WM_LBUTTONUP: {
-                if (GetCapture() == hwnd) ReleaseCapture();
+                const bool captured=GetCapture()==hwnd;
+                const HitId down=captured?m_downHit:HitId::None;
+                m_downHit=HitId::None;
+                if (captured) ReleaseCapture();
                 const float x = static_cast<float>(GET_X_LPARAM(lParam)) / m_scale;
                 const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / m_scale;
                 const HitId hit = HitTestDip(x, y);
-                const HitId down = m_downHit;
-                m_downHit = HitId::None;
                 if (hit != HitId::None && hit == down) {
                     HandleClick(hit);
                 } else {
@@ -1435,6 +1681,7 @@ private:
 
             case WM_KEYDOWN:
                 if (wParam == VK_ESCAPE) {
+                    if (m_launchInFlight) { ConsumeLaunchResult(); return 0; }
                     if (m_stage == UiStage::LicenseModal) {
                         m_stage = UiStage::Ready;
                         LayoutEditControl();
@@ -1453,41 +1700,48 @@ private:
                 }
                 break;
 
-            case WM_DPICHANGED: {
-                m_dpi = HIWORD(wParam);
-                m_scale = static_cast<float>(m_dpi) / 96.0f;
-                const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                             DipToPx(kWinW), DipToPx(m_curWinH), SWP_NOZORDER | SWP_NOACTIVATE);
-                DiscardRenderTarget();
-                CreateOrUpdateEditControl();
+            case WM_DPICHANGED:
+                m_dpi=HIWORD(wParam);
+                Refit(reinterpret_cast<const RECT*>(lParam));
                 return 0;
-            }
+            case WM_DISPLAYCHANGE:
+            case WM_EXITSIZEMOVE:
+                Refit();
+                return 0;
+            case WM_SIZE:
+                if (wParam==SIZE_MINIMIZED) m_minimized=true;
+                else if (m_minimized) { m_minimized=false; Refit(); }
+                break;
+            case WM_SETTINGCHANGE:
+                if (wParam==SPI_SETWORKAREA) Refit();
+                if (wParam==SPI_SETCLIENTAREAANIMATION) {
+                    UpdateMotionPreference();
+                    if (m_haveTimer) m_haveTimer=SetTimer(m_hwnd,kTimerAnim,m_reduceMotion?80:32,nullptr)!=0;
+                    SetDrawer(m_customExpanded);
+                }
+                break;
 
             case kMsgInstallProgress: {
+                if (m_stage!=UiStage::Installing || m_finishPending) return 0;
                 std::lock_guard<std::mutex> lk(m_progressMu);
                 m_targetPct = std::max(m_targetPct, static_cast<float>(m_pendingPct));
                 if (!m_pendingStage.empty()) m_stageText = m_pendingStage;
                 return 0;
             }
 
-            case kMsgInstallDone: {
-                std::lock_guard<std::mutex> lk(m_progressMu);
-                m_workerDone = true;
-                if (m_outcome.ok) {
-                    m_targetPct = 100.0f;
-                    m_stageText = L"部署与版本验收完成，即将就绪…";
-                    m_finishPending = true;
-                    m_finishDelay = 0.0f;
-                } else {
-                    m_stage = UiStage::Failed;
-                    m_exitCode = 1;
-                }
+            case kMsgInstallDone:
+                ConsumeInstallResult();
                 return 0;
-            }
+            case kMsgLaunchDone:
+                ConsumeLaunchResult();
+                return 0;
 
             case WM_CLOSE:
-                if (m_stage == UiStage::Installing) return 0;
+                if (m_launchInFlight) { ConsumeLaunchResult(); return 0; }
+                if (m_stage == UiStage::Installing) {
+                    ConsumeInstallResult();
+                    return 0;
+                }
                 DestroyWindow(hwnd);
                 return 0;
 
@@ -1508,7 +1762,7 @@ private:
     HBRUSH m_hEditBgBrush = nullptr;
     UINT m_dpi = 96;
     float m_scale = 1.0f;
-    int m_exitCode = 0;
+    int m_exitCode = ERROR_CANCELLED;
 
     ComPtr<ID2D1Factory> m_d2dFactory;
     ComPtr<IDWriteFactory> m_dwriteFactory;
@@ -1540,15 +1794,16 @@ private:
     std::wstring m_spaceText;
     std::wstring m_pathWarning;
     bool m_spaceInvalid = false;
+    ULONGLONG m_spaceCheckAt=0;
     bool m_agreed = true;
     bool m_customExpanded = false;
     bool m_autoStart = true;
     bool m_createShortcuts = true;
-    bool m_launchAfter = true;
+    bool m_launchAfter = false;
+    bool m_existingInstall=false, m_autoEdited=false, m_shortcutsEdited=false, m_launchInFlight=false;
 
     float m_customAnim = 0.0f;
     float m_curWinH = kCompactH;
-    float m_targetWinH = kCompactH;
     float m_agreeShake = 0.0f;
     float m_timeSec = 0.0f;
     ULONGLONG m_startTick = 0;
@@ -1561,7 +1816,12 @@ private:
     float m_targetPct = 0.0f;
     float m_finishDelay = 0.0f;
     float m_doneAnim = 0.0f;
-    bool m_workerDone = false;
+    bool m_resultReady = false; // protected by m_progressMu
+    bool m_haveTimer = false;
+    bool m_reduceMotion = false;
+    bool m_minimized = false;
+    RECT m_work{};
+    POINT m_origin{};
     bool m_finishPending = false;
     std::wstring m_stageText;
 
@@ -1574,6 +1834,9 @@ private:
     int m_pendingPct = 0;
     std::wstring m_pendingStage;
     InstallOutcome m_outcome;
+    InstallOutcome m_launchReply;   // worker -> UI, published under m_progressMu
+    bool m_launchReplyReady=false;
+    bool m_launchManual=false;
     std::thread m_worker;
     std::atomic<bool> m_closing{false};
 };
@@ -1581,17 +1844,24 @@ private:
 // ============================================================================
 // 统一美学卸载向导卡片（告别原生丑陋 MessageBox，与主安装器共享黑曜石液态玻璃体系）
 // ============================================================================
+struct UninstallOutcome {
+    bool ok = true;
+    std::wstring warningMessage;
+};
+
 class FlagshipUninstallerWindow {
 public:
-    static constexpr float kW = 520.0f;
-    static constexpr float kH = 326.0f;
+    static constexpr float kW = 540.0f;
+    static constexpr float kH = 368.0f;
 
     FlagshipUninstallerWindow(HINSTANCE hInst, int iconResId, int pngResId, std::wstring version,
-                              std::function<void()> onUninstall)
+                              std::wstring cacheSizeLabel,
+                              std::function<UninstallOutcome(bool cleanCache)> onUninstall)
         : m_hInst(hInst),
           m_iconResId(iconResId),
           m_pngResId(pngResId),
           m_version(std::move(version)),
+          m_cacheSizeLabel(std::move(cacheSizeLabel)),
           m_onUninstall(std::move(onUninstall)) {
         m_dpi = QuerySystemDpiSafe();
         m_scale = static_cast<float>(m_dpi) / 96.0f;
@@ -1617,6 +1887,7 @@ public:
         };
         mk(20.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtTitle);
         mk(12.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtBody);
+        mk(12.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, m_fmtCheck);
         mk(14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, m_fmtBtn);
         if (m_fmtBody) m_fmtBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
@@ -1629,10 +1900,10 @@ public:
         wc.lpszClassName = L"MacDockFlagshipUninstallWindow";
         RegisterClassExW(&wc);
 
-        const int pw = static_cast<int>(kW * m_scale + 0.5f);
-        const int ph = static_cast<int>(kH * m_scale + 0.5f);
-        const int x = (GetSystemMetrics(SM_CXSCREEN) - pw) / 2;
-        const int y = (GetSystemMetrics(SM_CYSCREEN) - ph) / 2;
+        const auto work=setup_view::Work(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY));
+        m_scale=setup_view::Fit(work,m_dpi,kW,kH);
+        const auto box=setup_view::Center(work,m_scale,kW,kH);
+        const int x=box.left,y=box.top,pw=box.right-x,ph=box.bottom-y;
 
         m_hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"卸载 MacDock",
                                  WS_POPUP | WS_SYSMENU, x, y, pw, ph, nullptr, nullptr, m_hInst, this);
@@ -1648,26 +1919,67 @@ public:
             DispatchMessageW(&msg);
         }
         if (m_worker.joinable()) m_worker.join();
-        return 0;
+        return upgrade_guard::CompletionCode(m_phase!=Phase::Confirm,m_phase==Phase::Done,
+                                             m_outcome.ok,!m_outcome.warningMessage.empty());
     }
 
 private:
     enum class Phase { Confirm, Removing, Done };
-    enum class Btn { None, Close, Confirm, Cancel, DoneOk };
+    enum class Btn { None, Close, ChkCleanCache, Confirm, Cancel, DoneOk, Details };
+
+    Btn ButtonAt(LPARAM point) const {
+        if (m_phase==Phase::Removing) return Btn::None;
+        const float x=static_cast<float>(GET_X_LPARAM(point))/m_scale;
+        const float y=static_cast<float>(GET_Y_LPARAM(point))/m_scale;
+        for (const auto& b:m_btns) {
+            const bool done=(b.first==Btn::DoneOk || b.first==Btn::Details);
+            if (done==(m_phase==Phase::Done) && PtInRectF(b.second,x,y)) return b.first;
+        }
+        return Btn::None;
+    }
+
+    void Refit(const RECT* suggested=nullptr) {
+        RECT rc{};
+        if (suggested) rc=*suggested;
+        else if (!GetWindowRect(m_hwnd,&rc)) return;
+        const auto work=setup_view::Work(MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST));
+        m_scale=setup_view::Fit(work,m_dpi,kW,kH);
+        const auto box=setup_view::Place(work,m_scale,kW,kH,rc.left,rc.top);
+        m_pressed=m_hover=Btn::None;
+        m_btns.clear();
+        m_iconBmp.Reset();
+        m_br.Reset();
+        m_rt.Reset();
+        SetWindowPos(m_hwnd,nullptr,box.left,box.top,box.right-box.left,box.bottom-box.top,
+                     SWP_NOZORDER|SWP_NOACTIVATE);
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+    }
+
+    void ConsumeRemovalResult() {
+        if (m_phase!=Phase::Removing) return;
+        {
+            std::lock_guard<std::mutex> lk(m_outcomeMutex);
+            if (!m_resultReady) return;
+            m_resultReady=false;
+            m_phase=Phase::Done;
+        }
+        KillTimer(m_hwnd,kTimerRemoval);
+        InvalidateRect(m_hwnd,nullptr,FALSE);
+    }
 
     void EnsureRt() {
         if (m_rt) return;
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
             D2D1_RENDER_TARGET_TYPE_DEFAULT,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            static_cast<float>(m_dpi), static_cast<float>(m_dpi),
+            96.0f * m_scale, 96.0f * m_scale,
             D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
         if (FAILED(m_d2d->CreateDCRenderTarget(&props, m_rt.ReleaseAndGetAddressOf()))) {
             props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
             m_d2d->CreateDCRenderTarget(&props, m_rt.ReleaseAndGetAddressOf());
         }
         if (m_rt) {
-            m_rt->SetDpi(static_cast<float>(m_dpi), static_cast<float>(m_dpi));
+            m_rt->SetDpi(96.0f * m_scale, 96.0f * m_scale);
             m_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             m_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             m_rt->CreateSolidColorBrush(Rgba(255, 255, 255, 1.0f), m_br.ReleaseAndGetAddressOf());
@@ -1732,40 +2044,82 @@ private:
         // 图标
         const float cx = kW * 0.5f;
         if (m_iconBmp) {
-            m_rt->DrawBitmap(m_iconBmp.Get(), D2D1::RectF(cx - 32.0f, 34.0f, cx + 32.0f, 98.0f), 1.0f,
+            m_rt->DrawBitmap(m_iconBmp.Get(), D2D1::RectF(cx - 32.0f, 30.0f, cx + 32.0f, 94.0f), 1.0f,
                              D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
 
         if (m_phase == Phase::Confirm) {
             DrawTxt(L"确定要卸载 MacDock v" + m_version + L" 吗？", m_fmtTitle,
-                    D2D1::RectF(32.0f, 114.0f, kW - 32.0f, 148.0f), Rgba(248, 251, 255, 0.98f));
-            DrawTxt(L"卸载后将自动恢复 Windows 原生主副屏任务栏与桌面图标。\n您的个人配置仍安全保留在 %APPDATA%\\MacDock，日后重装可无损衔接。",
-                    m_fmtBody, D2D1::RectF(42.0f, 156.0f, kW - 42.0f, 212.0f), Rgba(182, 200, 226, 0.88f));
+                    D2D1::RectF(32.0f, 108.0f, kW - 32.0f, 142.0f), Rgba(248, 251, 255, 0.98f));
+            DrawTxt(L"只移除已登记的当前版本；其他安装共用的设置会保留。\n个人配置、备份、壁纸原图和剪贴板历史不会清除。",
+                    m_fmtBody, D2D1::RectF(36.0f, 148.0f, kW - 36.0f, 204.0f), Rgba(182, 200, 226, 0.88f));
 
-            const D2D1_RECT_F yesRc = D2D1::RectF(cx - 142.0f, 244.0f, cx - 10.0f, 286.0f);
+            // 只清理可识别、可再生成的文件，不扫描或删除整个本地目录。
+            const D2D1_RECT_F chkRow = D2D1::RectF(52.0f, 214.0f, kW - 52.0f, 250.0f);
+            FillRounded(chkRow, 10.0f,
+                        m_hover == Btn::ChkCleanCache ? Rgba(255, 255, 255, 0.10f) : Rgba(255, 255, 255, 0.05f),
+                        m_cleanCache ? Rgba(56, 189, 248, 0.55f) : Rgba(255, 255, 255, 0.16f));
+            const D2D1_RECT_F boxRc = D2D1::RectF(chkRow.left + 12.0f, chkRow.top + 10.0f,
+                                                  chkRow.left + 28.0f, chkRow.top + 26.0f);
+            FillRounded(boxRc, 4.5f,
+                        m_cleanCache ? Rgba(14, 165, 233, 0.96f) : Rgba(255, 255, 255, 0.06f),
+                        m_cleanCache ? Rgba(186, 230, 253, 0.85f) : Rgba(255, 255, 255, 0.36f));
+            if (m_cleanCache) {
+                m_br->SetColor(Rgba(255, 255, 255, 1.0f));
+                m_rt->DrawLine(D2D1::Point2F(boxRc.left + 3.5f, boxRc.top + 8.5f),
+                               D2D1::Point2F(boxRc.left + 6.8f, boxRc.top + 12.0f), m_br.Get(), 2.0f);
+                m_rt->DrawLine(D2D1::Point2F(boxRc.left + 6.8f, boxRc.top + 12.0f),
+                               D2D1::Point2F(boxRc.left + 12.8f, boxRc.top + 4.5f), m_br.Get(), 2.0f);
+            }
+            const std::wstring chkLabel =
+                L"同时清理可重建缓存（壁纸缩略图 / 图标 / 日志" +
+                (m_cacheSizeLabel.empty() ? L"" : (L"，" + m_cacheSizeLabel)) + L"）";
+            DrawTxt(chkLabel, m_fmtCheck,
+                    D2D1::RectF(boxRc.right + 10.0f, chkRow.top, chkRow.right - 10.0f, chkRow.bottom),
+                    Rgba(226, 238, 255, 0.92f));
+            m_btns.push_back({Btn::ChkCleanCache, chkRow});
+
+            const D2D1_RECT_F yesRc = D2D1::RectF(cx - 142.0f, 278.0f, cx - 10.0f, 320.0f);
             FillRounded(yesRc, 21.0f,
                         m_hover == Btn::Confirm ? Rgba(239, 68, 68, 0.96f) : Rgba(220, 38, 38, 0.86f),
                         Rgba(254, 202, 202, 0.52f));
             DrawTxt(L"确认卸载", m_fmtBtn, yesRc, Rgba(255, 255, 255, 0.98f));
             m_btns.push_back({Btn::Confirm, yesRc});
 
-            const D2D1_RECT_F noRc = D2D1::RectF(cx + 10.0f, 244.0f, cx + 142.0f, 286.0f);
+            const D2D1_RECT_F noRc = D2D1::RectF(cx + 10.0f, 278.0f, cx + 142.0f, 320.0f);
             FillRounded(noRc, 21.0f,
                         m_hover == Btn::Cancel ? Rgba(255, 255, 255, 0.16f) : Rgba(255, 255, 255, 0.08f),
                         Rgba(255, 255, 255, 0.28f));
             DrawTxt(L"保留软件", m_fmtBtn, noRc, Rgba(236, 244, 255, 0.95f));
             m_btns.push_back({Btn::Cancel, noRc});
         } else if (m_phase == Phase::Removing) {
-            DrawTxt(L"正在安全卸载 MacDock…", m_fmtTitle, D2D1::RectF(32.0f, 134.0f, kW - 32.0f, 170.0f),
+            DrawTxt(L"正在安全卸载 MacDock…", m_fmtTitle, D2D1::RectF(32.0f, 138.0f, kW - 32.0f, 174.0f),
                     Rgba(244, 248, 255, 0.96f));
-            DrawTxt(L"正在停止后台组件、清理程序目录并恢复 Windows 原生任务栏…", m_fmtBody,
-                    D2D1::RectF(42.0f, 182.0f, kW - 42.0f, 226.0f), Rgba(176, 196, 224, 0.86f));
+            DrawTxt(L"正在核对目标程序、安装文件和共享设置…", m_fmtBody,
+                    D2D1::RectF(38.0f, 186.0f, kW - 38.0f, 246.0f), Rgba(176, 196, 224, 0.86f));
         } else {
-            DrawTxt(L"MacDock 已安全卸载完成", m_fmtTitle, D2D1::RectF(32.0f, 118.0f, kW - 32.0f, 152.0f),
-                    Rgba(167, 243, 208, 0.98f));
-            DrawTxt(L"Windows 原生任务栏与桌面图标已恢复正常。\n您的个人配置仍保留于 %APPDATA%\\MacDock，期待再次相见。",
-                    m_fmtBody, D2D1::RectF(42.0f, 160.0f, kW - 42.0f, 212.0f), Rgba(196, 214, 238, 0.90f));
-            const D2D1_RECT_F okRc = D2D1::RectF(cx - 88.0f, 244.0f, cx + 88.0f, 286.0f);
+            if (m_outcome.ok && m_outcome.warningMessage.empty()) {
+                DrawTxt(L"MacDock 已安全卸载完成", m_fmtTitle, D2D1::RectF(32.0f, 118.0f, kW - 32.0f, 152.0f),
+                        Rgba(167, 243, 208, 0.98f));
+                const std::wstring bodyTxt =
+                    m_cleanCache
+                        ? L"已处理当前安装和可识别的缓存，保留配置、壁纸原图及剪贴板历史。\n您的个人配置仍保留于 %APPDATA%\\MacDock，期待再次相见。"
+                        : L"已处理当前安装，未清理本地缓存。\n您的个人配置仍保留于 %APPDATA%\\MacDock，期待再次相见。";
+                DrawTxt(bodyTxt, m_fmtBody, D2D1::RectF(38.0f, 160.0f, kW - 38.0f, 236.0f),
+                        Rgba(196, 214, 238, 0.90f));
+            } else {
+                DrawTxt(m_outcome.ok ? L"卸载已完成（存在部分提示）" : L"卸载未能完全清理部分组件", m_fmtTitle,
+                        D2D1::RectF(32.0f, 114.0f, kW - 32.0f, 148.0f),
+                        m_outcome.ok ? Rgba(253, 224, 71, 0.98f) : Rgba(252, 165, 165, 0.98f));
+                const auto detailRc=D2D1::RectF(34.0f, 154.0f, kW - 34.0f, 256.0f);
+                DrawTxt(m_outcome.warningMessage.empty()
+                            ? L"请核对仍在运行的进程、安装位置及文件占用。"
+                            : m_outcome.warningMessage.size()>46 ? L"部分文件或设置需要核对。点击这里查看完整说明。"
+                                                                 : m_outcome.warningMessage,
+                        m_fmtBody, detailRc, Rgba(236, 216, 200, 0.92f));
+                if (!m_outcome.warningMessage.empty()) m_btns.push_back({Btn::Details,detailRc});
+            }
+            const D2D1_RECT_F okRc = D2D1::RectF(cx - 88.0f, 278.0f, cx + 88.0f, 320.0f);
             FillRounded(okRc, 21.0f,
                         m_hover == Btn::DoneOk ? Rgba(56, 189, 248, 0.96f) : Rgba(37, 99, 235, 0.92f),
                         Rgba(186, 230, 253, 0.65f));
@@ -1810,15 +2164,9 @@ private:
                 return 0;
             }
             case WM_MOUSEMOVE: {
-                const float x = static_cast<float>(GET_X_LPARAM(lp)) / self->m_scale;
-                const float y = static_cast<float>(GET_Y_LPARAM(lp)) / self->m_scale;
-                Btn h = Btn::None;
-                for (const auto& b : self->m_btns) {
-                    if (PtInRectF(b.second, x, y)) {
-                        h = b.first;
-                        break;
-                    }
-                }
+                const auto h=self->ButtonAt(lp);
+                TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+                TrackMouseEvent(&track);
                 if (h != self->m_hover) {
                     self->m_hover = h;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -1826,33 +2174,100 @@ private:
                 SetCursor(LoadCursorW(nullptr, h != Btn::None ? IDC_HAND : IDC_ARROW));
                 return 0;
             }
-            case WM_LBUTTONDOWN: {
-                const float x = static_cast<float>(GET_X_LPARAM(lp)) / self->m_scale;
-                const float y = static_cast<float>(GET_Y_LPARAM(lp)) / self->m_scale;
-                for (const auto& b : self->m_btns) {
-                    if (PtInRectF(b.second, x, y)) {
-                        if (b.first == Btn::Cancel || b.first == Btn::DoneOk) {
-                            DestroyWindow(hwnd);
-                        } else if (b.first == Btn::Confirm) {
-                            self->m_phase = Phase::Removing;
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            HWND nh = hwnd;
-                            self->m_worker = std::thread([self, nh]() {
-                                if (self->m_onUninstall) self->m_onUninstall();
-                                PostMessageW(nh, kMsgUninstallDone, 0, 0);
-                            });
-                        }
-                        return 0;
-                    }
+            case WM_MOUSELEAVE:
+                self->m_hover=Btn::None;
+                InvalidateRect(hwnd,nullptr,FALSE);
+                return 0;
+            case WM_DPICHANGED:
+                self->m_dpi=HIWORD(wp);
+                self->Refit(reinterpret_cast<const RECT*>(lp));
+                return 0;
+            case WM_DISPLAYCHANGE:
+            case WM_EXITSIZEMOVE:
+                self->Refit();
+                return 0;
+            case WM_SETTINGCHANGE:
+                if (wp==SPI_SETWORKAREA) self->Refit();
+                break;
+            case WM_KEYDOWN:
+                if (wp==VK_ESCAPE && self->m_phase!=Phase::Removing) {
+                    DestroyWindow(hwnd);
+                    return 0;
                 }
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                break;
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                self->m_pressed=Btn::None;
+                return DefWindowProcW(hwnd,msg,wp,lp);
+            case WM_LBUTTONDOWN: {
+                if (self->m_phase==Phase::Removing) return 0;
+                self->m_pressed=self->ButtonAt(lp);
+                if (self->m_pressed!=Btn::None) SetCapture(hwnd);
+                else SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION,0);
                 return 0;
             }
+            case WM_LBUTTONUP: {
+                // Removal and cache selection are cancellable until release.
+                const bool captured=GetCapture()==hwnd;
+                const auto pressed=captured?self->m_pressed:Btn::None;
+                self->m_pressed=Btn::None;
+                if (captured) ReleaseCapture();
+                if (pressed==Btn::None || pressed!=self->ButtonAt(lp)) return 0;
+                if (pressed==Btn::Details) {
+                    MessageBoxW(hwnd,self->m_outcome.warningMessage.c_str(),L"卸载详情",MB_OK|MB_ICONINFORMATION);
+                } else if (pressed == Btn::ChkCleanCache) {
+                    self->m_cleanCache = !self->m_cleanCache;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (pressed == Btn::Cancel || pressed == Btn::DoneOk) {
+                    DestroyWindow(hwnd);
+                } else if (pressed == Btn::Confirm) {
+                    if(self->m_phase!=Phase::Confirm || self->m_worker.joinable()) return 0;
+                    self->m_phase = Phase::Removing;
+                    SetTimer(hwnd,kTimerRemoval,250,nullptr);
+                    const bool cleanCacheFlag = self->m_cleanCache;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    HWND nh = hwnd;
+                    try {
+                    self->m_worker = std::thread([self, nh, cleanCacheFlag]() {
+                        UninstallOutcome res{};
+                        try {
+                            if (self->m_onUninstall) res = self->m_onUninstall(cleanCacheFlag);
+                        } catch (...) {
+                            res.ok=false;
+                            res.warningMessage=L"卸载未完成。请检查安装目录、备份和进程状态。";
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(self->m_outcomeMutex);
+                            self->m_outcome = std::move(res);
+                            self->m_resultReady=true;
+                        }
+                        PostMessageW(nh, kMsgUninstallDone, 0, 0);
+                    });
+                    } catch (...) {
+                        KillTimer(hwnd,kTimerRemoval);
+                        self->m_phase=Phase::Done;
+                        self->m_outcome.ok=false;
+                        self->m_outcome.warningMessage=L"无法启动卸载工作线程，未开始卸载。";
+                        InvalidateRect(hwnd,nullptr,FALSE);
+                    }
+                }
+                return 0;
+            }
+            case WM_CLOSE:
+                if (self->m_phase==Phase::Removing) {
+                    self->ConsumeRemovalResult();
+                    return 0;
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            case WM_TIMER:
+                if (wp!=kTimerRemoval) break;
+                [[fallthrough]];
             case kMsgUninstallDone:
-                self->m_phase = Phase::Done;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                self->ConsumeRemovalResult();
                 return 0;
             case WM_DESTROY:
+                KillTimer(hwnd,kTimerRemoval);
                 PostQuitMessage(0);
                 return 0;
         }
@@ -1863,12 +2278,18 @@ private:
     int m_iconResId = 101;
     int m_pngResId = 202;
     std::wstring m_version;
-    std::function<void()> m_onUninstall;
+    std::wstring m_cacheSizeLabel;
+    std::function<UninstallOutcome(bool)> m_onUninstall;
+    bool m_cleanCache = false;
+    std::mutex m_outcomeMutex;
+    bool m_resultReady=false; // protected by m_outcomeMutex
+    UninstallOutcome m_outcome;
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
     float m_scale = 1.0f;
     Phase m_phase = Phase::Confirm;
     Btn m_hover = Btn::None;
+    Btn m_pressed = Btn::None;
     std::vector<std::pair<Btn, D2D1_RECT_F>> m_btns;
     ComPtr<ID2D1Factory> m_d2d;
     ComPtr<IDWriteFactory> m_dw;
@@ -1877,6 +2298,7 @@ private:
     ComPtr<ID2D1Bitmap> m_iconBmp;
     ComPtr<IDWriteTextFormat> m_fmtTitle;
     ComPtr<IDWriteTextFormat> m_fmtBody;
+    ComPtr<IDWriteTextFormat> m_fmtCheck;
     ComPtr<IDWriteTextFormat> m_fmtBtn;
     std::thread m_worker;
 };

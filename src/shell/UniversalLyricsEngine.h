@@ -5,6 +5,7 @@
 #endif
 
 #include <windows.h>
+#include "core/FixtureBoundary.h"
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <wincrypt.h>
@@ -427,11 +428,34 @@ inline bool IsIdleOrSystemWindowTitle(const std::wstring& rawTitle) {
         L"桌面歌词",       L"desktoplyrics",    L"miniplayer",       L"default ime",
         L"msctfime ui",    L"gdi+ window",      L"chrome legacy window",
         L"酷狗桌面歌词",   L"音乐让生活更美好", L"就是歌多",         L"听我想听的歌",
+        L"播放队列",       L"播放列表",         L"正在播放",         L"迷你模式",
+        L"精简模式",       L"歌词",             L"搜索",             L"设置",
+        L"登录",           L"微信登录",         L"qq登录",           L"提示",
+        L"play queue",     L"playlist",         L"now playing",      L"mini mode",
+        L"settings",       L"login",
     };
     for (const wchar_t* idle : kExactIdle) {
         if (low == idle) return true;
     }
-    if (low.rfind(L"gdi+ window", 0) == 0 || low.rfind(L"qwindow", 0) == 0) return true;
+    if (low.rfind(L"gdi+ window", 0) == 0 || low.rfind(L"qwindow", 0) == 0 ||
+        low.rfind(L"qqmusic_", 0) == 0 || low.rfind(L"cloudmusic_", 0) == 0 ||
+        low.rfind(L"kugou_", 0) == 0 || low.rfind(L"kwmusic_", 0) == 0 ||
+        low.rfind(L"orpheus_", 0) == 0 || low.rfind(L"txguifoundation", 0) == 0 ||
+        low.rfind(L"chrome_", 0) == 0 || low.rfind(L"cef_", 0) == 0) {
+        return true;
+    }
+    // 屏蔽内部插件/句柄标识符式标题（纯 ASCII 含下划线且无空格，如 QQMusic_MolePlugIn / WebView_Host）
+    if (t.find(L'_') != std::wstring::npos && t.find(L' ') == std::wstring::npos) {
+        bool allAsciiIdent = true;
+        for (wchar_t ch : t) {
+            if (!((ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') ||
+                  (ch >= L'a' && ch <= L'z') || ch == L'_' || ch == L'.' || ch == L'-')) {
+                allAsciiIdent = false;
+                break;
+            }
+        }
+        if (allAsciiIdent) return true;
+    }
     return false;
 }
 
@@ -579,12 +603,29 @@ inline WindowTrackFallback ScanRunningMusicPlayerWindows() {
 
             if (it == c->pids->end()) return TRUE;
 
-            // 2) 主窗口或最小化到托盘的隐藏主窗口标题扫描（跳过纯内部辅助小窗）
+            // 2) 主窗口或最小化到托盘的隐藏主窗口标题扫描（严格跳过不可见插件小窗、工具弹窗与空尺寸辅助窗，
+            //    彻底杜绝 QQMusic_MolePlugIn / 播放队列 等内部辅助窗冒充歌曲标题！）
+            const LONG_PTR winEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((winEx & WS_EX_TOOLWINDOW) != 0 && (winEx & WS_EX_APPWINDOW) == 0) {
+                return TRUE;
+            }
+            const bool isVis = (IsWindowVisible(hwnd) != FALSE);
+            const bool isMin = (IsIconic(hwnd) != FALSE);
+            if (!isMin) {
+                RECT wrc{};
+                if (!GetWindowRect(hwnd, &wrc) || (wrc.right - wrc.left) < 120 || (wrc.bottom - wrc.top) < 80) {
+                    return TRUE;
+                }
+            }
             wchar_t titleBuf[256]{};
             if (InternalGetWindowText(hwnd, titleBuf, ARRAYSIZE(titleBuf)) <= 0) return TRUE;
 
             std::wstring parsedTitle, parsedArtist;
             if (!ParsePlayerWindowTitle(titleBuf, it->second.exeLower, parsedTitle, parsedArtist)) {
+                return TRUE;
+            }
+            // 不可见且未最小化的隐藏窗（如驻留后台插件窗）必须包含明确的「歌名 - 歌手」结构才允许采信
+            if (!isVis && !isMin && parsedArtist.empty()) {
                 return TRUE;
             }
 
@@ -677,6 +718,34 @@ struct AdaptiveTimelineTracker {
         }
         if (durationSec > 1.0 && pos > durationSec) pos = durationSec;
         return pos;
+    }
+
+    // BUG-19C：独立灵动岛进程接收主进程命名管道媒体快照时的无抖动单调时间轴同步
+    double SyncExternal(const std::wstring& newTrackKey, bool playing, double externalPosSec,
+                        double durationSec, std::chrono::steady_clock::time_point now) {
+        if (newTrackKey.empty()) {
+            Reset();
+            return 0.0;
+        }
+        const double clampedPos =
+            (durationSec > 1.0) ? std::clamp(externalPosSec, 0.0, durationSec) : std::max(0.0, externalPosSec);
+        if (!initialized || newTrackKey != trackKey) {
+            trackKey = newTrackKey;
+            currentPosSec = clampedPos;
+            lastRawSmtcPosSec = clampedPos;
+            lastTick = now;
+            initialized = true;
+            return currentPosSec;
+        }
+        const double localPos = InterpolateNow(playing, durationSec, now);
+        if (!playing || std::fabs(clampedPos - localPos) > 0.45) {
+            currentPosSec = clampedPos;
+            lastTick = now;
+        } else {
+            currentPosSec = localPos;
+            lastTick = now;
+        }
+        return currentPosSec;
     }
 };
 
@@ -867,6 +936,13 @@ inline void PickSyncedLyricAt(const std::vector<SyncedLyricLine>& lines, double 
 // ----------------------------------------------------------------------------
 inline std::string UniversalHttpGet(const std::wstring& host, const std::wstring& pathAndQuery,
                                     bool useHttps = true, const wchar_t* extraHeaders = nullptr) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     auto doFetch = [&](DWORD accessType, const wchar_t* proxyName, const wchar_t* proxyBypass) -> std::string {
         HINTERNET hSession = WinHttpOpen(
             L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
@@ -940,6 +1016,7 @@ inline std::string UniversalHttpGet(const std::wstring& host, const std::wstring
     }
 
     return doFetch(WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr);
+#endif
 }
 
 inline std::filesystem::path GetLyricsCacheFilePath(const std::wstring& cleanTitle,
@@ -980,7 +1057,7 @@ inline std::filesystem::path GetLyricsCacheFilePath(const std::wstring& cleanTit
 
 // 引擎 1：酷狗音乐公开 LRC 检索（国内曲库最全、无版权盲区、免 Cookie 零风控、<200ms 极速返回）
 inline std::wstring TryFetchKugouLrcRaw(const std::wstring& title, const std::wstring& artist,
-                                        double durationSec) {
+                                        double durationSec, double* outMatchedDurSec = nullptr) {
     using namespace winrt::Windows::Data::Json;
     try {
         const std::wstring query = artist.empty() ? title : (title + L" " + artist);
@@ -1072,6 +1149,9 @@ inline std::wstring TryFetchKugouLrcRaw(const std::wstring& title, const std::ws
             const std::string decoded = Base64DecodeBytes(b64);
             const std::wstring lrcWide = Utf8ToWideStr(decoded);
             if (HasValidSyncedLyricBody(ParseSyncedLrc(lrcWide))) {
+                if (outMatchedDurSec && bestDurMs > 1000) {
+                    *outMatchedDurSec = static_cast<double>(bestDurMs) / 1000.0;
+                }
                 return lrcWide;
             }
         }
@@ -1133,8 +1213,9 @@ inline std::wstring TryFetchQQMusicLrcRaw(const std::wstring& title, const std::
     return {};
 }
 
-// 引擎 3：网易云音乐新版 CloudSearch 接口（严格校验正文字数，跳过 VIP 仅含「作词/作曲」两行的残缺歌词！）
-inline std::wstring TryFetchNetEaseLrcRaw(const std::wstring& title, const std::wstring& artist) {
+// 引擎 3：网易云音乐新版 CloudSearch 接口（严格校验正文字数，跳过 VIP 仅含「作词/作曲」两行的残缺歌词，并同步提取毫秒级总时长 dt 回填 SMTC 缺失进度！）
+inline std::wstring TryFetchNetEaseLrcRaw(const std::wstring& title, const std::wstring& artist,
+                                          double* outMatchedDurSec = nullptr) {
     using namespace winrt::Windows::Data::Json;
     const std::wstring query = artist.empty() ? title : (title + L" " + artist);
     const wchar_t* kHeaders = L"Referer: https://music.163.com/\r\nCookie: os=pc; appver=2.10.13\r\n";
@@ -1164,6 +1245,12 @@ inline std::wstring TryFetchNetEaseLrcRaw(const std::wstring& title, const std::
         if (!sObj.HasKey(L"id") || sObj.Lookup(L"id").ValueType() != JsonValueType::Number) continue;
         const int64_t songId = static_cast<int64_t>(sObj.Lookup(L"id").GetNumber());
         if (songId <= 0) continue;
+        double songDurSec = 0.0;
+        if (sObj.HasKey(L"dt") && sObj.Lookup(L"dt").ValueType() == JsonValueType::Number) {
+            songDurSec = sObj.Lookup(L"dt").GetNumber() / 1000.0;
+        } else if (sObj.HasKey(L"duration") && sObj.Lookup(L"duration").ValueType() == JsonValueType::Number) {
+            songDurSec = sObj.Lookup(L"duration").GetNumber() / 1000.0;
+        }
 
         const std::string lyrRaw = UniversalHttpGet(
             L"music.163.com",
@@ -1179,6 +1266,9 @@ inline std::wstring TryFetchNetEaseLrcRaw(const std::wstring& title, const std::
 
         const std::wstring lrcWide(lrcObj.Lookup(L"lyric").GetString());
         if (HasValidSyncedLyricBody(ParseSyncedLrc(lrcWide))) {
+            if (outMatchedDurSec && songDurSec > 1.0) {
+                *outMatchedDurSec = songDurSec;
+            }
             return lrcWide;
         }
     }
@@ -1186,7 +1276,8 @@ inline std::wstring TryFetchNetEaseLrcRaw(const std::wstring& title, const std::
 }
 
 // 引擎 4：LRCLIB 全球开放同步歌词库（覆盖欧美 / 日韩 / Spotify / Apple Music 国际曲目）
-inline std::wstring TryFetchLrclibLrcRaw(const std::wstring& title, const std::wstring& artist) {
+inline std::wstring TryFetchLrclibLrcRaw(const std::wstring& title, const std::wstring& artist,
+                                         double* outMatchedDurSec = nullptr) {
     using namespace winrt::Windows::Data::Json;
     std::wstring path = L"/api/get?track_name=" + UrlEncodeWide(title);
     if (!artist.empty()) path += L"&artist_name=" + UrlEncodeWide(artist);
@@ -1203,7 +1294,14 @@ inline std::wstring TryFetchLrclibLrcRaw(const std::wstring& title, const std::w
     if (JsonObject::TryParse(wide, obj) && obj && obj.HasKey(L"syncedLyrics") &&
         obj.Lookup(L"syncedLyrics").ValueType() == JsonValueType::String) {
         const std::wstring lrc(obj.Lookup(L"syncedLyrics").GetString());
-        if (HasValidSyncedLyricBody(ParseSyncedLrc(lrc))) return lrc;
+        if (HasValidSyncedLyricBody(ParseSyncedLrc(lrc))) {
+            if (outMatchedDurSec && obj.HasKey(L"duration") &&
+                obj.Lookup(L"duration").ValueType() == JsonValueType::Number) {
+                const double d = obj.Lookup(L"duration").GetNumber();
+                if (d > 1.0) *outMatchedDurSec = d;
+            }
+            return lrc;
+        }
     } else if (JsonArray::TryParse(wide, arr) && arr && arr.Size() > 0) {
         for (const auto& elem : arr) {
             if (elem.ValueType() != JsonValueType::Object) continue;
@@ -1211,18 +1309,50 @@ inline std::wstring TryFetchLrclibLrcRaw(const std::wstring& title, const std::w
             if (item.HasKey(L"syncedLyrics") &&
                 item.Lookup(L"syncedLyrics").ValueType() == JsonValueType::String) {
                 const std::wstring lrc(item.Lookup(L"syncedLyrics").GetString());
-                if (HasValidSyncedLyricBody(ParseSyncedLrc(lrc))) return lrc;
+                if (HasValidSyncedLyricBody(ParseSyncedLrc(lrc))) {
+                    if (outMatchedDurSec && item.HasKey(L"duration") &&
+                        item.Lookup(L"duration").ValueType() == JsonValueType::Number) {
+                        const double d = item.Lookup(L"duration").GetNumber();
+                        if (d > 1.0) *outMatchedDurSec = d;
+                    }
+                    return lrc;
+                }
             }
         }
     }
     return {};
 }
 
-// 四引擎统一入口 + 跨进程本地磁盘缓存（主程序与独立灵动岛自动共享秒开缓存）
+inline double ExtractCachedDurationMetaFromLrc(const std::wstring& rawLrc,
+                                               const std::vector<SyncedLyricLine>& parsed) {
+    const size_t tagPos = rawLrc.find(L"[macdock_duration:");
+    if (tagPos != std::wstring::npos) {
+        const size_t close = rawLrc.find(L']', tagPos + 18);
+        if (close != std::wstring::npos) {
+            const double v = _wtof(rawLrc.substr(tagPos + 18, close - (tagPos + 18)).c_str());
+            if (v > 5.0 && v < 7200.0) return v;
+        }
+    }
+    if (!parsed.empty() && parsed.back().timeSec > 15.0) {
+        return parsed.back().timeSec + 10.0;
+    }
+    return 0.0;
+}
+
+// 四引擎统一入口 + 跨进程本地磁盘缓存（主程序与独立灵动岛自动共享秒开缓存，并输出匹配曲目的精确总时长供网易云 3.x 回填进度条）
 inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstring& rawTitle,
                                                                const std::wstring& rawArtist,
                                                                const std::wstring& sourceAppHint = {},
-                                                               double durationSec = 0.0) {
+                                                               double durationSec = 0.0,
+                                                               double* outMatchedDurationSec = nullptr) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
+    if (outMatchedDurationSec) *outMatchedDurationSec = 0.0;
     const std::wstring cleanTitle = StripBracketNoiseForSearch(rawTitle);
     const std::wstring cleanArtist = PrimaryArtistClean(rawArtist);
     if (cleanTitle.empty()) return {};
@@ -1234,8 +1364,12 @@ inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstrin
             std::ifstream ifs(cachePath, std::ios::binary);
             if (ifs.is_open()) {
                 std::string cachedUtf8((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                auto cachedLines = ParseSyncedLrc(Utf8ToWideStr(cachedUtf8));
+                const std::wstring cachedWide = Utf8ToWideStr(cachedUtf8);
+                auto cachedLines = ParseSyncedLrc(cachedWide);
                 if (HasValidSyncedLyricBody(cachedLines)) {
+                    if (outMatchedDurationSec) {
+                        *outMatchedDurationSec = ExtractCachedDurationMetaFromLrc(cachedWide, cachedLines);
+                    }
                     return cachedLines;
                 }
             }
@@ -1250,27 +1384,27 @@ inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstrin
     const bool isAppleOrGlobal =
         (srcLow.find(L"apple") != std::wstring::npos || srcLow.find(L"spotify") != std::wstring::npos);
 
+    double matchedDur = 0.0;
     auto tryAllEngines = [&](const std::wstring& t, const std::wstring& a) -> std::wstring {
         std::wstring lrc;
         if (isAppleOrGlobal) {
-            // Apple Music / Spotify 优先检索全球无损同步库 LRCLIB 与 QQ/酷狗双曲库，兼顾欧美日韩与华语曲库
-            lrc = TryFetchLrclibLrcRaw(t, a);
+            lrc = TryFetchLrclibLrcRaw(t, a, &matchedDur);
             if (!lrc.empty()) return lrc;
             lrc = TryFetchQQMusicLrcRaw(t, a);
             if (!lrc.empty()) return lrc;
-            lrc = TryFetchKugouLrcRaw(t, a, durationSec);
+            lrc = TryFetchKugouLrcRaw(t, a, durationSec, &matchedDur);
             if (!lrc.empty()) return lrc;
-            return TryFetchNetEaseLrcRaw(t, a);
+            return TryFetchNetEaseLrcRaw(t, a, &matchedDur);
         }
         if (preferNetEaseFirst) {
-            lrc = TryFetchNetEaseLrcRaw(t, a);
+            lrc = TryFetchNetEaseLrcRaw(t, a, &matchedDur);
             if (!lrc.empty()) return lrc;
         } else if (preferQQFirst) {
             lrc = TryFetchQQMusicLrcRaw(t, a);
             if (!lrc.empty()) return lrc;
         }
 
-        lrc = TryFetchKugouLrcRaw(t, a, durationSec);
+        lrc = TryFetchKugouLrcRaw(t, a, durationSec, &matchedDur);
         if (!lrc.empty()) return lrc;
 
         if (!preferQQFirst) {
@@ -1278,11 +1412,11 @@ inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstrin
             if (!lrc.empty()) return lrc;
         }
         if (!preferNetEaseFirst) {
-            lrc = TryFetchNetEaseLrcRaw(t, a);
+            lrc = TryFetchNetEaseLrcRaw(t, a, &matchedDur);
             if (!lrc.empty()) return lrc;
         }
 
-        return TryFetchLrclibLrcRaw(t, a);
+        return TryFetchLrclibLrcRaw(t, a, &matchedDur);
     };
 
     std::wstring foundRaw = tryAllEngines(cleanTitle, cleanArtist);
@@ -1291,9 +1425,21 @@ inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstrin
     }
 
     auto parsed = ParseSyncedLrc(foundRaw);
+    if (matchedDur <= 1.0 && !parsed.empty() && parsed.back().timeSec > 15.0) {
+        matchedDur = parsed.back().timeSec + 10.0;
+    }
+    if (outMatchedDurationSec && matchedDur > 1.0) {
+        *outMatchedDurationSec = matchedDur;
+    }
     if (HasValidSyncedLyricBody(parsed) && !cachePath.empty()) {
         try {
-            const std::string outUtf8 = WideToUtf8Str(foundRaw);
+            std::wstring toCache = foundRaw;
+            if (matchedDur > 1.0) {
+                wchar_t durTag[64]{};
+                swprintf_s(durTag, L"[macdock_duration:%.2f]\n", matchedDur);
+                toCache = std::wstring(durTag) + toCache;
+            }
+            const std::string outUtf8 = WideToUtf8Str(toCache);
             const std::wstring finalPath = cachePath.wstring();
             const std::wstring tmpPath = finalPath + L".tmp." + std::to_wstring(GetCurrentThreadId());
             bool wroteOk = false;
@@ -1316,6 +1462,7 @@ inline std::vector<SyncedLyricLine> FetchSyncedLyricsUniversal(const std::wstrin
         }
     }
     return parsed;
+#endif
 }
 
 }  // namespace universal_lyrics

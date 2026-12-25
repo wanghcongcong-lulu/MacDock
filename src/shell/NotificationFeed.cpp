@@ -1,4 +1,6 @@
 #include "pch.h"
+#include "core/FixtureBoundary.h"
+#include "core/AtomicFile.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +13,8 @@
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
 #include "shell/NotificationFeed.h"
+#include "shell/NotificationToastAction.h"
+#include "shell/VisibleMessageCard.h"
 #include "shell/WorkAreaLogic.h"
 #include "ui/NotificationLayout.h"
 
@@ -68,24 +72,6 @@ struct ScopedWinRtApartment {
     ScopedWinRtApartment(const ScopedWinRtApartment&) = delete;
     ScopedWinRtApartment& operator=(const ScopedWinRtApartment&) = delete;
 };
-
-void WriteUtf8FileAtomic(const std::wstring& path, const std::string& utf8) {
-    const std::wstring tmpPath = path + L".tmp." + std::to_wstring(GetCurrentThreadId());
-    {
-        std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) return;
-        ofs.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            DeleteFileW(tmpPath.c_str());
-            return;
-        }
-    }
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
-}
 
 IconBitmap DecodeLogoStreamRefToIcon(const wss::RandomAccessStreamReference& ref) {
     if (!ref) return {};
@@ -166,8 +152,17 @@ int64_t CurrentSystemFileTime() {
     return static_cast<int64_t>((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
 }
 
-uint64_t ItemFingerprint(const SystemNotificationItem& it) {
+uint64_t LegacyFingerprint(const SystemNotificationItem& it) {
+    // A user can dismiss one receipt group without hiding another group
+    // that merely has the same text on a later attempt or after a restart.
+    if (IsConfigSaveReceipt(it)) return 0;
     return notif_layout::ComputeNotificationFingerprint(it.appName, it.title, it.body, it.timeText);
+}
+
+uint64_t ItemFingerprint(const SystemNotificationItem& it) {
+    const auto origin = NotificationDismissId(it);
+    const auto payload = LegacyFingerprint(it);
+    return origin && payload ? MixNotificationKey(origin, payload) : 0;
 }
 
 std::wstring CurrentClockText() {
@@ -180,7 +175,8 @@ std::wstring CurrentClockText() {
 
 void LoadPersistedDismissed(std::unordered_set<uint64_t>& outIds,
                             std::unordered_set<uint64_t>& outFps,
-                            int64_t& outClearedBeforeFt) {
+                            int64_t& outClearedBeforeFt, bool& legacy) {
+    legacy = false;
     outIds.clear();
     outFps.clear();
     outClearedBeforeFt = 0;
@@ -196,8 +192,11 @@ void LoadPersistedDismissed(std::unordered_set<uint64_t>& outIds,
         } catch (...) {
         }
     }
-    if (root.HasKey(L"ids") && root.Lookup(L"ids").ValueType() == JsonValueType::Array) {
-        for (const auto& v : root.Lookup(L"ids").GetArray()) {
+    legacy = !root.HasKey(L"sourceIds") && !root.HasKey(L"sourceFps");
+    const auto idField = legacy ? L"ids" : L"sourceIds";
+    const auto fpField = legacy ? L"fps" : L"sourceFps";
+    if (root.HasKey(idField) && root.Lookup(idField).ValueType() == JsonValueType::Array) {
+        for (const auto& v : root.Lookup(idField).GetArray()) {
             if (v.ValueType() == JsonValueType::String) {
                 try {
                     outIds.insert( std::stoull(std::wstring(v.GetString())) );
@@ -209,8 +208,8 @@ void LoadPersistedDismissed(std::unordered_set<uint64_t>& outIds,
             if (outIds.size() >= kMaxDismissedEntries) break;
         }
     }
-    if (root.HasKey(L"fps") && root.Lookup(L"fps").ValueType() == JsonValueType::Array) {
-        for (const auto& v : root.Lookup(L"fps").GetArray()) {
+    if (root.HasKey(fpField) && root.Lookup(fpField).ValueType() == JsonValueType::Array) {
+        for (const auto& v : root.Lookup(fpField).GetArray()) {
             if (v.ValueType() == JsonValueType::String) {
                 try {
                     outFps.insert(std::stoull(std::wstring(v.GetString())));
@@ -232,7 +231,21 @@ void SavePersistedDismissed(const std::unordered_set<uint64_t>& ids,
     }
     ScopedWinRtApartment winrtGuard;
     try {
+        // Preserve old, unscoped keys for rollback and leave unfamiliar fields intact.
         JsonObject root;
+        const std::filesystem::path old(DismissedFilePath());
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(old, ec);
+        if (ec) { LOG(L"NotificationFeed: dismissal store unavailable; preserved."); return; }
+        if (exists) {
+            std::ifstream input(old, std::ios::binary);
+            if (!input) { LOG(L"NotificationFeed: dismissal store locked; preserved."); return; }
+            const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (input.bad() || bytes.empty() || !JsonObject::TryParse(Str::FromUtf8(bytes), root)) {
+                LOG(L"NotificationFeed: unreadable dismissal store preserved.");
+                return;
+            }
+        }
         root.SetNamedValue(L"clearedBeforeFt", JsonValue::CreateStringValue(std::to_wstring(clearedBeforeFt)));
         JsonArray idArr;
         size_t cnt = 0;
@@ -240,7 +253,7 @@ void SavePersistedDismissed(const std::unordered_set<uint64_t>& ids,
             idArr.Append(JsonValue::CreateStringValue(std::to_wstring(v)));
             if (++cnt >= kMaxDismissedEntries) break;
         }
-        root.SetNamedValue(L"ids", idArr);
+        root.SetNamedValue(L"sourceIds", idArr);
 
         JsonArray fpArr;
         cnt = 0;
@@ -248,10 +261,13 @@ void SavePersistedDismissed(const std::unordered_set<uint64_t>& ids,
             fpArr.Append(JsonValue::CreateStringValue(std::to_wstring(v)));
             if (++cnt >= kMaxDismissedEntries) break;
         }
-        root.SetNamedValue(L"fps", fpArr);
+        root.SetNamedValue(L"sourceFps", fpArr);
 
         const std::string utf8 = Str::ToUtf8(std::wstring(root.Stringify()));
-        WriteUtf8FileAtomic(DismissedFilePath(), utf8);
+        if (!atomic_file::Write(DismissedFilePath(), utf8)) {
+            LOG(L"NotificationFeed: failed to persist dismissed (err=%lu).", GetLastError());
+            return;
+        }
         if (seq != 0) g_lastWrittenDismissedSeq = seq;
     } catch (...) {
     }
@@ -302,7 +318,12 @@ void LoadPersistedHistory(std::deque<SystemNotificationItem>& out) {
         }
         if (o.HasKey(L"launchUri") && o.Lookup(L"launchUri").ValueType() == JsonValueType::String) {
             it.launchUri = std::wstring(o.Lookup(L"launchUri").GetString());
+            it.declaredLaunch = o.HasKey(L"declaredLaunch") &&
+                o.Lookup(L"declaredLaunch").ValueType() == JsonValueType::Boolean &&
+                o.Lookup(L"declaredLaunch").GetBoolean();
         }
+        it.fromWpn = o.HasKey(L"fromWpn") && o.Lookup(L"fromWpn").ValueType() == JsonValueType::Boolean &&
+                     o.Lookup(L"fromWpn").GetBoolean();
         if (o.HasKey(L"arrivalFt") && o.Lookup(L"arrivalFt").ValueType() == JsonValueType::String) {
             try {
                 it.arrivalFileTime = std::stoll(std::wstring(o.Lookup(L"arrivalFt").GetString()));
@@ -342,29 +363,47 @@ void SavePersistedHistory(const std::deque<SystemNotificationItem>& hist, uint64
             o.SetNamedValue(L"timeText", JsonValue::CreateStringValue(it.timeText));
             if (!it.launchUri.empty()) {
                 o.SetNamedValue(L"launchUri", JsonValue::CreateStringValue(it.launchUri));
+                if (it.declaredLaunch) o.SetNamedValue(L"declaredLaunch", JsonValue::CreateBooleanValue(true));
             }
+            if (it.fromWpn) o.SetNamedValue(L"fromWpn", JsonValue::CreateBooleanValue(true));
             o.SetNamedValue(L"arrivalFt", JsonValue::CreateStringValue(std::to_wstring(it.arrivalFileTime)));
             arr.Append(o);
         }
         const std::string utf8 = Str::ToUtf8(std::wstring(arr.Stringify()));
-        WriteUtf8FileAtomic(HistoryFilePath(), utf8);
+        if (!atomic_file::Write(HistoryFilePath(), utf8)) {
+            LOG(L"NotificationFeed: failed to persist history (err=%lu).", GetLastError());
+            return;
+        }
         if (seq != 0) g_lastWrittenHistorySeq = seq;
     } catch (...) {
     }
 }
 
+uint64_t NextLocalHistoryId() {
+    static std::atomic<uint64_t> nextLocalId{static_cast<uint64_t>(CurrentSystemFileTime())};
+    return ++nextLocalId;
+}
+
 bool PushUniqueToHistoryFront(std::deque<SystemNotificationItem>& hist, SystemNotificationItem item) {
     if (item.title.empty() && item.body.empty()) return false;
     if (item.timeText.empty()) item.timeText = CurrentClockText();
-    if (item.id == 0) item.id = GetTickCount64();
+    if (item.id == 0) item.id = NextLocalHistoryId();
     if (item.arrivalFileTime <= 0) item.arrivalFileTime = CurrentSystemFileTime();
 
     // 防止相同弹窗在历史列表重复入库（若带更新的 targetHwnd 或更新的时间戳则刷新并重排）
     for (auto& existing : hist) {
-        if ((item.id != 0 && existing.id == item.id) ||
-            (existing.title == item.title && existing.body == item.body && existing.appName == item.appName &&
+        if (!SameNotificationOrigin(existing, item)) continue;
+        if (SameNotificationRecord(existing, item) ||
+            (!IsConfigSaveReceipt(item) && !IsConfigSaveReceipt(existing) &&
+             existing.title == item.title && existing.body == item.body && existing.appName == item.appName &&
              existing.timeText == item.timeText)) {
-            if (item.targetHwnd != 0) existing.targetHwnd = item.targetHwnd;
+            if (existing.id == item.id && item.arrivalFileTime >= existing.arrivalFileTime &&
+                !item.body.empty() && (existing.body.empty() || item.arrivalFileTime > existing.arrivalFileTime) &&
+                (item.body != existing.body || item.title != existing.title)) {
+                existing = std::move(item);
+                notif_layout::SortNotificationsNewestFirst(hist);
+                return true;
+            }
             if (item.arrivalFileTime > existing.arrivalFileTime) {
                 existing.arrivalFileTime = item.arrivalFileTime;
                 notif_layout::SortNotificationsNewestFirst(hist);
@@ -373,6 +412,39 @@ bool PushUniqueToHistoryFront(std::deque<SystemNotificationItem>& hist, SystemNo
         }
     }
     hist.push_front(std::move(item));
+    notif_layout::SortNotificationsNewestFirst(hist);
+    while (hist.size() > kMaxHistoryItems) hist.pop_back();
+    return true;
+}
+
+bool PushConfigSaveReceipt(std::deque<SystemNotificationItem>& hist, SystemNotificationItem& item) {
+    if (item.id) return PushUniqueToHistoryFront(hist,item);
+    item.arrivalFileTime=CurrentSystemFileTime();
+    item.timeText=CurrentClockText();
+    constexpr int64_t ticksPerMinute=600000000LL;
+    for (auto& existing : hist) {
+        if (!existing.id || !IsConfigSaveReceipt(existing) || existing.body!=item.body ||
+            existing.arrivalFileTime<=0 || existing.arrivalFileTime/ticksPerMinute!=item.arrivalFileTime/ticksPerMinute ||
+            existing.timeText!=item.timeText) continue;
+        constexpr std::wstring_view prefix=L"设置未能保存（";
+        unsigned count=0;
+        if (existing.title.starts_with(prefix)) {
+            for (size_t i=prefix.size(); i<existing.title.size() && count<999; ++i) {
+                const auto ch=existing.title[i];
+                if (ch<L'0' || ch>L'9') break;
+                count=std::min(999u,count*10u+static_cast<unsigned>(ch-L'0'));
+            }
+        }
+        count=std::max(1u,count)+1u;
+        item.id=existing.id;
+        item.title=std::wstring(prefix)+(count>=1000?L"999+":std::to_wstring(count))+L"次）";
+        existing.title=item.title;
+        existing.arrivalFileTime=item.arrivalFileTime;
+        notif_layout::SortNotificationsNewestFirst(hist);
+        return true;
+    }
+    item.id=NextLocalHistoryId();
+    hist.push_front(item);
     notif_layout::SortNotificationsNewestFirst(hist);
     while (hist.size() > kMaxHistoryItems) hist.pop_back();
     return true;
@@ -548,7 +620,10 @@ bool TryRelocateThirdPartyBottomRightPopup(HWND hwnd, DWORD event) {
         }
         CloseHandle(hp);
     }
-    if (!procExeLow.empty()) {
+    if (procExeLow.empty()) {
+        return false;
+    }
+    {
         if (procExeLow == L"textinputhost.exe" || procExeLow == L"chsime.exe" ||
             procExeLow == L"ctfmon.exe" || procExeLow == L"tabtip.exe" ||
             procExeLow == L"sgtool.exe" || procExeLow.find(L"sogou") != std::wstring::npos ||
@@ -585,6 +660,33 @@ bool TryRelocateThirdPartyBottomRightPopup(HWND hwnd, DWORD event) {
 
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+
+    // Item 23 核心防线（图9/图10）：
+    // 1) 用户按住鼠标左键拖动任意软件窗口期间，严禁因 Z 序/位置联动事件误搬弹窗或累加未读角标！
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        return false;
+    }
+    // 2) 过滤被 DWM 隐藏 (DWMWA_CLOAKED) 或全透明 (Layered Alpha < 16) 的后台常驻 Chromium/Qt 壳窗口！
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    if ((exStyle & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD lwFlags = 0;
+        if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &lwFlags) &&
+            (lwFlags & LWA_ALPHA) != 0 && alpha < 16) {
+            return false;
+        }
+    }
+
+    const bool isQqProc = (procExeLow == L"qq.exe" || procExeLow == L"tim.exe");
+    // 3) NTQQ (QQ 9.x) 的 Chrome_WidgetWin_0/1 顶层弹窗均为托盘悬停预览、表情预览或音视频浮窗，真实新消息走 WPN Toast；
+    //    彻底禁止将其误判为右下角通知卡片，根治无消息误报红点与拖动窗口时角标累加！
+    if (isQqProc && (wcscmp(cls, L"Chrome_WidgetWin_1") == 0 || wcscmp(cls, L"Chrome_WidgetWin_0") == 0)) {
+        return false;
+    }
+
     if (wcsncmp(cls, L"Qt", 2) == 0 &&
         (wcsstr(cls, L"Popup") != nullptr || wcsstr(cls, L"Tool") != nullptr)) {
         const bool isWeChatBgToast =
@@ -615,8 +717,15 @@ bool TryRelocateThirdPartyBottomRightPopup(HWND hwnd, DWORD event) {
     if (dpi == 0) dpi = 96;
     const float s = static_cast<float>(dpi) / 96.0f;
 
-    if (w < static_cast<int>(180 * s) || w > static_cast<int>(580 * s) ||
-        h < static_cast<int>(52 * s) || h > static_cast<int>(440 * s)) {
+    if (isQqProc) {
+        // Item 10A 核心修复：NTQQ 的托盘悬停预览卡与右下角小型辅助浮窗极易误触！
+        // 对 QQ/TIM 提高弹窗尺寸门槛（至少 230x72 DIP）且拒绝鼠标悬停或非标准通知尺寸卡片，杜绝假红点暴涨！
+        if (w < static_cast<int>(230 * s) || w > static_cast<int>(540 * s) ||
+            h < static_cast<int>(72 * s) || h > static_cast<int>(320 * s)) {
+            return false;
+        }
+    } else if (w < static_cast<int>(180 * s) || w > static_cast<int>(580 * s) ||
+               h < static_cast<int>(52 * s) || h > static_cast<int>(440 * s)) {
         return false;
     }
 
@@ -658,8 +767,11 @@ bool TryRelocateThirdPartyBottomRightPopup(HWND hwnd, DWORD event) {
         }
 
         auto relIt = g_relocatedPopups.find(hwnd);
-        // 微信/QQ 常复用同一个 ToastWnd HWND：每次 EVENT_OBJECT_SHOW 超过 1.2s 均视为新到达通知再次通知主程序！
-        const ULONGLONG rearmCooldownMs = (event == EVENT_OBJECT_SHOW) ? 1200ULL : 4500ULL;
+        // Item 10A 修复：对 QQ/TIM 使用更长重触发冷却（8s/12s），防止同一辅助/预览浮窗反复重显刷爆红点角标；
+        // 微信 ToastWnd 等则维持 2.4s 冷却确保连续新消息不漏报。
+        const ULONGLONG rearmCooldownMs =
+            isQqProc ? ((event == EVENT_OBJECT_SHOW) ? 8000ULL : 12000ULL)
+                     : ((event == EVENT_OBJECT_SHOW) ? 2400ULL : 5500ULL);
         if (relIt == g_relocatedPopups.end() || now - relIt->second > rearmCooldownMs) {
             // 首次出现时若鼠标就在该弹窗附近（如用户主动右击托盘图标弹出的自绘菜单），绝不移动！
             POINT pt{};
@@ -686,7 +798,8 @@ bool TryRelocateThirdPartyBottomRightPopup(HWND hwnd, DWORD event) {
     SetWindowPos(hwnd, HWND_TOPMOST, targetX, targetY, 0, 0,
                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 
-    if (firstReloc && g_toastNotifyHwnd && g_attentionNotifyMsg != 0) {
+    // Item 23：QQ/TIM 未读角标严格以真实 WPN Toast 通知与经去重门控的会话闪烁为准，不再由右下角窗口位置变动盲目递增计数！
+    if (firstReloc && !isQqProc && g_toastNotifyHwnd && g_attentionNotifyMsg != 0) {
         PostMessageW(g_toastNotifyHwnd, g_attentionNotifyMsg, static_cast<WPARAM>(pid),
                      reinterpret_cast<LPARAM>(hwnd));
     }
@@ -719,7 +832,7 @@ struct WinSqliteApi {
 
     bool Load() {
         if (mod) return true;
-        mod = LoadLibraryW(L"winsqlite3.dll");
+        mod = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return false;
         open_v2 = reinterpret_cast<FnOpenV2>(GetProcAddress(mod, "sqlite3_open_v2"));
         close = reinterpret_cast<FnClose>(GetProcAddress(mod, "sqlite3_close"));
@@ -887,6 +1000,13 @@ std::wstring ExtractXmlAttrValue(const std::wstring& tag, const wchar_t* attrNam
 }
 
 bool TryReadWinRtNotifications(std::vector<SystemNotificationItem>& out) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     try {
         const auto listener = wunm::UserNotificationListener::Current();
         if (!listener) return false;
@@ -964,9 +1084,68 @@ bool TryReadWinRtNotifications(std::vector<SystemNotificationItem>& out) {
     } catch (...) {
         return false;
     }
+#endif
+}
+
+ULONGLONG ComputeWpnDatabaseStamp() {
+    const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData);
+    if (localApp.empty()) return 0;
+
+    auto readStamp = [](const std::wstring& path) -> ULONGLONG {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+        const ULONGLONG ft = (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                             fad.ftLastWriteTime.dwLowDateTime;
+        const ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        return ft ^ (sz * 2654435761ull);
+    };
+
+    const std::wstring base = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+    ULONGLONG stamp = readStamp(base) ^ (readStamp(base + L"-wal") << 1);
+
+    HANDLE hShm = CreateFileW((base + L"-shm").c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hShm != INVALID_HANDLE_VALUE) {
+        uint64_t shmHdr[12]{};
+        DWORD got = 0;
+        if (ReadFile(hShm, shmHdr, sizeof(shmHdr), &got, nullptr) && got >= 48) {
+            for (size_t i = 0; i < got / sizeof(uint64_t); ++i) {
+                stamp ^= (shmHdr[i] + 0x9E3779B97F4A7C15ull + (stamp << 6) + (stamp >> 2));
+            }
+        }
+        CloseHandle(hShm);
+    }
+    return stamp;
+}
+
+void RecordDismissedFifo(std::unordered_set<uint64_t>& setRef, std::deque<uint64_t>& orderRef, uint64_t val,
+                         size_t maxEntries) {
+    if (val == 0) return;
+    if (setRef.insert(val).second) {
+        orderRef.push_back(val);
+        while (orderRef.size() > maxEntries) {
+            const uint64_t oldest = orderRef.front();
+            orderRef.pop_front();
+            setRef.erase(oldest);
+        }
+    }
 }
 
 void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
+    // 仅当 wpndatabase.db / -wal / -shm 真实变更时才执行磁盘快照拷贝与 SQLite 解析，彻底消除 SSD 写放大！
+    static std::mutex s_cacheMutex;
+    static ULONGLONG s_cachedStamp = 0;
+    static std::vector<SystemNotificationItem> s_cachedRows;
+    const ULONGLONG curStamp = ComputeWpnDatabaseStamp();
+    if (curStamp != 0) {
+        std::lock_guard<std::mutex> lk(s_cacheMutex);
+        if (curStamp == s_cachedStamp) {
+            out = s_cachedRows;
+            return;
+        }
+    }
+
     static WinSqliteApi sq;
     if (!sq.Load()) return;
 
@@ -977,8 +1156,11 @@ void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
 
     wchar_t tmpDir[MAX_PATH]{};
     GetTempPathW(ARRAYSIZE(tmpDir), tmpDir);
+    static std::atomic<uint64_t> s_wpnSnapSeq{0};
+    const uint64_t snapSeq = s_wpnSnapSeq.fetch_add(1, std::memory_order_relaxed);
     const std::wstring snapDb =
-        std::wstring(tmpDir) + L"macdock_wpn_snap_" + std::to_wstring(GetCurrentProcessId()) + L".db";
+        std::wstring(tmpDir) + L"macdock_wpn_snap_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetCurrentThreadId()) + L"_" + std::to_wstring(snapSeq) + L".db";
     const std::wstring snapWal = snapDb + L"-wal";
     const std::wstring snapShm = snapDb + L"-shm";
     if (!CopyFileW(srcDb.c_str(), snapDb.c_str(), FALSE)) return;
@@ -987,8 +1169,17 @@ void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
 
     WinSqliteApi::sqlite3* db = nullptr;
     const std::string snapUtf8 = Str::ToUtf8(snapDb);
+    // Item 11A 修复：优先以 SQLITE_OPEN_READONLY(1) 只读打开快照，避免杀软/竞争写锁导致整次拉取扑空！
+    constexpr int kSqliteOpenReadOnly = 1;
     constexpr int kSqliteOpenReadWrite = 2;
-    const int openRc = sq.open_v2(snapUtf8.c_str(), &db, kSqliteOpenReadWrite, nullptr);
+    int openRc = sq.open_v2(snapUtf8.c_str(), &db, kSqliteOpenReadOnly, nullptr);
+    if (openRc != 0 || !db) {
+        if (db) {
+            sq.close(db);
+            db = nullptr;
+        }
+        openRc = sq.open_v2(snapUtf8.c_str(), &db, kSqliteOpenReadWrite, nullptr);
+    }
     if (openRc == 0 && db) {
         constexpr int kSqliteRow = 100;
 
@@ -1041,6 +1232,7 @@ void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
                     appUtf8 ? Str::FromUtf8(reinterpret_cast<const char*>(appUtf8)) : L"";
                 SystemNotificationItem item;
                 item.id = rowId;
+                item.fromWpn = true;
                 item.appId = rawPrimary;
                 item.appName = FriendlyHandlerName(rawPrimary);
                 item.iconPath = std::move(iconPath);
@@ -1052,12 +1244,7 @@ void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
                 item.title = std::move(title);
                 item.body = std::move(body);
                 item.launchUri = std::move(launchUri);
-                if (item.launchUri.empty()) {
-                    item.launchUri = notif_layout::ExtractHttpUrlFromText(item.body);
-                    if (item.launchUri.empty()) {
-                        item.launchUri = notif_layout::ExtractHttpUrlFromText(item.title);
-                    }
-                }
+                item.declaredLaunch = !item.launchUri.empty();
                 item.arrivalFileTime = arrival;
                 item.timeText = FormatFileTimeShort(arrival);
                 out.push_back(std::move(item));
@@ -1072,16 +1259,17 @@ void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
     DeleteFileW(snapDb.c_str());
     DeleteFileW(snapWal.c_str());
     DeleteFileW(snapShm.c_str());
+
+    if (curStamp != 0) {
+        std::lock_guard<std::mutex> lk(s_cacheMutex);
+        s_cachedStamp = curStamp;
+        s_cachedRows = out;
+    }
 }
 
 void EnrichLaunchUrisFromWpnDatabase(std::vector<SystemNotificationItem>& items) {
     bool needsLookup = false;
     for (auto& it : items) {
-        if (it.launchUri.empty()) {
-            std::wstring url = notif_layout::ExtractHttpUrlFromText(it.body);
-            if (url.empty()) url = notif_layout::ExtractHttpUrlFromText(it.title);
-            if (!url.empty()) it.launchUri = std::move(url);
-        }
         if ((it.launchUri.empty() || (it.iconPath.empty() && (!it.preloadedIcon || it.preloadedIcon->Empty()))) &&
             it.winrtId != 0) {
             needsLookup = true;
@@ -1095,14 +1283,22 @@ void EnrichLaunchUrisFromWpnDatabase(std::vector<SystemNotificationItem>& items)
         const bool needUri = it.launchUri.empty();
         const bool needIcon = it.iconPath.empty() && (!it.preloadedIcon || it.preloadedIcon->Empty());
         if (!needUri && !needIcon) continue;
+        const SystemNotificationItem* match = nullptr;
         for (const auto& row : dbRows) {
-            if ((it.winrtId != 0 && row.id == static_cast<uint64_t>(it.winrtId)) ||
-                (!it.title.empty() && row.title == it.title && row.appId == it.appId)) {
-                if (needUri && !row.launchUri.empty()) it.launchUri = row.launchUri;
-                if (needIcon && !row.iconPath.empty()) it.iconPath = row.iconPath;
-                if (!it.launchUri.empty() && (!needIcon || !it.iconPath.empty())) break;
+            if (!notification_activation::SameNotification(it.winrtId, it.appId, row.id, row.appId) ||
+                !SameNotificationEvent(it, row) || !SameNotificationOrigin(it, row)) continue;
+            if (match) {
+                match = nullptr; // ambiguous payloads must not substitute a different action
+                break;
             }
+            match = &row;
         }
+        if (!match) continue;
+        if (needUri && match->declaredLaunch && !match->launchUri.empty()) {
+            it.launchUri = match->launchUri;
+            it.declaredLaunch = true;
+        }
+        if (needIcon && !match->iconPath.empty()) it.iconPath = match->iconPath;
     }
 }
 
@@ -1114,7 +1310,7 @@ void NotificationFeed::ParseToastXml(const std::wstring& xml, std::wstring& outT
     outTitle.clear();
     outBody.clear();
     if (outLaunchUri) {
-        *outLaunchUri = notif_layout::ExtractToastLaunchUri(xml);
+        *outLaunchUri = notification_activation::DeclaredToastUri(xml);
     }
     if (outImagePath) {
         outImagePath->clear();
@@ -1144,19 +1340,39 @@ void NotificationFeed::ParseToastXml(const std::wstring& xml, std::wstring& outT
             *outImagePath = std::move(firstLocalImg);
         }
     }
+    // Item 11A 强化：大小写无关解析 <text> / </text>，剥离 <![CDATA[...]]>，并跳过 placement="attribution" 归属副标
+    std::wstring xmlLow = xml;
+    std::transform(xmlLow.begin(), xmlLow.end(), xmlLow.begin(), ::towlower);
     size_t pos = 0;
     while (pos < xml.size()) {
-        const size_t open = xml.find(L"<text", pos);
+        const size_t open = xmlLow.find(L"<text", pos);
         if (open == std::wstring::npos) break;
+        const size_t afterTag = open + 5;
+        if (afterTag < xmlLow.size() && xmlLow[afterTag] != L'>' && xmlLow[afterTag] != L' ' &&
+            xmlLow[afterTag] != L'\t' && xmlLow[afterTag] != L'\r' && xmlLow[afterTag] != L'\n' &&
+            xmlLow[afterTag] != L'/') {
+            pos = afterTag;
+            continue;
+        }
         const size_t gt = xml.find(L'>', open);
         if (gt == std::wstring::npos) break;
         if (gt > open && xml[gt - 1] == L'/') {
             pos = gt + 1;
             continue;
         }
-        const size_t close = xml.find(L"</text>", gt + 1);
+        const std::wstring openTag = xml.substr(open, gt - open + 1);
+        const std::wstring placement = AppResolver::NormalizeLower(ExtractXmlAttrValue(openTag, L"placement"));
+        const size_t close = xmlLow.find(L"</text>", gt + 1);
         if (close == std::wstring::npos) break;
-        std::wstring val = UnescapeXml(xml.substr(gt + 1, close - gt - 1));
+        pos = close + 7;
+        if (placement == L"attribution") continue;
+
+        std::wstring inner = xml.substr(gt + 1, close - gt - 1);
+        if (inner.size() >= 12 && inner.rfind(L"<![CDATA[", 0) == 0 &&
+            inner.compare(inner.size() - 3, 3, L"]]>") == 0) {
+            inner = inner.substr(9, inner.size() - 12);
+        }
+        std::wstring val = UnescapeXml(inner);
         while (!val.empty() && (val.front() == L' ' || val.front() == L'\r' || val.front() == L'\n')) {
             val.erase(val.begin());
         }
@@ -1171,16 +1387,117 @@ void NotificationFeed::ParseToastXml(const std::wstring& xml, std::wstring& outT
                 outBody += val;
             }
         }
-        pos = close + 7;
     }
 }
 
-NotificationFeed::NotificationFeed() : m_state(std::make_shared<SharedState>()) {
+static bool IsVisibleWeChatCard(HWND hwnd, DWORD pid) {
+    DWORD owner = 0;
+    if (!pid || !GetWindowThreadProcessId(hwnd, &owner) || owner != pid ||
+        !IsWindowVisible(hwnd) || GetForegroundWindow() == hwnd) return false;
+    wchar_t cls[96]{};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return false;
+    const bool passive = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_POPUP) != 0 &&
+                         (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0;
+    if (!message_preview::IsCard(cls, passive)) return false;
+    const auto name = Str::ToLower(workarea_logic::QueryProcessExeNameSafe(pid));
+    return name == L"weixin.exe" || name == L"wechat.exe";
+}
+
+bool NotificationFeed::QueueWeChatPopup(HWND hwnd, DWORD pid) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return false;
+#else
+    if (!m_state) return false;
+    if (!IsVisibleWeChatCard(hwnd, pid)) return false;
+    const auto state = m_state;
+    const auto now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->shuttingDown.load()) return false;
+    if (state->lastPopup == hwnd && now - state->lastPopupTick < 650) return true;
+    state->lastPopup = hwnd;
+    state->lastPopupTick = now;
+    if (state->popups.size() >= 8) state->popups.pop_front();
+    state->popups.push_back({hwnd, pid, now, CurrentSystemFileTime()});
+    if (!state->popupWorker) {
+        state->popupWorker = true;
+        try {
+            std::thread([state]() {
+                try { PopupWorker(state); }
+                catch (...) {
+                    std::lock_guard<std::mutex> guard(state->mutex);
+                    state->popupWorker = false;
+                }
+            }).detach();
+        } catch (...) {
+            state->popupWorker = false;
+            state->popups.clear();
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+void NotificationFeed::PopupWorker(const std::shared_ptr<SharedState>& state) {
+    for (;;) {
+        SharedState::Popup card{};
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->shuttingDown.load() || state->popups.empty()) {
+                state->popupWorker = false;
+                return;
+            }
+            card = state->popups.front();
+            state->popups.pop_front();
+        }
+        if (GetTickCount64() - card.tick > 2000) continue;
+        SystemNotificationItem item;
+        item.appName = L"微信";
+        item.appId = L"wechat";
+        item.arrivalFileTime = card.arrival;
+        item.id = static_cast<uint64_t>(card.arrival);
+        item.fromPopup = true;
+        for (const DWORD delay : {45u, 105u, 210u}) {
+            Sleep(delay);
+            if (state->shuttingDown.load() || !IsVisibleWeChatCard(card.hwnd, card.pid)) break;
+            std::wstring title, body;
+            if (!message_preview::ReadVisibleCard(card.hwnd, title, body)) continue;
+            if (!IsVisibleWeChatCard(card.hwnd, card.pid)) break;
+            item.title = title;
+            item.body = body;
+            if (!title.empty()) break;  // 首次只有一行时，等待正文控件加载。
+        }
+        if (GetTickCount64() - card.tick > 3000) continue;
+        if (item.title.empty()) item.title = L"微信";
+        if (item.body.empty()) item.body = L"微信未提供消息预览，点击查看";
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->clearedBeforeFileTime = ValidNotificationClearTime(
+            state->clearedBeforeFileTime, CurrentSystemFileTime());
+        if (state->shuttingDown.load() || card.arrival <= state->clearedBeforeFileTime ||
+            notif_layout::MatchesMutedNotificationApp(item.appName, item.appId, L"", state->mutedApps)) continue;
+        if (state->pendingBanners.size() >= 64) state->pendingBanners.pop_front();
+        state->pendingBanners.push_back(std::move(item));
+        if (state->notifyHwnd && state->notifyMsg) PostMessageW(state->notifyHwnd, state->notifyMsg, 2, 0);
+    }
+}
+
+uint64_t NotificationFeed::AllocateLocalId() { return NextLocalHistoryId(); }
+
+NotificationFeed::NotificationFeed() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    ++s_defaultStarts;
+    if (GetEnvironmentVariableW(L"MACDOCK_ISOLATED_FIXTURE", nullptr, 0)) return;
+#endif
+    m_state = std::make_shared<SharedState>();
+    bool legacy = false;
     LoadPersistedDismissed(m_state->dismissedIds, m_state->dismissedFingerprints,
-                           m_state->clearedBeforeFileTime);
+                           m_state->clearedBeforeFileTime, legacy);
+    m_state->clearedBeforeFileTime = ValidNotificationClearTime(
+        m_state->clearedBeforeFileTime, CurrentSystemFileTime());
     LoadPersistedHistory(m_state->historyItems);
     for (auto it = m_state->historyItems.begin(); it != m_state->historyItems.end();) {
-        if (notif_layout::ShouldSuppressNotification(it->id, ItemFingerprint(*it), it->arrivalFileTime,
+        if (notif_layout::ShouldSuppressNotification(legacy ? it->id : NotificationDismissId(*it),
+                                                     legacy ? LegacyFingerprint(*it) : ItemFingerprint(*it), it->arrivalFileTime,
                                                      m_state->dismissedIds, m_state->dismissedFingerprints,
                                                      m_state->clearedBeforeFileTime)) {
             it = m_state->historyItems.erase(it);
@@ -1188,9 +1505,18 @@ NotificationFeed::NotificationFeed() : m_state(std::make_shared<SharedState>()) 
             ++it;
         }
     }
+    if (legacy) {
+        // Old labels can filter the old history once. They cannot be treated as
+        // proof of ownership of a newly observed live notification.
+        m_state->dismissedIds.clear();
+        m_state->dismissedFingerprints.clear();
+    }
+    for (uint64_t id : m_state->dismissedIds) m_state->dismissedIdOrder.push_back(id);
+    for (uint64_t fp : m_state->dismissedFingerprints) m_state->dismissedFpOrder.push_back(fp);
 }
 
 NotificationFeed::~NotificationFeed() {
+    if (!m_state) return;
     ConfigureNativeToastSuppression(false, nullptr, 0, false, false, 0, 0);
     if (m_state) m_state->shuttingDown.store(true);
 }
@@ -1199,8 +1525,7 @@ void CALLBACK NotificationFeed::ToastWinEventProc(HWINEVENTHOOK, DWORD event, HW
                                                   LONG idChild, DWORD, DWORD) {
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
     if (event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_CREATE &&
-        event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_UNCLOAKED &&
-        event != EVENT_OBJECT_NAMECHANGE) {
+        event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_UNCLOAKED) {
         return;
     }
 
@@ -1243,9 +1568,8 @@ void CALLBACK NotificationFeed::ToastWinEventProc(HWINEVENTHOOK, DWORD event, HW
                         if (QueryFullProcessImageNameW(hp, 0, exePath, &sz) && sz > 0) {
                             std::wstring low(exePath, sz);
                             std::transform(low.begin(), low.end(), low.begin(), ::towlower);
+                            // Item 10C 修复：移除 qq.exe/tim.exe 的原始位置微动检测（NTQQ 拖动/吸附/DPI重排极易引发假红点风暴）
                             if (notif_layout::IsWeChatProcessPath(low) ||
-                                low.find(L"qq.exe") != std::wstring::npos ||
-                                low.find(L"tim.exe") != std::wstring::npos ||
                                 low.find(L"feishu.exe") != std::wstring::npos ||
                                 low.find(L"dingtalk.exe") != std::wstring::npos) {
                                 isChatApp = true;
@@ -1269,7 +1593,8 @@ void CALLBACK NotificationFeed::ToastWinEventProc(HWINEVENTHOOK, DWORD event, HW
 }
 
 bool NotificationFeed::SuppressVisibleNativeToasts() {
-    if (!m_suppressionEnabled && !g_relocateThirdParty.load()) return false;
+    if (!m_state) return false;
+    if (!m_suppressionEnabled) return false;
     bool suppressed = false;
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -1277,8 +1602,6 @@ bool NotificationFeed::SuppressVisibleNativeToasts() {
             if (g_suppressNative.load() && IsWindowsNativeToastPopup(hwnd)) {
                 HideNativeToastHwnd(hwnd);
                 *reinterpret_cast<bool*>(lp) = true;
-            } else {
-                TryRelocateThirdPartyBottomRightPopup(hwnd, EVENT_OBJECT_SHOW);
             }
             return TRUE;
         },
@@ -1287,36 +1610,11 @@ bool NotificationFeed::SuppressVisibleNativeToasts() {
 }
 
 bool NotificationFeed::PollWpnFileChanged() {
-    const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData);
-    if (localApp.empty()) return false;
-
-    auto readStamp = [](const std::wstring& path) -> ULONGLONG {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
-        const ULONGLONG ft = (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                             fad.ftLastWriteTime.dwLowDateTime;
-        const ULONGLONG sz = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        return ft ^ (sz * 2654435761ull);
-    };
-
-    const std::wstring base = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
-    ULONGLONG stamp = readStamp(base) ^ (readStamp(base + L"-wal") << 1);
-
-    // 关键修复：读取 wpndatabase.db-shm 前 96 字节 WAL-index 头（捕获内存映射写入但 NTFS 时间戳未变的最新通知！）
-    HANDLE hShm = CreateFileW((base + L"-shm").c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hShm != INVALID_HANDLE_VALUE) {
-        uint64_t shmHdr[12]{};
-        DWORD got = 0;
-        if (ReadFile(hShm, shmHdr, sizeof(shmHdr), &got, nullptr) && got >= 48) {
-            for (size_t i = 0; i < got / sizeof(uint64_t); ++i) {
-                stamp ^= (shmHdr[i] + 0x9E3779B97F4A7C15ull + (stamp << 6) + (stamp >> 2));
-            }
-        }
-        CloseHandle(hShm);
-    }
-
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return false;
+#else
+    if (!m_state) return false;
+    const ULONGLONG stamp = ComputeWpnDatabaseStamp();
     if (stamp == 0) return false;
     if (m_lastWpnStamp == 0) {
         m_lastWpnStamp = stamp;
@@ -1327,11 +1625,16 @@ bool NotificationFeed::PollWpnFileChanged() {
         return true;
     }
     return false;
+#endif
 }
 
 void NotificationFeed::ConfigureNativeToastSuppression(bool enabled, HWND notifyHwnd, UINT notifyMsg,
                                                        bool relocateThirdParty, bool menuBarVisible,
                                                        UINT attentionMsg, UINT shakeAlertMsg) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return;
+#else
+    if (!m_state) return;
     m_suppressionEnabled = enabled;
     g_suppressNative.store(enabled);
     g_relocateThirdParty.store(relocateThirdParty);
@@ -1351,16 +1654,32 @@ void NotificationFeed::ConfigureNativeToastSuppression(bool enabled, HWND notify
             UnhookWinEvent(m_toastHook);
             m_toastHook = nullptr;
         }
+        if (m_toastLocHook) {
+            UnhookWinEvent(m_toastLocHook);
+            m_toastLocHook = nullptr;
+        }
         if (m_uncloakHook) {
             UnhookWinEvent(m_uncloakHook);
             m_uncloakHook = nullptr;
         }
         return;
     }
+    // Item 15 核心修复：严禁注册跨越 0x8000..0x800C 的宽泛区间钩子！
+    // 原先包含 EVENT_OBJECT_FOCUS / SELECTION / STATECHANGE / VALUECHANGE / NAMECHANGE 会强制
+    // Microsoft Word 在按 Ctrl+P 打开 Backstage (FullpageUIHost / NetUIHWND) 时同步实例化庞大无障碍树并卡死在打印驱动查询！
+    // 现精准拆分为 0x8000..0x8002 (CREATE..SHOW) 与单点 0x800B (LOCATIONCHANGE) 两个窄钩子。
     if (!m_toastHook) {
-        m_toastHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, nullptr,
+        m_toastHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, nullptr,
                                       &NotificationFeed::ToastWinEventProc, 0, 0,
                                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+    if ((relocateThirdParty || shakeAlertMsg != 0) && !m_toastLocHook) {
+        m_toastLocHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                         &NotificationFeed::ToastWinEventProc, 0, 0,
+                                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    } else if (!relocateThirdParty && shakeAlertMsg == 0 && m_toastLocHook) {
+        UnhookWinEvent(m_toastLocHook);
+        m_toastLocHook = nullptr;
     }
     if (!m_uncloakHook) {
         m_uncloakHook = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
@@ -1368,9 +1687,13 @@ void NotificationFeed::ConfigureNativeToastSuppression(bool enabled, HWND notify
                                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     SuppressVisibleNativeToasts();
+#endif
 }
 
 void NotificationFeed::RequestRefresh() {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return;
+#else
     if (!m_state) return;
     m_state->refreshQueued.store(true);
     bool expected = false;
@@ -1398,6 +1721,7 @@ void NotificationFeed::RequestRefresh() {
             state->refreshing.store(false);
         }
     }).detach();
+#endif
 }
 
 void NotificationFeed::RefreshWorker(const std::shared_ptr<SharedState>& state) {
@@ -1419,6 +1743,8 @@ void NotificationFeed::RefreshWorker(const std::shared_ptr<SharedState>& state) 
     std::deque<SystemNotificationItem> historyToSave;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
+        state->clearedBeforeFileTime = ValidNotificationClearTime(
+            state->clearedBeforeFileTime, CurrentSystemFileTime());
         wakeHwnd = state->notifyHwnd;
         wakeMsg = state->notifyMsg;
 
@@ -1440,14 +1766,14 @@ void NotificationFeed::RefreshWorker(const std::shared_ptr<SharedState>& state) 
             recordSeenApp(item.appName);
             if (notif_layout::MatchesMutedNotificationApp(item.appName, item.appId, item.exePath,
                                                           state->mutedApps)) {
-                state->seenIds.insert(item.id);
+                state->seenIds.insert(NotificationCardId(item));
                 continue;
             }
             const uint64_t fp = ItemFingerprint(item);
-            if (notif_layout::ShouldSuppressNotification(item.id, fp, item.arrivalFileTime,
+            if (notif_layout::ShouldSuppressNotification(NotificationDismissId(item), fp, item.arrivalFileTime,
                                                          state->dismissedIds, state->dismissedFingerprints,
                                                          state->clearedBeforeFileTime)) {
-                state->seenIds.insert(item.id);
+                state->seenIds.insert(NotificationCardId(item));
                 continue;
             }
             activeSurvivors.push_back(std::move(item));
@@ -1461,15 +1787,29 @@ void NotificationFeed::RefreshWorker(const std::shared_ptr<SharedState>& state) 
             }
         }
 
+        std::unordered_set<uint64_t> missingBody;
+        for (const auto& previous : state->items) {
+            if (previous.body.empty()) missingBody.insert(NotificationCardId(previous));
+        }
         std::vector<SystemNotificationItem> filtered;
         filtered.reserve(activeSurvivors.size());
         for (auto& item : activeSurvivors) {
-            if (state->initializedSeen && state->seenIds.count(item.id) == 0) {
+            const bool enriched = !item.body.empty() && missingBody.count(NotificationCardId(item)) != 0;
+            if (state->initializedSeen && (enriched || state->seenIds.count(NotificationCardId(item)) == 0)) {
+                auto& queue = state->pendingBanners;
+                queue.erase(std::remove_if(queue.begin(), queue.end(),
+                    [&](const auto& entry) { return SameNotificationRecord(entry, item); }), queue.end());
+                if (queue.size() >= 64) queue.pop_front();
                 state->pendingBanners.push_back(item);
                 hasNewBanner = true;
             }
-            state->seenIds.insert(item.id);
+            state->seenIds.insert(NotificationCardId(item));
             filtered.push_back(std::move(item));
+        }
+        if (state->seenIds.size() > 4096) {
+            state->seenIds.clear();
+            for (const auto& item : filtered) state->seenIds.insert(NotificationCardId(item));
+            for (const auto& item : state->historyItems) state->seenIds.insert(NotificationCardId(item));
         }
         state->initializedSeen = true;
         state->items = std::move(filtered);
@@ -1505,13 +1845,15 @@ bool NotificationFeed::PopNewBanner(SystemNotificationItem& outItem) {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     if (m_state->pendingBanners.empty()) return false;
     outItem = std::move(m_state->pendingBanners.front());
-    m_state->pendingBanners.erase(m_state->pendingBanners.begin());
+    m_state->pendingBanners.pop_front();
     return true;
 }
 
-void NotificationFeed::Dismiss(uint64_t id) {
-    if (!m_state) return;
+void NotificationFeed::Dismiss(const SystemNotificationItem& target) {
+    if (!m_state || !target.id) return;
     uint32_t winrtId = 0;
+    int64_t winrtTime = 0;
+    std::wstring winrtApp;
     std::deque<SystemNotificationItem> histSnap;
     std::unordered_set<uint64_t> idsSnap;
     std::unordered_set<uint64_t> fpsSnap;
@@ -1520,35 +1862,36 @@ void NotificationFeed::Dismiss(uint64_t id) {
     uint64_t dismissedSeq = 0;
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
-        if (id != 0) m_state->dismissedIds.insert(id);
-        uint64_t targetFp = 0;
-
+        const auto selected = [&](const SystemNotificationItem& row) {
+            return SameNotificationRecord(target, row);
+        };
+        auto& pending = m_state->pendingBanners;
+        pending.erase(std::remove_if(pending.begin(), pending.end(), selected), pending.end());
+        auto remember = [&](const SystemNotificationItem& row) {
+            RecordDismissedFifo(m_state->dismissedIds, m_state->dismissedIdOrder,
+                                NotificationDismissId(row), kMaxDismissedEntries);
+            RecordDismissedFifo(m_state->dismissedFingerprints, m_state->dismissedFpOrder,
+                                ItemFingerprint(row), kMaxDismissedEntries);
+        };
+        bool removed = false;
         for (auto it = m_state->items.begin(); it != m_state->items.end();) {
-            if (it->id == id) {
-                if (it->winrtId != 0) winrtId = it->winrtId;
-                targetFp = ItemFingerprint(*it);
-                m_state->dismissedFingerprints.insert(targetFp);
-                it = m_state->items.erase(it);
-            } else {
-                ++it;
+            if (!selected(*it)) { ++it; continue; }
+            if (it->winrtId != 0) {
+                winrtId = it->winrtId;
+                winrtTime = it->arrivalFileTime;
+                winrtApp = it->appId;
             }
+            remember(*it);
+            it = m_state->items.erase(it);
+            removed = true;
         }
         for (auto it = m_state->historyItems.begin(); it != m_state->historyItems.end();) {
-            const uint64_t fp = ItemFingerprint(*it);
-            if (it->id == id || (targetFp != 0 && fp == targetFp)) {
-                if (it->id != 0) m_state->dismissedIds.insert(it->id);
-                m_state->dismissedFingerprints.insert(fp);
-                it = m_state->historyItems.erase(it);
-            } else {
-                ++it;
-            }
+            if (!selected(*it)) { ++it; continue; }
+            remember(*it);
+            it = m_state->historyItems.erase(it);
+            removed = true;
         }
-        while (m_state->dismissedIds.size() > kMaxDismissedEntries) {
-            m_state->dismissedIds.erase(m_state->dismissedIds.begin());
-        }
-        while (m_state->dismissedFingerprints.size() > kMaxDismissedEntries) {
-            m_state->dismissedFingerprints.erase(m_state->dismissedFingerprints.begin());
-        }
+        if (!removed) return; // A stale press must not suppress a future record.
         histSnap = m_state->historyItems;
         idsSnap = m_state->dismissedIds;
         fpsSnap = m_state->dismissedFingerprints;
@@ -1560,25 +1903,28 @@ void NotificationFeed::Dismiss(uint64_t id) {
     // 零阻塞后台落盘，通过单调版本号杜绝旧快照覆盖 ClearAll，且 RAII 守卫 WinRT apartment
     auto persistGuard = AcquirePersistTaskGuard();
     std::thread([histSnap = std::move(histSnap), idsSnap = std::move(idsSnap),
-                 fpsSnap = std::move(fpsSnap), clearedFtSnap, winrtId, histSeq, dismissedSeq,
+                 fpsSnap = std::move(fpsSnap), clearedFtSnap, winrtId, winrtTime, winrtApp = std::move(winrtApp), histSeq, dismissedSeq,
                  persistGuard = std::move(persistGuard)]() {
         ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
         SavePersistedHistory(histSnap, histSeq);
         SavePersistedDismissed(idsSnap, fpsSnap, clearedFtSnap, dismissedSeq);
+#if !defined(MACDOCK_TEST_SOURCE_ROOT) && !defined(MACDOCK_INTERNAL_VERIFY)
         if (winrtId != 0) {
             try {
                 if (const auto l = wunm::UserNotificationListener::Current()) {
-                    l.RemoveNotification(winrtId);
+                    RemoveNotificationIfCurrent(l, {winrtId, winrtTime, winrtApp});
                 }
             } catch (...) {
+                LOG(L"NotificationFeed: system item unavailable; dismissal was local only.");
             }
         }
+#endif
     }).detach();
 }
 
 void NotificationFeed::ClearAll() {
     if (!m_state) return;
-    bool hadWinRt = false;
+    std::vector<NotificationRemovalReceipt> systemRows;
     std::deque<SystemNotificationItem> emptyHist;
     std::unordered_set<uint64_t> idsSnap;
     std::unordered_set<uint64_t> fpsSnap;
@@ -1587,29 +1933,25 @@ void NotificationFeed::ClearAll() {
     uint64_t dismissedSeq = 0;
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
-        int64_t maxFt = CurrentSystemFileTime();
+        const int64_t clickedAt = CurrentSystemFileTime();
         for (const auto& it : m_state->items) {
-            if (it.id != 0) m_state->dismissedIds.insert(it.id);
-            m_state->dismissedFingerprints.insert(ItemFingerprint(it));
-            if (it.arrivalFileTime > maxFt) maxFt = it.arrivalFileTime;
-            if (it.winrtId != 0) hadWinRt = true;
+            RecordDismissedFifo(m_state->dismissedIds, m_state->dismissedIdOrder, NotificationDismissId(it), kMaxDismissedEntries);
+            RecordDismissedFifo(m_state->dismissedFingerprints, m_state->dismissedFpOrder, ItemFingerprint(it),
+                                kMaxDismissedEntries);
+            if (it.winrtId && it.arrivalFileTime > 0)
+                systemRows.push_back({it.winrtId, it.arrivalFileTime, it.appId});
         }
         for (const auto& it : m_state->historyItems) {
-            if (it.id != 0) m_state->dismissedIds.insert(it.id);
-            m_state->dismissedFingerprints.insert(ItemFingerprint(it));
-            if (it.arrivalFileTime > maxFt) maxFt = it.arrivalFileTime;
+            RecordDismissedFifo(m_state->dismissedIds, m_state->dismissedIdOrder, NotificationDismissId(it), kMaxDismissedEntries);
+            RecordDismissedFifo(m_state->dismissedFingerprints, m_state->dismissedFpOrder, ItemFingerprint(it),
+                                kMaxDismissedEntries);
         }
-        m_state->clearedBeforeFileTime = std::max(m_state->clearedBeforeFileTime, maxFt);
+        m_state->clearedBeforeFileTime = clickedAt;
         m_state->items.clear();
         m_state->historyItems.clear();
         m_state->pendingBanners.clear();
+        m_state->popups.clear();
 
-        while (m_state->dismissedIds.size() > kMaxDismissedEntries) {
-            m_state->dismissedIds.erase(m_state->dismissedIds.begin());
-        }
-        while (m_state->dismissedFingerprints.size() > kMaxDismissedEntries) {
-            m_state->dismissedFingerprints.erase(m_state->dismissedFingerprints.begin());
-        }
         idsSnap = m_state->dismissedIds;
         fpsSnap = m_state->dismissedFingerprints;
         clearedFtSnap = m_state->clearedBeforeFileTime;
@@ -1619,19 +1961,30 @@ void NotificationFeed::ClearAll() {
 
     auto persistGuard = AcquirePersistTaskGuard();
     std::thread([emptyHist = std::move(emptyHist), idsSnap = std::move(idsSnap),
-                 fpsSnap = std::move(fpsSnap), clearedFtSnap, hadWinRt, histSeq, dismissedSeq,
+                 fpsSnap = std::move(fpsSnap), clearedFtSnap, systemRows = std::move(systemRows), histSeq, dismissedSeq,
                  persistGuard = std::move(persistGuard)]() {
         ScopedWinRtApartment winrtGuard(winrt::apartment_type::multi_threaded);
         SavePersistedHistory(emptyHist, histSeq);
         SavePersistedDismissed(idsSnap, fpsSnap, clearedFtSnap, dismissedSeq);
-        if (hadWinRt) {
+#if !defined(MACDOCK_TEST_SOURCE_ROOT) && !defined(MACDOCK_INTERNAL_VERIFY)
+        if (!systemRows.empty()) {
             try {
                 if (const auto l = wunm::UserNotificationListener::Current()) {
-                    l.ClearNotifications();
+                    bool partial = false;
+                    for (const auto& receipt : systemRows) {
+                        try {
+                            RemoveNotificationIfCurrent(l, receipt);
+                        } catch (...) {
+                            partial = true; // one vanished row cannot block the other receipts
+                        }
+                    }
+                    if (partial) LOG(L"NotificationFeed: some system entries were unavailable.");
                 }
             } catch (...) {
+                LOG(L"NotificationFeed: system listener unavailable; cleared local snapshot only.");
             }
         }
+#endif
     }).detach();
 }
 
@@ -1693,7 +2046,15 @@ std::vector<std::wstring> NotificationFeed::KnownAppNames() const {
 }
 
 void NotificationFeed::RecordHistoryItem(const SystemNotificationItem& item) {
-    if (!m_state) return;
+    RecordHistoryItemImpl(item,nullptr);
+}
+
+bool NotificationFeed::RecordConfigSaveReceipt(SystemNotificationItem& item) {
+    return RecordHistoryItemImpl(item,&item);
+}
+
+bool NotificationFeed::RecordHistoryItemImpl(const SystemNotificationItem& item, SystemNotificationItem* configReceipt) {
+    if (!m_state) return true;
     std::deque<SystemNotificationItem> snap;
     bool changed = false;
     uint64_t histSeq = 0;
@@ -1714,9 +2075,10 @@ void NotificationFeed::RecordHistoryItem(const SystemNotificationItem& item) {
         }
         if (notif_layout::MatchesMutedNotificationApp(item.appName, item.appId, item.exePath,
                                                       m_state->mutedApps)) {
-            return;
+            return false;
         }
-        changed = PushUniqueToHistoryFront(m_state->historyItems, item);
+        changed = configReceipt ? PushConfigSaveReceipt(m_state->historyItems,*configReceipt)
+                                : PushUniqueToHistoryFront(m_state->historyItems,item);
         if (changed) {
             snap = m_state->historyItems;
             histSeq = g_historyPersistSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1729,6 +2091,7 @@ void NotificationFeed::RecordHistoryItem(const SystemNotificationItem& item) {
             SavePersistedHistory(snap, histSeq);
         }).detach();
     }
+    return true;
 }
 
 std::vector<SystemNotificationItem> NotificationFeed::HistoryItems() const {

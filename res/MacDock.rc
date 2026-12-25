@@ -2,13 +2,18 @@
 #include <windows.h>
 #include "resource.h"
 
-IDI_APPICON       ICON   "MacDock.ico"
-IDR_DONATE_WECHAT RCDATA "donate/wechat_qr.jpg"
-IDR_DONATE_ALIPAY RCDATA "donate/alipay_qr.jpg"
+IDI_APPICON            ICON   "MacDock.ico"
+IDR_DONATE_WECHAT      RCDATA "donate/wechat_qr.jpg"
+IDR_DONATE_ALIPAY      RCDATA "donate/alipay_qr.jpg"
+IDR_ONBOARDING_SLIDE_1 RCDATA "onboarding/slide_1.jpg"
+IDR_ONBOARDING_SLIDE_2 RCDATA "onboarding/slide_2.jpg"
+IDR_ONBOARDING_SLIDE_3 RCDATA "onboarding/slide_3.jpg"
+IDR_ONBOARDING_SLIDE_4 RCDATA "onboarding/slide_4.jpg"
+IDR_ONBOARDING_SLIDE_5 RCDATA "onboarding/slide_5.jpg"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 4,0,2,0
- PRODUCTVERSION 4,0,2,0
+ FILEVERSION 4,3,1,0
+ PRODUCTVERSION 4,3,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -20,13 +25,13 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "爱运动的Cc"
-            VALUE "FileDescription", "MacDock v4.0.2 - iOS 26 液态玻璃原生 macOS 桌面体验套件"
-            VALUE "FileVersion", "4.0.2.0"
+            VALUE "FileDescription", "MacDock v4.3.1 内部测试候选 - Windows 液态玻璃桌面工具"
+            VALUE "FileVersion", "4.3.1.0"
             VALUE "InternalName", "MacDock"
             VALUE "LegalCopyright", "Copyright (C) 2026 爱运动的Cc"
             VALUE "OriginalFilename", "MacDock.exe"
             VALUE "ProductName", "MacDock"
-            VALUE "ProductVersion", "4.0.2.0"
+            VALUE "ProductVersion", "4.3.1.0"
         END
     END
     BLOCK "VarFileInfo"

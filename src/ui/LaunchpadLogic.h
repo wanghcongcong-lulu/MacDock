@@ -4,10 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace launchpad_logic {
+
+// 未显式选中时只打开当前页结果，左侧常用项不会截走回车。
+template<class Cell>
+size_t EnterTarget(const std::vector<Cell>& visible, int focused) {
+    if (focused >= 0 && static_cast<size_t>(focused) < visible.size()) return visible[focused].appIndex;
+    for (const auto& cell : visible) if (!cell.isFrequentPane) return cell.appIndex;
+    return SIZE_MAX;
+}
+
 
 // 判断后台图标加载完成通知是否真的影响当前可见页（仅当当前页存在“数据已就绪但尚未上传 GPU”的图标时才重绘），
 // 彻底消除后台扫描 480 个应用时产生的数十次无意义整屏重绘闪烁！
@@ -50,6 +60,12 @@ inline std::wstring ClassifyAppCategory(
         auto it = customOverrides.find(targetLower);
         if (it != customOverrides.end() && !it->second.empty()) return it->second;
     }
+
+    // 明确应用名先于 qq、obs 等短词。只对文件名做精确匹配，不让父目录抢先命中。
+    const auto slash = targetLower.find_last_of(L"\\/");
+    const auto leaf = std::wstring_view(targetLower).substr(slash == std::wstring::npos ? 0 : slash + 1);
+    if (leaf == L"qqmusic.exe" || nameLower == L"qqmusic" || nameLower == L"qq音乐") return kCatMedia;
+    if (leaf == L"obsidian.exe" || nameLower == L"obsidian") return kCatOffice;
 
     auto hasAny = [&](std::initializer_list<const wchar_t*> keys) {
         for (const wchar_t* k : keys) {
@@ -144,6 +160,132 @@ inline bool ShouldUseWhiteMenuBarForeground(uint8_t r, uint8_t g, uint8_t b, boo
     return pureTransparentOverDesktop ? (lum < 0.62f) : (lum < 0.50f);
 }
 
+inline float ComputeWcagContrastRatio(float lumA, float lumB) {
+    const float hi = std::max(lumA, lumB);
+    const float lo = std::min(lumA, lumB);
+    return (hi + 0.05f) / (lo + 0.05f);
+}
+
+inline uint8_t LinearLuminanceToSrgbByte(float lin) {
+    const float clamped = std::clamp(lin, 0.0f, 1.0f);
+    const float srgb = (clamped <= 0.0031308f)
+                           ? (clamped * 12.92f)
+                           : (1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(std::lround(srgb * 255.0f), 0L, 255L));
+}
+
+struct ClearGlassResolveResult {
+    bool dark = true;
+    uint8_t tintR = 16;
+    uint8_t tintG = 22;
+    uint8_t tintB = 34;
+    uint8_t tintA = 112;
+    float effectiveAlpha = 0.44f;
+};
+
+// Item 15：iOS 26 清透液态玻璃（及极光/水晶/柔雾模式）背景与白色前景文字自适应对比度解算器：
+// 根治浅色系统主题或 lume_liquid 冰晶浅白底色叠加白色文字造成的「白底白字」对比度灾难，
+// 根据背景壁纸相对亮度平滑抬升冷烟熏液态玻璃着底浓度，在保留通透毛玻璃质感的同时保证 >= 4.5:1 WCAG 对比度。
+inline ClearGlassResolveResult ResolveClearGlassSurface(const std::wstring& glassStyle,
+                                                        bool baseDark,
+                                                        uint8_t baseTintR, uint8_t baseTintG, uint8_t baseTintB,
+                                                        float effAlpha,
+                                                        bool preferLightFrost,
+                                                        bool hasBgLum,
+                                                        float bgLum) {
+    ClearGlassResolveResult out{};
+    const float clampedUserAlpha = std::clamp(effAlpha, 0.0f, 0.92f);
+    const float effectiveBgLum = hasBgLum ? std::clamp(bgLum, 0.0f, 1.0f) : 0.78f;
+    const uint8_t bgGray = LinearLuminanceToSrgbByte(effectiveBgLum);
+
+    auto solveMinAlphaForWhiteText = [&](uint8_t tr, uint8_t tg, uint8_t tb,
+                                         float minFloor, float maxCap, float targetContrast) -> float {
+        constexpr float kWhiteTextLum = 0.962f;  // #FAFBFD
+        float solved = minFloor;
+        for (float a = minFloor; a <= maxCap + 0.001f; a += 0.02f) {
+            const float ca = std::min(a, maxCap);
+            uint8_t cr = 0, cg = 0, cb = 0;
+            CompositeTintOverBackground(bgGray, bgGray, bgGray, tr, tg, tb, ca, cr, cg, cb);
+            const float compLum = ComputeRelativeLuminance(cr, cg, cb);
+            solved = ca;
+            if (ComputeWcagContrastRatio(compLum, kWhiteTextLum) >= targetContrast) {
+                break;
+            }
+        }
+        return solved;
+    };
+
+    if (glassStyle == L"zero_pure") {
+        out.dark = true;
+        out.tintR = 14;
+        out.tintG = 18;
+        out.tintB = 28;
+        const float minFloor = (clampedUserAlpha < 0.02f) ? 0.06f : 0.24f;
+        const float maxCap = (clampedUserAlpha < 0.02f) ? 0.44f : 0.56f;
+        const float needA = (effectiveBgLum > 0.34f)
+                                ? solveMinAlphaForWhiteText(out.tintR, out.tintG, out.tintB, minFloor, maxCap, 4.2f)
+                                : minFloor;
+        out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, needA), minFloor, 0.86f);
+    } else if (glassStyle == L"aurora_prism") {
+        out.dark = true;
+        out.tintR = 18;
+        out.tintG = 28;
+        out.tintB = 52;
+        const float needA = solveMinAlphaForWhiteText(out.tintR, out.tintG, out.tintB, 0.28f, 0.62f, 4.8f);
+        out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, needA), 0.28f, 0.92f);
+    } else if (glassStyle == L"frosted_silk") {
+        out.dark = (clampedUserAlpha < 0.44f) ? true : baseDark;
+        if (out.dark) {
+            const float baseLum = ComputeRelativeLuminance(baseTintR, baseTintG, baseTintB);
+            if (baseLum > 0.08f) {
+                out.tintR = 18;
+                out.tintG = 24;
+                out.tintB = 36;
+            } else {
+                out.tintR = baseTintR;
+                out.tintG = baseTintG;
+                out.tintB = baseTintB;
+            }
+            const float needA = solveMinAlphaForWhiteText(out.tintR, out.tintG, out.tintB, 0.30f, 0.62f, 4.8f);
+            out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, needA), 0.30f, 0.92f);
+        } else {
+            out.tintR = baseTintR;
+            out.tintG = baseTintG;
+            out.tintB = baseTintB;
+            out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, 0.66f), 0.66f, 0.92f);
+        }
+    } else {
+        // 默认 "ios26_clear" 与 "sync_dock"
+        const bool explicitLightFrost = (glassStyle == L"sync_dock")
+                                            ? (!baseDark && clampedUserAlpha >= 0.42f)
+                                            : (preferLightFrost && clampedUserAlpha >= 0.50f);
+        out.dark = !explicitLightFrost;
+        if (out.dark) {
+            const float baseLum = ComputeRelativeLuminance(baseTintR, baseTintG, baseTintB);
+            if (glassStyle == L"ios26_clear" || baseLum > 0.08f) {
+                // 采用冷调烟熏液态深玻璃基底，绝不在白字模式下残留亮白冰晶底色
+                out.tintR = 16;
+                out.tintG = 22;
+                out.tintB = 34;
+            } else {
+                out.tintR = baseTintR;
+                out.tintG = baseTintG;
+                out.tintB = baseTintB;
+            }
+            const float needA = solveMinAlphaForWhiteText(out.tintR, out.tintG, out.tintB, 0.28f, 0.62f, 4.8f);
+            out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, needA), 0.28f, 0.92f);
+        } else {
+            out.tintR = (ComputeRelativeLuminance(baseTintR, baseTintG, baseTintB) < 0.65f) ? 244 : baseTintR;
+            out.tintG = (ComputeRelativeLuminance(baseTintR, baseTintG, baseTintB) < 0.65f) ? 248 : baseTintG;
+            out.tintB = (ComputeRelativeLuminance(baseTintR, baseTintG, baseTintB) < 0.65f) ? 254 : baseTintB;
+            out.effectiveAlpha = std::clamp(std::max(clampedUserAlpha, 0.68f), 0.68f, 0.92f);
+        }
+    }
+
+    out.tintA = static_cast<uint8_t>(std::clamp(std::lround(out.effectiveAlpha * 255.0f), 0L, 238L));
+    return out;
+}
+
 // 启动台网格鱼眼弹簧放大计算（#3 复刻 Dock 栏丝滑弹簧鱼眼缩放 + 上浮 + 邻位微推开效果）
 struct GridFisheyeTarget {
     float scale = 1.0f;
@@ -230,6 +372,8 @@ struct PaginationLayoutDip {
     float dotsStartX = 0.0f;
     float dotCenterY = 0.0f;
     float dotSlotW = 18.0f;
+    int dotFirstPage = 0;
+    int dotVisibleCount = 1;
 };
 
 inline PaginationLayoutDip ComputePaginationLayout(float widthDip, float heightDip, bool windowed,
@@ -261,7 +405,20 @@ inline PaginationLayoutDip ComputePaginationLayout(float widthDip, float heightD
     lay.botPrevW = 28.0f;
     lay.botNextW = 28.0f;
 
-    const float dotsTotalW = static_cast<float>(lay.totalPages) * lay.dotSlotW;
+    // 32+ 页在窄窗口下自动滑动窗口折叠圆点，确保页码胶囊绝不溢出窗口左右边界
+    const float availBarW = std::max(150.0f, widthDip - 240.0f);
+    const int maxDotsByWidth =
+        std::clamp(static_cast<int>(std::floor((availBarW - lay.botPrevW - lay.botNextW - 12.0f) / lay.dotSlotW)),
+                   5, 15);
+    lay.dotVisibleCount = std::min(lay.totalPages, maxDotsByWidth);
+    if (lay.totalPages <= lay.dotVisibleCount) {
+        lay.dotFirstPage = 0;
+    } else {
+        lay.dotFirstPage =
+            std::clamp(lay.currentPage - lay.dotVisibleCount / 2, 0, lay.totalPages - lay.dotVisibleCount);
+    }
+
+    const float dotsTotalW = static_cast<float>(lay.dotVisibleCount) * lay.dotSlotW;
     lay.barW = lay.botPrevW + dotsTotalW + lay.botNextW + 12.0f;
     lay.barX = (widthDip - lay.barW) * 0.5f;
     lay.botPrevX = lay.barX + 2.0f;
@@ -300,12 +457,13 @@ inline PaginationHitResult HitTestPagination(const PaginationLayoutDip& lay, flo
             res.targetPage = lay.canNext ? (lay.currentPage + 1) : lay.currentPage;
             return res;
         }
-        const int dotIdx = std::clamp(static_cast<int>((dipX - lay.dotsStartX) / lay.dotSlotW), 0,
-                                      lay.totalPages - 1);
+        const int localIdx = std::clamp(static_cast<int>((dipX - lay.dotsStartX) / lay.dotSlotW), 0,
+                                        std::max(0, lay.dotVisibleCount - 1));
+        const int dotPage = std::clamp(lay.dotFirstPage + localIdx, 0, lay.totalPages - 1);
         res.kind = PaginationHitKind::PageDot;
         if (lay.totalPages > 1) {
             res.enabled = true;
-            res.targetPage = (dotIdx != lay.currentPage) ? dotIdx : ((lay.currentPage + 1) % lay.totalPages);
+            res.targetPage = (dotPage != lay.currentPage) ? dotPage : ((lay.currentPage + 1) % lay.totalPages);
         } else {
             res.enabled = false;
             res.targetPage = 0;

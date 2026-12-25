@@ -11,9 +11,15 @@ struct ResolvedAppIdentity {
     std::wstring exeNameLower;  // 小写文件名（如 "msedge.exe"）
     std::wstring aumidLower;    // 小写 UWP / Win32 AUMID（如适用）
     std::wstring canonicalKey;  // 跨渠道统一应用别名键（如 "wechat", "douyin", "qq", "telegram"）
+    bool hasEntryArguments = false; // 已知有参数或快捷方式参数不可读。仅保留原入口，不复制参数内容。
 };
 
 namespace AppResolver {
+
+// 两个已知的同名桌面程序不能仅凭文件名或共享 AppUserModelID 合并。
+bool DifferentInstallations(const std::wstring& left, const std::wstring& right);
+bool UseDesktopPath(const std::wstring& exeLower, const std::wstring& aumidLower);
+
 
 // 规范化路径（展开环境变量、小写化）。
 std::wstring NormalizeLower(const std::wstring& s);
@@ -59,6 +65,11 @@ std::wstring FriendlyNameForPath(const std::wstring& path);
 // 判断两个身份是否属于同一个应用程序。
 bool Matches(const ResolvedAppIdentity& pinned, const std::wstring& winExeLower,
              const std::wstring& winAumidLower, const std::wstring& winDisplayName = L"");
+
+// UI grouping may use a family alias or label. Dispatch must have a compatible
+// image or app ID, and must not pick a sibling installation of a chat client.
+bool MatchesActivationTarget(const ResolvedAppIdentity& pinned, const std::wstring& winExe,
+                             const std::wstring& winAumid);
 
 // 严格判断 Edge/Chrome 窗口 AUMID 是否为独立安装的 PWA 应用（区别于普通浏览器主窗及多 Profile 窗口）。
 bool IsBrowserPwaAumid(const std::wstring& aumidLower, const std::wstring& exeNameLower = L"");

@@ -6,6 +6,20 @@
 
 namespace IconCache {
 
+// A background extractor can outlive the UI owner. Bind its directory snapshot
+// only for this scope; never change the cache selected on the UI thread.
+std::wstring CaptureDirectory();
+class ScopedDirectory {
+public:
+    explicit ScopedDirectory(const std::wstring& dir);
+    ScopedDirectory(std::wstring&&) = delete;
+    ScopedDirectory(const ScopedDirectory&) = delete;
+    ScopedDirectory& operator=(const ScopedDirectory&) = delete;
+    ~ScopedDirectory();
+private:
+    const std::wstring* previous_;
+};
+
 // 初始化磁盘缓存目录（通常为 %LOCALAPPDATA%\MacDock\cache）。
 void Init(const std::wstring& cacheDir);
 

@@ -1,11 +1,10 @@
 ﻿<#
-  MacDock v4.0.0 一键干净编译、多资源打包、官方旗舰安装程序生成与本机无缝升级脚本
+  MacDock 内部候选构建与打包
   用法：
-    powershell -ExecutionPolicy Bypass -File .\package_release.ps1
-    powershell -ExecutionPolicy Bypass -File .\package_release.ps1 -Version 4.0.0 -Clean -InstallLive
+    powershell -ExecutionPolicy Bypass -File .\package_release.ps1 -Version 4.3.1 -SkipWebsiteSync
 #>
 param(
-    [string]$Version = '4.0.2',
+    [string]$Version = '4.3.1',
     [string]$ReleaseNotes = '',
     [string]$SignThumbprint = $env:MACDOCK_SIGN_THUMBPRINT,
     [switch]$Clean,
@@ -18,7 +17,7 @@ $root = $PSScriptRoot
 $dist = Join-Path $root 'dist'
 $webDl = Join-Path $root 'website\downloads'
 New-Item -ItemType Directory -Force $dist | Out-Null
-New-Item -ItemType Directory -Force $webDl | Out-Null
+if (-not $SkipWebsiteSync) { New-Item -ItemType Directory -Force $webDl | Out-Null }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $verParts = $Version.Split('.')
@@ -79,6 +78,17 @@ Sync-RegexInFile (Join-Path $root 'installer\setup.manifest') @{
     '<assemblyIdentity version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" processorArchitecture="amd64" name="Cc\.MacDock\.Setup"' = "<assemblyIdentity version=`"$rcVerDot`" processorArchitecture=`"amd64`" name=`"Cc.MacDock.Setup`""
     'MacDock v[0-9]+\.[0-9]+\.[0-9]+ Installer' = "MacDock v$Version Installer"
 }
+Sync-RegexInFile (Join-Path $root 'installer\uninstall.rc') @{
+    'FILEVERSION [0-9]+,[0-9]+,[0-9]+,[0-9]+'        = "FILEVERSION $rcVerComma"
+    'PRODUCTVERSION [0-9]+,[0-9]+,[0-9]+,[0-9]+'     = "PRODUCTVERSION $rcVerComma"
+    'MacDock v[0-9]+\.[0-9]+\.[0-9]+'                = "MacDock v$Version"
+    'VALUE "FileVersion", "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"'    = "VALUE `"FileVersion`", `"$rcVerDot`""
+    'VALUE "ProductVersion", "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' = "VALUE `"ProductVersion`", `"$rcVerDot`""
+}
+Sync-RegexInFile (Join-Path $root 'installer\uninstall.manifest') @{
+    '<assemblyIdentity version="[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" processorArchitecture="amd64" name="Cc\.MacDock\.Uninstall"' = "<assemblyIdentity version=`"$rcVerDot`" processorArchitecture=`"amd64`" name=`"Cc.MacDock.Uninstall`""
+    'MacDock v[0-9]+\.[0-9]+\.[0-9]+ Uninstaller' = "MacDock v$Version Uninstaller"
+}
 Sync-RegexInFile (Join-Path $root 'tests\LayoutTests.cpp') @{
     'std::wstring\(kMacDockVersionW\) == L"[0-9]+\.[0-9]+\.[0-9]+"' = "std::wstring(kMacDockVersionW) == L`"$Version`""
     'CompareSemver\(kMacDockVersionStr, L"[0-9]+\.[0-9]+\.[0-9]+"'  = "CompareSemver(kMacDockVersionStr, L`"$Version`""
@@ -87,8 +97,8 @@ Sync-RegexInFile (Join-Path $root 'README.md') @{
     'MacDock v[0-9]+\.[0-9]+\.[0-9]+'                        = "MacDock v$Version"
     'Version-v[0-9]+\.[0-9]+\.[0-9]+-0A84FF'                 = "Version-v$Version-0A84FF"
     'v[0-9]+\.[0-9]+\.[0-9]+ 开发者日志'                      = "v$Version 开发者日志"
+    'v[0-9]+\.[0-9]+\.[0-9]+ 更新日志'                        = "v$Version 更新日志"
     'CHANGELOG-v[0-9]+\.[0-9]+\.[0-9]+\.md'                  = "CHANGELOG-v$Version.md"
-    'MacDock-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe'          = "MacDock-Setup-$Version-x64.exe"
     '-Version [0-9]+\.[0-9]+\.[0-9]+'                        = "-Version $Version"
 }
 
@@ -127,6 +137,12 @@ if (Test-Path (Join-Path $root 'LICENSE')) {
 }
 if (Test-Path (Join-Path $root 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item (Join-Path $root 'THIRD_PARTY_NOTICES.md') $stageDir -Force
+}
+$licStage = Join-Path $stageDir 'licenses'
+New-Item -ItemType Directory -Force $licStage | Out-Null
+$minizLic = Join-Path $root 'third_party\miniz\LICENSE'
+if (Test-Path $minizLic) {
+    Copy-Item $minizLic (Join-Path $licStage 'miniz_LICENSE.txt') -Force
 }
 
 $wpStage = Join-Path $stageDir 'wallpapers\thumbs'
@@ -169,12 +185,58 @@ Copy-Item $islandSrc (Join-Path $islandStage 'MacDockIsland.exe') -Force
 Invoke-OptionalAuthenticodeSign (Join-Path $stageDir 'MacDock.exe')
 Invoke-OptionalAuthenticodeSign (Join-Path $islandStage 'MacDockIsland.exe')
 
-# 3. 压缩生成 setup_payload.zip 与绿色便携压缩包，并编译自定义路径安装程序（try/finally 保证失败必清 setup_payload.zip）
+# 根据随包资源生成卸载清单。主程序和卸载器另由退出流程处理。
+$bundledFiles = Get-ChildItem -LiteralPath $stageDir -File -Recurse | ForEach-Object {
+    $relative = $_.FullName.Substring($stageDir.Length + 1).Replace('\', '/')
+    if ($relative.Contains('/')) {
+        '        L"' + $relative + '",'
+    }
+} | Sort-Object
+[System.IO.File]::WriteAllLines((Join-Path $root 'installer\BundledFiles.inc'), [string[]]$bundledFiles, $utf8NoBom)
+
+# 3. 导入 MSVC x64 工具链 -> 先编独立轻量卸载器 MacDock-Uninstall.exe 打包入载荷 -> 再编内置 miniz 安装程序
 $instDir = Join-Path $root 'installer'
 $payloadZip = Join-Path $instDir 'setup_payload.zip'
 $setupOut = Join-Path $dist "MacDock-Setup-$Version-x64.exe"
+$uninstStageOut = Join-Path $stageDir 'MacDock-Uninstall.exe'
+$minizC = Join-Path $root 'third_party\miniz\miniz.c'
+if (-not (Test-Path $minizC)) {
+    throw "ERROR: Missing embedded ZIP engine at $minizC"
+}
+
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+$envDump = cmd /s /c "`"$vcvars`" >nul 2>&1 && set"
+foreach ($line in $envDump) {
+    if ($line -match '^([^=]+)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
+[Environment]::SetEnvironmentVariable('VSLANG', '1033', 'Process')
 
 try {
+    # 3.1 编译独立轻量卸载程序（~300 KB，无 payload，零 20MB 自拷贝虚胖！）
+    Push-Location $instDir
+    try {
+        rc.exe /nologo /fo uninstall.res uninstall.rc
+        if ($LASTEXITCODE -ne 0) { throw 'rc.exe (uninstall.rc) failed.' }
+        cl.exe /nologo /O2 /MT /W4 /EHsc /utf-8 /std:c++20 /guard:cf /DMACDOCK_UNINSTALLER_ONLY /Fo:uninstall_main.obj setup_main.cpp uninstall.res `
+            user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib taskschd.lib version.lib rstrtmgr.lib uuid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib `
+            /link /SUBSYSTEM:WINDOWS /RELEASE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /guard:cf /MANIFESTUAC:NO /MANIFEST:EMBED /MANIFESTINPUT:uninstall.manifest "/OUT:$uninstStageOut"
+        if ($LASTEXITCODE -ne 0) { throw 'cl.exe lightweight uninstaller build failed.' }
+        Invoke-OptionalAuthenticodeSign $uninstStageOut
+    } finally {
+        Pop-Location
+    }
+
+    $uninstInfo = Get-Item $uninstStageOut
+    if ($uninstInfo.Length -ge 2MB) {
+        throw "ERROR: Lightweight MacDock-Uninstall.exe unexpectedly large! size=$($uninstInfo.Length)"
+    }
+    Write-Host ("Lightweight Uninstaller Built : {0} ({1:N1} KB)" -f $uninstStageOut, ($uninstInfo.Length / 1KB)) -ForegroundColor Green
+
+    # 3.2 打包 payload（已包含轻量 MacDock-Uninstall.exe）
     if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
     Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $payloadZip -CompressionLevel Optimal
 
@@ -186,23 +248,14 @@ try {
     }
     Write-Host "Payload Version Audit Passed: dist & staged MacDock.exe FileVersion == $rcVerDot" -ForegroundColor Green
 
-    # 4. 导入 MSVC x64 工具链并编译自定义路径安装程序（带 setup.manifest，零序数 345 依赖）
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
-    $envDump = cmd /s /c "`"$vcvars`" >nul 2>&1 && set"
-    foreach ($line in $envDump) {
-        if ($line -match '^([^=]+)=(.*)$') {
-            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
-        }
-    }
-    [Environment]::SetEnvironmentVariable('VSLANG', '1033', 'Process')
-
+    # 4. 编译内嵌 miniz 纯内存同步解压的旗舰安装程序（带 setup.manifest，零子进程 tar.exe，零序数 345 依赖）
     Push-Location $instDir
     try {
         rc.exe /nologo /fo setup.res setup.rc
         if ($LASTEXITCODE -ne 0) { throw 'rc.exe failed.' }
-        cl.exe /nologo /O2 /MT /W4 /EHsc /utf-8 /std:c++20 /guard:cf setup_main.cpp setup.res `
+        cl.exe /nologo /c /O2 /MT /W0 /guard:cf /DMINIZ_NO_STDIO /Fo:miniz.obj "$minizC"
+        if ($LASTEXITCODE -ne 0) { throw 'cl.exe miniz.c build failed.' }
+        cl.exe /nologo /O2 /MT /W4 /EHsc /utf-8 /std:c++20 /guard:cf /DMINIZ_NO_STDIO setup_main.cpp miniz.obj setup.res `
             user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib taskschd.lib version.lib rstrtmgr.lib uuid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib `
             /link /SUBSYSTEM:WINDOWS /RELEASE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /guard:cf /MANIFESTUAC:NO /MANIFEST:EMBED /MANIFESTINPUT:setup.manifest "/OUT:$setupOut"
         if ($LASTEXITCODE -ne 0) { throw 'cl.exe installer build failed.' }
@@ -211,20 +264,22 @@ try {
         Pop-Location
     }
 } finally {
-    Remove-Item (Join-Path $instDir 'setup.res'), (Join-Path $instDir 'setup_main.obj'), $payloadZip -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $instDir 'setup.res'), (Join-Path $instDir 'setup_main.obj'), (Join-Path $instDir 'miniz.obj'), `
+        (Join-Path $instDir 'uninstall.res'), (Join-Path $instDir 'uninstall_main.obj'), $payloadZip -Force -ErrorAction SilentlyContinue
 }
 
-# 5. 校验 PE 导入表、PE 校验和与反误杀静态特征（同步覆盖 MacDock.exe、MacDockIsland.exe 与 Setup.exe），并校验体积严格 < 25 MB
+# 5. 校验 PE 导入表、PE 校验和与反误杀静态特征（同步覆盖 MacDock.exe、MacDockIsland.exe、MacDock-Uninstall.exe 与 Setup.exe），并校验体积严格 < 25 MB
 $mainExePath = Join-Path $dist 'MacDock.exe'
 $islandExePath = Join-Path $dist 'tools\DynamicIsland\MacDockIsland.exe'
 $mainImports = & dumpbin /IMPORTS $mainExePath 2>&1 | Out-String
 $islandImports = & dumpbin /IMPORTS $islandExePath 2>&1 | Out-String
+$uninstImports = & dumpbin /IMPORTS $uninstStageOut 2>&1 | Out-String
 $imports = & dumpbin /IMPORTS $setupOut 2>&1 | Out-String
-if ($imports -match 'Ordinal\s+345' -or $mainImports -match 'Ordinal\s+345' -or $islandImports -match 'Ordinal\s+345') {
+if ($imports -match 'Ordinal\s+345' -or $mainImports -match 'Ordinal\s+345' -or $islandImports -match 'Ordinal\s+345' -or $uninstImports -match 'Ordinal\s+345') {
     throw 'ERROR: Binary unexpectedly imports Ordinal 345!'
 }
-if ($imports -match 'CreateToolhelp32Snapshot|Process32First|Process32Next') {
-    throw 'ERROR: Setup.exe still imports Toolhelp32 process-scanner heuristic trigger!'
+if ($imports -match 'CreateToolhelp32Snapshot|Process32First|Process32Next' -or $uninstImports -match 'CreateToolhelp32Snapshot|Process32First|Process32Next') {
+    throw 'ERROR: Setup/Uninstaller still imports Toolhelp32 process-scanner heuristic trigger!'
 }
 $setupAscii = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($setupOut))
 if ($setupAscii -match 'ExecutionPolicy') {
@@ -233,13 +288,14 @@ if ($setupAscii -match 'ExecutionPolicy') {
 $setupHeaders = & dumpbin /HEADERS $setupOut 2>&1 | Out-String
 $mainHeaders = & dumpbin /HEADERS $mainExePath 2>&1 | Out-String
 $islandHeaders = & dumpbin /HEADERS $islandExePath 2>&1 | Out-String
-if ($setupHeaders -match '(?m)^\s*0\s+checksum' -or $mainHeaders -match '(?m)^\s*0\s+checksum' -or $islandHeaders -match '(?m)^\s*0\s+checksum') {
+$uninstHeaders = & dumpbin /HEADERS $uninstStageOut 2>&1 | Out-String
+if ($setupHeaders -match '(?m)^\s*0\s+checksum' -or $mainHeaders -match '(?m)^\s*0\s+checksum' -or $islandHeaders -match '(?m)^\s*0\s+checksum' -or $uninstHeaders -match '(?m)^\s*0\s+checksum') {
     throw 'ERROR: PE OptionalHeader CheckSum is 0 (missing /RELEASE)!'
 }
-if ($setupHeaders -notmatch 'Guard' -or $mainHeaders -notmatch 'Guard' -or $islandHeaders -notmatch 'Guard') {
+if ($setupHeaders -notmatch 'Guard' -or $mainHeaders -notmatch 'Guard' -or $islandHeaders -notmatch 'Guard' -or $uninstHeaders -notmatch 'Guard') {
     throw 'ERROR: Control Flow Guard (/guard:cf) missing from one or more PE binaries!'
 }
-Write-Host 'PE Import, CFG & Anti-Heuristic Audit Passed (MacDock.exe, MacDockIsland.exe & Setup.exe): /guard:cf Enabled, ZERO Ordinal 345, Valid PE CheckSum, Zero Dropper Heuristics.' -ForegroundColor Green
+Write-Host 'PE Import, CFG & Anti-Heuristic Audit Passed (MacDock.exe, MacDockIsland.exe, MacDock-Uninstall.exe & Setup.exe): /guard:cf Enabled, ZERO Ordinal 345, Valid PE CheckSum, Zero Dropper Heuristics.' -ForegroundColor Green
 
 $setupInfo = Get-Item $setupOut
 if ($setupInfo.Length -ge 25MB) {
@@ -280,7 +336,8 @@ if ((-not $SkipWebsiteSync) -and (Test-Path $htmlPath)) {
     $html = [regex]::Replace($html, 'WHAT''S NEW IN [0-9]+\.[0-9]+\.[0-9]+', "WHAT'S NEW IN $Version")
     $html = [regex]::Replace($html, 'COMPLETE SUITE · V[0-9]+\.[0-9]+\.[0-9]+', "COMPLETE SUITE · V$Version")
     $html = [regex]::Replace($html, 'OFFICIAL KEYNOTE FILM · V[0-9]+\.[0-9]+\.[0-9]+', "OFFICIAL KEYNOTE FILM · V$Version")
-    $html = [regex]::Replace($html, 'MAC DOCK [0-9]+\.[0-9]+\.[0-9]+ · FINAL FLAGSHIP', "MAC DOCK $Version · FINAL FLAGSHIP")
+    $html = [regex]::Replace($html, 'MAC DOCK [0-9]+\.[0-9]+\.[0-9]+ · ', "MAC DOCK $Version · ")
+    $html = [regex]::Replace($html, '桌面端 · v[0-9]+\.[0-9]+\.[0-9]+', "桌面端 · v$Version")
     $html = [regex]::Replace($html, '⚡ [0-9]+\.[0-9]+\.[0-9]+ 全部核心升级', "⚡ $Version 全部核心升级")
     $html = [regex]::Replace($html, '立即获取 [0-9]+\.[0-9]+\.[0-9]+ 安装包', "立即获取 $Version 安装包")
     $html = [regex]::Replace($html, 'NATIVE C\+\+20 ENGINE · V[0-9]+\.[0-9]+\.[0-9]+', "NATIVE C++20 ENGINE · V$Version")
@@ -318,14 +375,17 @@ if ([string]::IsNullOrWhiteSpace($effectiveNotes)) {
         if ($items.Count -eq 0) {
             foreach ($line in $clLines) {
                 if ($line -match '^-\s+(.+)$') {
-                    $clean = ($Matches[1] -replace '\*\*|`', '').Trim()
-                    if ($clean) { $items += $clean }
+                    $noteText = ($Matches[1] -replace '\*\*|`', '').Trim()
+                    if ($noteText) { $items += $noteText }
                     if ($items.Count -ge 4) { break }
                 }
             }
         }
         if ($items.Count -gt 0) {
-            $numbered = for ($i = 0; $i -lt $items.Count; $i++) { "$($i + 1)) $($items[$i])" }
+            $numbered = for ($i = 0; $i -lt $items.Count; $i++) {
+                $t = $items[$i].TrimEnd('。', '；', ';', '.')
+                "$($i + 1)) $t"
+            }
             $effectiveNotes = "MacDock v$Version 正式更新：" + ($numbered -join '；') + '。'
         }
     }
@@ -341,12 +401,17 @@ $verPayload = [ordered]@{
     tag_name          = "v$Version"
     published_at      = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
     html_url          = 'https://macdock-win.pages.dev/#download'
-    quark_url         = 'https://pan.quark.cn/s/5cda6f6ae11d'
+    quark_url         = 'https://pan.quark.cn/s/0ad379d5001c'
     quark_code        = ''
     quark_token       = ''
-    baidu_url         = 'https://pan.baidu.com/s/17rabgHIWMRt87PayMdm5WA?pwd=985q'
-    baidu_code        = '985q'
+    baidu_url         = 'https://pan.baidu.com/s/1L8-0u0ly9YJyd0B-lbi1iA?pwd=6yhe'
+    baidu_code        = '6yhe'
+    linux_version     = '4.1.0'
+    linux_quark_url   = 'https://pan.quark.cn/s/3a7f7feee5af'
+    linux_baidu_url   = 'https://pan.baidu.com/s/1mpPsZjQTjxiyIziqaCB8iQ?pwd=sh4q'
+    linux_baidu_code  = 'sh4q'
     compat_rules_url  = 'https://macdock-win.pages.dev/compat_rules.json'
+    releases_url      = 'https://macdock-win.pages.dev/releases.json'
     download_url      = "https://macdock-win.pages.dev/downloads/$expectedSetupName"
     setupSizeBytes    = $setupInfo.Length
     sha256_setup      = $setupSha
@@ -360,6 +425,75 @@ $verPayload = [ordered]@{
     )
 } | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($verJsonPath, $verPayload, $utf8NoBom)
+
+# 6.4 自动生成官网全量历史更新日志清单 website/releases.json（供官网时间线与客户端跨版本更新预览复用）
+$releasesJsonPath = Join-Path $root 'website\releases.json'
+$clFiles = Get-ChildItem -Path (Join-Path $root 'changelogs') -Filter 'CHANGELOG-v*.md' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^CHANGELOG-v([0-9]+)\.([0-9]+)\.([0-9]+)\.md$' } |
+    Sort-Object {
+        $m = [regex]::Match($_.Name, '^CHANGELOG-v([0-9]+)\.([0-9]+)\.([0-9]+)\.md$')
+        ([int]$m.Groups[1].Value * 1000000) + ([int]$m.Groups[2].Value * 1000) + [int]$m.Groups[3].Value
+    } -Descending |
+    Select-Object -First 15
+
+$releaseEntries = @()
+foreach ($cf in $clFiles) {
+    $verMatch = [regex]::Match($cf.Name, '^CHANGELOG-v([0-9]+\.[0-9]+\.[0-9]+)\.md$')
+    if (-not $verMatch.Success) { continue }
+    $rVer = $verMatch.Groups[1].Value
+    $lines = Get-Content $cf.FullName -Encoding UTF8
+    $rDate = ''
+    $rTitle = ''
+    $rBullets = @()
+    foreach ($ln in $lines) {
+        $trim = $ln.Trim()
+        if (-not $trim) { continue }
+        if (-not $rDate) {
+            if ($trim -match '([0-9]{4})-([0-9]{2})-([0-9]{2})') {
+                $rDate = "$($Matches[1])-$($Matches[2])-$($Matches[3])"
+            } elseif ($trim -match '([0-9]{4})\s*年\s*([0-9]{1,2})\s*月\s*([0-9]{1,2})\s*日') {
+                $rDate = ('{0:D4}-{1:D2}-{2:D2}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+            }
+        }
+        if (-not $rTitle -and $trim -match '^##\s+(.+)$') {
+            $rTitle = ($Matches[1] -replace '\*\*|`', '').Trim()
+        }
+        if ($trim -match '^-\s+(.+)$' -and $rBullets.Count -lt 8) {
+            $txt = ($Matches[1] -replace '\*\*|`', '').Trim()
+            if ($txt) { $rBullets += $txt }
+        }
+    }
+    if ($rBullets.Count -eq 0) {
+        foreach ($ln in $lines) {
+            $trim = $ln.Trim()
+            if ($trim -match '^###\s+(?:[0-9]+[\.、]\s*)?(.+)$' -and $rBullets.Count -lt 8) {
+                $txt = ($Matches[1] -replace '\*\*|`', '').Trim()
+                if ($txt) { $rBullets += $txt }
+            }
+        }
+    }
+    if (-not $rTitle) {
+        $rTitle = if ($rBullets.Count -gt 0) { $rBullets[0] } else { "MacDock v$rVer 正式更新" }
+        if ($rTitle.Length -gt 38) { $rTitle = $rTitle.Substring(0, 38) + '…' }
+    }
+    $rTag = '稳定性与修复'
+    if ($rVer -match '\.0\.0$') { $rTag = '大版本里程碑' }
+    elseif ($rTitle -match '液态玻璃|LiquidGlass|图标|原生化|视觉|界面|Linux') { $rTag = '视觉与体验升级' }
+    elseif ($rTitle -match '新增|首发|全新|功能') { $rTag = '新功能与优化' }
+    $releaseEntries += [ordered]@{
+        version    = $rVer
+        date       = $rDate
+        tag        = $rTag
+        title      = $rTitle
+        highlights = $rBullets
+    }
+}
+$releasesPayload = [ordered]@{
+    latest       = $Version
+    generated_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    releases     = $releaseEntries
+} | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($releasesJsonPath, $releasesPayload, $utf8NoBom)
 
 # 6.5 官网唯一官方旗舰安装包强一致性审计（严防旧版包名或便携包残留！）
 if (-not (Test-Path (Join-Path $webDl $expectedSetupName))) {
@@ -385,12 +519,17 @@ Write-Host "Official Installer : $setupOut ($setupMb, $($setupInfo.Length) bytes
 # 7. 若本机需要自动卸载老版本并安装运行新版本（保留个人配置并注册管理员零延迟开机自启计划任务）
 if ($InstallLive) {
     Write-Host "Auto-uninstalling previous version & deploying MacDock v$Version live..." -ForegroundColor Yellow
-    $proc = Start-Process -FilePath $setupOut -ArgumentList '/S /upgrade-notify' -Wait -PassThru
-    if ($proc.ExitCode -ne 0) {
-        throw "ERROR: Live installer exited with non-zero code $($proc.ExitCode)!"
-    }
     $liveDir = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MacDock' -ErrorAction SilentlyContinue).InstallLocation
+    if (-not $liveDir) {
+        $liveDir = (Get-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MacDock' -ErrorAction SilentlyContinue).InstallLocation
+    }
     if (-not $liveDir) { $liveDir = "$env:LOCALAPPDATA\Programs\MacDock" }
+    $liveDir = $liveDir.Trim().Trim('"').TrimEnd('\')
+    $cliArgs = "/S /upgrade-notify /D=`"$liveDir`""
+    $proc = Start-Process -FilePath $setupOut -ArgumentList $cliArgs -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "ERROR: Live installer exited with non-zero code $($proc.ExitCode)! (args=$cliArgs)"
+    }
     $liveExe = Join-Path $liveDir 'MacDock.exe'
     Start-Sleep -Milliseconds 1500
     if (-not (Get-Process MacDock -ErrorAction SilentlyContinue)) {

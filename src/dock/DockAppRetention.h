@@ -142,31 +142,49 @@ inline AppClickDecision SelectAppClickDecision(const std::vector<AppWindowCandid
 
     if (candidates.size() == 1) {
         const auto& only = candidates[0];
-        if (allowSingleFgMinimize && only.hwnd != 0 && only.hwnd == foregroundHwnd && !only.isMinimized) {
+        const bool onlyIsFg =
+            (foregroundHwnd != 0) ? (only.hwnd != 0 && only.hwnd == foregroundHwnd) : only.isForeground;
+        if (allowSingleFgMinimize && only.hwnd != 0 && onlyIsFg && !only.isMinimized) {
             return {AppClickAction::MinimizeHwnd, only.hwnd};
         }
         return {AppClickAction::ActivateHwnd, only.hwnd};
     }
 
-    // 多窗口按 HWND 数值固定序循环切换（先非前台主窗口，若已有本应用窗在前台则稳定顺位切换下一窗）
+    // 多窗口决策：
+    // - 若当前仅有 1 个未最小化的可见窗口且正处于前台，再次点击 Dock 图标应直接将该窗口最小化收起（绝不反把已最小化的另一窗口弹出来造成“无法收起”）；
+    // - 若有 >= 2 个未最小化的可见窗口并存，则按稳定序在未最小化窗口间切换；当轮换至最后一个未最小化窗口后再次点击，或对主窗唯一型通讯软件点击时，平滑最小化当前前台窗口。
     std::vector<size_t> stableOrder(candidates.size());
     for (size_t i = 0; i < candidates.size(); ++i) stableOrder[i] = i;
     std::sort(stableOrder.begin(), stableOrder.end(), [&](size_t a, size_t b) {
         return candidates[a].hwnd < candidates[b].hwnd;
     });
 
+    size_t unminimizedCount = 0;
+    for (const auto& c : candidates) {
+        if (!c.isMinimized) ++unminimizedCount;
+    }
+
     int fgOrderPos = -1;
     for (size_t i = 0; i < stableOrder.size(); ++i) {
         const auto& c = candidates[stableOrder[i]];
-        // 仅依据实时 foregroundHwnd 判断是否在前台（当调用方传入 0 时才回退到快照 isForeground），
-        // 彻底避免上一次 WindowTracker 刷新残留的过期 isForeground 导致点击已打开多窗应用时切错窗口或无法拉起！
         const bool isRealFg = (foregroundHwnd != 0) ? (c.hwnd == foregroundHwnd) : c.isForeground;
-        if (isRealFg) {
+        if (isRealFg && !c.isMinimized) {
             fgOrderPos = static_cast<int>(i);
             break;
         }
     }
     if (fgOrderPos >= 0) {
+        const auto& fgCand = candidates[stableOrder[static_cast<size_t>(fgOrderPos)]];
+        if (allowSingleFgMinimize && (unminimizedCount <= 1 || isWeChat)) {
+            return {AppClickAction::MinimizeHwnd, fgCand.hwnd};
+        }
+        // 在其他未最小化窗口中顺位切换
+        for (size_t step = 1; step < stableOrder.size(); ++step) {
+            const size_t nextIdx = stableOrder[(static_cast<size_t>(fgOrderPos) + step) % stableOrder.size()];
+            if (!candidates[nextIdx].isMinimized) {
+                return {AppClickAction::ActivateHwnd, candidates[nextIdx].hwnd};
+            }
+        }
         const size_t nextIdx = stableOrder[(static_cast<size_t>(fgOrderPos) + 1) % stableOrder.size()];
         return {AppClickAction::ActivateHwnd, candidates[nextIdx].hwnd};
     }

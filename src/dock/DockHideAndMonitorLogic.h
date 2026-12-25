@@ -28,22 +28,29 @@ struct DockScreenMetrics {
 };
 
 // 实时检测光标是否触碰到 Dock 所在屏幕边缘触发带（免疫 Win10/11 ZBID_SYSTEM_TOOLS 边带与 Edge 最大化遮挡）
+// Win32 monitor rectangles exclude the right and bottom pixel boundaries.
+// A guard message may originate on any display, including an adjacent one.
+inline bool OnDockMonitor(POINT p, const DockScreenMetrics& sm) {
+    return p.x >= sm.monLeftPx && p.x < sm.monRightPx && p.y >= sm.monTopPx && p.y < sm.monBottomPx;
+}
+
 inline bool IsPointAtDockWakeEdge(POINT cursorPx, const DockScreenMetrics& sm) {
+    if (!OnDockMonitor(cursorPx, sm)) return false;
     const LONG triggerPx = std::max<LONG>(6, static_cast<LONG>(std::lround(6.0f * sm.dpiScale)));
     if (sm.orientation == DockOrientation::Bottom) {
         return cursorPx.x >= sm.monLeftPx && cursorPx.x < sm.monRightPx &&
-               cursorPx.y >= sm.monBottomPx - triggerPx && cursorPx.y <= sm.monBottomPx;
+               cursorPx.y >= sm.monBottomPx - triggerPx && cursorPx.y < sm.monBottomPx;
     }
     if (sm.orientation == DockOrientation::Top) {
         return cursorPx.x >= sm.monLeftPx && cursorPx.x < sm.monRightPx &&
-               cursorPx.y >= sm.winTopPx && cursorPx.y <= sm.winTopPx + triggerPx;
+               cursorPx.y >= sm.winTopPx && cursorPx.y < sm.winTopPx + triggerPx;
     }
     if (sm.orientation == DockOrientation::Left) {
         return cursorPx.y >= sm.monTopPx && cursorPx.y < sm.monBottomPx &&
-               cursorPx.x >= sm.monLeftPx && cursorPx.x <= sm.monLeftPx + triggerPx;
+               cursorPx.x >= sm.monLeftPx && cursorPx.x < sm.monLeftPx + triggerPx;
     }
     return cursorPx.y >= sm.monTopPx && cursorPx.y < sm.monBottomPx &&
-           cursorPx.x >= sm.monRightPx - triggerPx && cursorPx.x <= sm.monRightPx;
+           cursorPx.x >= sm.monRightPx - triggerPx && cursorPx.x < sm.monRightPx;
 }
 
 // 计算 m_inputHwnd 的屏幕物理矩形：
@@ -51,13 +58,14 @@ inline bool IsPointAtDockWakeEdge(POINT cursorPx, const DockScreenMetrics& sm) {
 // 防止滑出瞬间鼠标仍停在最底边 0~12px 处却被系统误判离开窗口而投递虚假 WM_MOUSELEAVE！）
 inline RECT ComputeDockInputBoundsPx(const DockLayoutResult& layout, const DockScreenMetrics& sm,
                                      bool collapsedToEdge) {
+    if (sm.monLeftPx >= sm.monRightPx || sm.monTopPx >= sm.monBottomPx) return {};
     const LONG expandPadPx = std::max<LONG>(4, static_cast<LONG>(std::lround(6.0f * sm.dpiScale)));
     LONG left = sm.winLeftPx + static_cast<LONG>(std::floor(layout.interactiveLeft * sm.dpiScale));
     LONG top = sm.winTopPx + static_cast<LONG>(std::floor(layout.interactiveTop * sm.dpiScale));
     LONG right = sm.winLeftPx + static_cast<LONG>(std::ceil(layout.interactiveRight * sm.dpiScale));
     LONG bottom = sm.winTopPx + static_cast<LONG>(std::ceil(layout.interactiveBottom * sm.dpiScale));
 
-    const LONG edgeStripPx = std::max<LONG>(6, static_cast<LONG>(std::lround(6.0f * sm.dpiScale)));
+    const LONG edgeStripPx = std::max<LONG>(2, static_cast<LONG>(std::lround(3.0f * sm.dpiScale)));
 
     if (collapsedToEdge) {
         if (sm.orientation == DockOrientation::Bottom) {
@@ -82,25 +90,23 @@ inline RECT ComputeDockInputBoundsPx(const DockLayoutResult& layout, const DockS
             right = sm.monRightPx;
         }
     } else {
+        // Item 1 核心修复：展开态下朝向桌面/应用工作区的内侧边（底栏为 top、顶栏为 bottom、左栏为 right、右栏为 left）
+        // 严格保持 0px 外扩，绝不伸入贴近程序坞的 BS/桌面应用底部按钮区形成跨进程点击黑洞！
         if (sm.orientation == DockOrientation::Bottom) {
             left -= expandPadPx;
             right += expandPadPx;
-            top -= expandPadPx;
             bottom = sm.monBottomPx;  // 紧贴屏幕最底边，彻底根除底边距断触空隙！
         } else if (sm.orientation == DockOrientation::Top) {
             left -= expandPadPx;
             right += expandPadPx;
             top = sm.winTopPx;         // 紧贴顶边（或顶栏下沿）
-            bottom += expandPadPx;
         } else if (sm.orientation == DockOrientation::Left) {
             top -= expandPadPx;
             bottom += expandPadPx;
             left = sm.monLeftPx;       // 紧贴屏幕最左边
-            right += expandPadPx;
         } else {
             top -= expandPadPx;
             bottom += expandPadPx;
-            left -= expandPadPx;
             right = sm.monRightPx;     // 紧贴屏幕最右边
         }
     }
@@ -115,6 +121,7 @@ inline RECT ComputeDockInputBoundsPx(const DockLayoutResult& layout, const DockS
 // 判定当前光标是否位于程序坞展开后的「舒适保持区」（覆盖屏幕边缘至放大图标外扩 28 DIP 缓冲带）
 inline bool IsPointInDockComfortZone(POINT screenPt, const DockLayoutResult& layout,
                                      const DockScreenMetrics& sm) {
+    if (!OnDockMonitor(screenPt, sm)) return false;
     const LONG padPx = std::max<LONG>(16, static_cast<LONG>(std::lround(kComfortPadDip * sm.dpiScale)));
     LONG left = sm.winLeftPx + static_cast<LONG>(std::floor(layout.interactiveLeft * sm.dpiScale)) - padPx;
     LONG top = sm.winTopPx + static_cast<LONG>(std::floor(layout.interactiveTop * sm.dpiScale)) - padPx;
@@ -154,6 +161,12 @@ inline bool StepDockRevealTimers(DockRevealState& st, float dt, bool occludedHid
 
     // 1) 触边唤出判定（一旦滑出，赋予满额 kRevealInitialStaySec 初始保底停留时间，下一帧起再开始倒计时）
     if (!st.revealActive && st.revealPending) {
+        // A lost leave or queued edge event must not resurrect a hidden Dock after the pointer left.
+        if (!pointerInsideOrInComfort && !hasPopupOrDragLock) {
+            st.revealPending = false;
+            st.revealHoldSec = 0.0f;
+            return false;
+        }
         st.revealHoldSec += dt;
         if (st.revealHoldSec >= std::max(0.0f, revealDelaySec)) {
             st.revealActive = true;

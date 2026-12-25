@@ -34,8 +34,11 @@ DoubleCtrlMonitor::~DoubleCtrlMonitor() {
     Shutdown();
 }
 
-void DoubleCtrlMonitor::Initialize(HINSTANCE hInst, TriggerCallback onTriggered) {
+void DoubleCtrlMonitor::Initialize(HINSTANCE hInst, TriggerCallback onTriggered, std::function<void(DWORD)> onEscape) {
+    m_onEscape=std::move(onEscape);
     m_onTriggered = std::move(onTriggered);
+    m_detector.Reset();
+    if (m_hwnd) return;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -45,13 +48,6 @@ void DoubleCtrlMonitor::Initialize(HINSTANCE hInst, TriggerCallback onTriggered)
     RegisterClassExW(&wc);
 
     m_hwnd = CreateWindowExW(0, kDoubleCtrlClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, this);
-
-    // 启动轻量 UIA 探测工作线程
-    {
-        std::lock_guard<std::mutex> lock(m_uiaMutex);
-        m_uiaStop = false;
-    }
-    m_uiaThread = std::thread([this]() { UiaWorkerMain(); });
 
     SyncRawInputRegistration();
 }
@@ -65,15 +61,10 @@ void DoubleCtrlMonitor::Shutdown() {
         m_hwnd = nullptr;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_uiaMutex);
-        m_uiaStop = true;
-    }
-    m_uiaCv.notify_all();
-    if (m_uiaThread.joinable()) {
-        m_uiaThread.join();
-    }
+    m_detector.Reset();
+    m_gameModeSuspended = false;
     m_onTriggered = nullptr;
+    m_onEscape = nullptr;
 }
 
 void DoubleCtrlMonitor::SetEnabled(bool enabled) {
@@ -140,7 +131,7 @@ LRESULT DoubleCtrlMonitor::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             raw.header.dwType == RIM_TYPEKEYBOARD) {
             const USHORT vk = raw.data.keyboard.VKey;
             // 忽略扩展键前缀 0xFF（如 PrintScreen/Pause 附加包）
-            if (vk == 0xFF || vk == 0) return 0;
+            if (vk == 0xFF || vk == 0) return DefWindowProcW(hwnd,msg,wParam,lParam);
 
             const bool isUp = (raw.data.keyboard.Flags & RI_KEY_BREAK) != 0;
             const uint64_t nowMs = GetTickCount64();
@@ -156,6 +147,8 @@ LRESULT DoubleCtrlMonitor::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
                      0x8000) != 0;
                 if (anyMouseBtn || anyOtherMod) {
                     m_detector.Process(Ev::MouseClick, nowMs);
+                    // Suppress this chord, but finish a held Ctrl on its actual release.
+                    if (isUp) m_detector.Process(Ev::CtrlUp, nowMs);
                 } else {
                     if (m_detector.Process(isUp ? Ev::CtrlUp : Ev::CtrlDown, nowMs)) {
                         if (m_onTriggered) m_onTriggered();
@@ -164,122 +157,86 @@ LRESULT DoubleCtrlMonitor::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             } else if (!isUp) {
                 // 任意其他键按下均立即标记脏状态，彻底杜绝 Ctrl+C/V/A/Shift 等误触发
                 m_detector.Process(Ev::OtherKey, nowMs);
+                if (vk==VK_ESCAPE && m_onEscape) m_onEscape(static_cast<DWORD>(GetMessageTime()));
             }
         }
-        return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void DoubleCtrlMonitor::UiaWorkerMain() {
-    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+DoubleCtrlMonitor::UiaProbeOutcome DoubleCtrlMonitor::ReadUiaFocus() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return {};
+    struct Apartment {
+        ~Apartment() { CoUninitialize(); }
+    } apartment;
     winrt::com_ptr<IUIAutomation> uia;
-    if (SUCCEEDED(coHr)) {
-        CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(uia.put()));
-    }
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(uia.put()))))
+        return {};
+    UiaProbeOutcome outcome{};
+    if (uia) {
+        winrt::com_ptr<IUIAutomationElement> focused;
+        if (SUCCEEDED(uia->GetFocusedElement(focused.put())) && focused) {
+            CONTROLTYPEID ctrlType = 0;
+            focused->get_CurrentControlType(&ctrlType);
 
-    uint64_t lastHandled = 0;
-    while (true) {
-        uint64_t reqId = 0;
-        {
-            std::unique_lock<std::mutex> lock(m_uiaMutex);
-            m_uiaCv.wait(lock, [&]() { return m_uiaStop || m_uiaReqId != lastHandled; });
-            if (m_uiaStop) break;
-            reqId = m_uiaReqId;
-        }
-        lastHandled = reqId;
+            BOOL enabled = TRUE;
+            focused->get_CurrentIsEnabled(&enabled);
 
-        UiaProbeOutcome outcome{};
-        if (uia) {
-            winrt::com_ptr<IUIAutomationElement> focused;
-            if (SUCCEEDED(uia->GetFocusedElement(focused.put())) && focused) {
-                CONTROLTYPEID ctrlType = 0;
-                focused->get_CurrentControlType(&ctrlType);
-
-                BOOL enabled = TRUE;
-                focused->get_CurrentIsEnabled(&enabled);
-
-                VARIANT vReadOnly{};
-                VariantInit(&vReadOnly);
-                bool hasValuePattern = false;
-                bool valueReadOnly = false;
-                if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId, &vReadOnly)) &&
-                    vReadOnly.vt == VT_BOOL && vReadOnly.boolVal == VARIANT_TRUE) {
-                    hasValuePattern = true;
-                    VariantClear(&vReadOnly);
-                    if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId, &vReadOnly)) &&
-                        vReadOnly.vt == VT_BOOL) {
-                        valueReadOnly = (vReadOnly.boolVal == VARIANT_TRUE);
-                    }
-                }
+            VARIANT vReadOnly{};
+            VariantInit(&vReadOnly);
+            bool hasValuePattern = false;
+            bool valueReadOnly = false;
+            if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId, &vReadOnly)) &&
+                vReadOnly.vt == VT_BOOL && vReadOnly.boolVal == VARIANT_TRUE) {
+                hasValuePattern = true;
                 VariantClear(&vReadOnly);
-
-                VARIANT vTextEdit{};
-                VariantInit(&vTextEdit);
-                bool hasTextEditPattern = false;
-                if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_IsTextEditPatternAvailablePropertyId, &vTextEdit)) &&
-                    vTextEdit.vt == VT_BOOL && vTextEdit.boolVal == VARIANT_TRUE) {
-                    hasTextEditPattern = true;
+                if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId, &vReadOnly)) &&
+                    vReadOnly.vt == VT_BOOL) {
+                    valueReadOnly = (vReadOnly.boolVal == VARIANT_TRUE);
                 }
-                VariantClear(&vTextEdit);
+            }
+            VariantClear(&vReadOnly);
 
-                outcome.completed = true;
-                if (enabled) {
-                    if (ctrlType == UIA_EditControlTypeId) {
-                        outcome.editable = !valueReadOnly;
-                        outcome.knownNonEditable = valueReadOnly;
-                    } else if (ctrlType == UIA_DocumentControlTypeId) {
-                        // 浏览器普通网页 Document 为只读，而富文本编辑区/textarea/Word/WPS/IDE 具备 TextEditPattern 或可写 ValuePattern
-                        if (hasTextEditPattern || (hasValuePattern && !valueReadOnly)) {
-                            outcome.editable = true;
-                        } else {
-                            outcome.knownNonEditable = true;
-                        }
-                    } else if (ctrlType == UIA_ComboBoxControlTypeId && hasValuePattern && !valueReadOnly) {
+            VARIANT vTextEdit{};
+            VariantInit(&vTextEdit);
+            bool hasTextEditPattern = false;
+            if (SUCCEEDED(focused->GetCurrentPropertyValue(UIA_IsTextEditPatternAvailablePropertyId, &vTextEdit)) &&
+                vTextEdit.vt == VT_BOOL && vTextEdit.boolVal == VARIANT_TRUE) {
+                hasTextEditPattern = true;
+            }
+            VariantClear(&vTextEdit);
+
+            outcome.completed = true;
+            if (enabled) {
+                if (ctrlType == UIA_EditControlTypeId) {
+                    outcome.editable = !valueReadOnly;
+                    outcome.knownNonEditable = valueReadOnly;
+                } else if (ctrlType == UIA_DocumentControlTypeId) {
+                    // 浏览器普通网页 Document 为只读，而富文本编辑区/textarea/Word/WPS/IDE 具备 TextEditPattern 或可写 ValuePattern
+                    if (hasTextEditPattern || (hasValuePattern && !valueReadOnly)) {
                         outcome.editable = true;
-                    } else if (ctrlType == UIA_ListItemControlTypeId || ctrlType == UIA_ListControlTypeId ||
-                               ctrlType == UIA_ButtonControlTypeId || ctrlType == UIA_HyperlinkControlTypeId ||
-                               ctrlType == UIA_ImageControlTypeId || ctrlType == UIA_TabItemControlTypeId ||
-                               ctrlType == UIA_TreeItemControlTypeId || ctrlType == UIA_MenuItemControlTypeId ||
-                               ctrlType == UIA_PaneControlTypeId || ctrlType == UIA_GroupControlTypeId ||
-                               ctrlType == UIA_WindowControlTypeId) {
+                    } else {
                         outcome.knownNonEditable = true;
                     }
+                } else if (ctrlType == UIA_ComboBoxControlTypeId && hasValuePattern && !valueReadOnly) {
+                    outcome.editable = true;
+                } else if (ctrlType == UIA_ListItemControlTypeId || ctrlType == UIA_ListControlTypeId ||
+                           ctrlType == UIA_ButtonControlTypeId || ctrlType == UIA_HyperlinkControlTypeId ||
+                           ctrlType == UIA_ImageControlTypeId || ctrlType == UIA_TabItemControlTypeId ||
+                           ctrlType == UIA_TreeItemControlTypeId || ctrlType == UIA_MenuItemControlTypeId ||
+                           ctrlType == UIA_PaneControlTypeId || ctrlType == UIA_GroupControlTypeId ||
+                           ctrlType == UIA_WindowControlTypeId) {
+                    outcome.knownNonEditable = true;
                 }
             }
         }
-
-        {
-            std::lock_guard<std::mutex> lock(m_uiaMutex);
-            m_uiaResult = outcome;
-            m_uiaDoneId = reqId;
-        }
-        m_uiaDoneCv.notify_all();
     }
-
-    uia = nullptr;
-    if (SUCCEEDED(coHr)) CoUninitialize();
+    return outcome;
 }
 
 DoubleCtrlMonitor::UiaProbeOutcome DoubleCtrlMonitor::ProbeUiaFocusWithTimeout(DWORD timeoutMs) {
-    UiaProbeOutcome out{};
-    if (!m_uiaThread.joinable()) return out;
-
-    uint64_t myId = 0;
-    {
-        std::lock_guard<std::mutex> lock(m_uiaMutex);
-        myId = ++m_uiaReqId;
-    }
-    m_uiaCv.notify_one();
-
-    std::unique_lock<std::mutex> lock(m_uiaMutex);
-    if (m_uiaDoneCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                             [&]() { return m_uiaDoneId == myId || m_uiaStop; })) {
-        if (m_uiaDoneId == myId) {
-            out = m_uiaResult;
-        }
-    }
-    return out;
+    if (!m_hwnd) return {};
+    return double_ctrl_focus::Probe::Try(&DoubleCtrlMonitor::ReadUiaFocus, timeoutMs);
 }
 
 DetectedContextResult DoubleCtrlMonitor::DetectForegroundContext(HWND fgHwnd) {
@@ -334,8 +291,24 @@ DetectedContextResult DoubleCtrlMonitor::DetectForegroundContext(HWND fgHwnd) {
         }
     }
 
-    // 仅在尚未明确判断出桌面/文件对话框/Win32 光标时发起带 40ms 硬超时的 UIA 精准焦点探测
-    if (!ctx.isDesktopOrShell && !ctx.isFileDialog && !ctx.hasWin32Caret) {
+    // Item 15 + 豆包防卡死防线：
+    // 1) Microsoft Office (Word/Excel/PowerPoint) 主窗口跨进程 UIA 易与 Office STA 队列互锁；
+    // 2) 豆包 (Doubao.exe / DoubaoWork.exe) 基于 Chromium 147 多进程壳，跨进程 UIA GetFocusedElement 会触发
+    //    WM_GETOBJECT 强制激活全量 Chromium Accessibility Tree，在部分电脑上直接诱发主线程与渲染线程死锁卡死！
+    //    二者本身均为文档/AI 对话编辑上下文，跳过跨进程 UIA 探测即可安全识别且零卡死！
+    const bool isOfficeApp =
+        (ctx.classNameLower == L"opusapp" || ctx.classNameLower == L"xlmain" ||
+         ctx.classNameLower == L"pptframeclass" || ctx.classNameLower == L"fullpageuihost" ||
+         ctx.classNameLower == L"netuihwnd" || ctx.exeNameLower == L"winword.exe" ||
+         ctx.exeNameLower == L"excel.exe" || ctx.exeNameLower == L"powerpnt.exe");
+    const bool isUiaSensitiveChatApp =
+        (ctx.exeNameLower == L"doubao.exe" || ctx.exeNameLower == L"doubaowork.exe");
+    if ((isOfficeApp || isUiaSensitiveChatApp) && !ctx.hasWin32Caret) {
+        ctx.uiaEditableFocus = true;
+    }
+
+    // 仅在尚未明确判断出桌面/文件对话框/Win32 光标/Office/高敏 Chromium 应用上下文时发起带 40ms 硬超时的 UIA 精准焦点探测
+    if (!ctx.isDesktopOrShell && !ctx.isFileDialog && !ctx.hasWin32Caret && !isOfficeApp && !isUiaSensitiveChatApp) {
         const UiaProbeOutcome uia = ProbeUiaFocusWithTimeout(40);
         if (uia.completed) {
             ctx.uiaEditableFocus = uia.editable;

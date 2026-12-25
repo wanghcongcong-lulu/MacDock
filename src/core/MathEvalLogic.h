@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <cstdint>
 #include <cwctype>
 #include <iomanip>
@@ -19,6 +20,20 @@ struct CalcResult {
     std::wstring displayValue;      // 带千分位的易读展示值，如 "1,354" 或 "3.141593"
     std::wstring copyValue;         // 无千分位纯数字，可直接粘贴使用，如 "1354"
 };
+
+inline std::wstring FormatCopyValue(double value) {
+    if (value == 0.0) return L"0";
+    // 常规数保留 15 位有效数字以滤掉 0.1 + 0.2 的尾差。较大值使用可往返的最短表示，
+    // 避免按相对误差取整吞掉小数，也避免将有效的微小非零值显示为零。
+    char buffer[64]{};
+    const double magnitude = std::fabs(value);
+    const auto result = magnitude >= 1e12
+        ? std::to_chars(buffer, buffer + sizeof(buffer), value,
+                        magnitude < 1e16 ? std::chars_format::fixed : std::chars_format::general)
+        : std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 15);
+    if (result.ec != std::errc{}) return {};
+    return std::wstring(buffer, result.ptr);
+}
 
 namespace detail {
 
@@ -92,7 +107,7 @@ private:
             SkipSpaces();
             if (m_pos >= m_s.size()) break;
             const wchar_t ch = m_s[m_pos];
-            if (ch == L'*' || ch == L'/') {
+            if (ch == L'*' || ch == L'/' || ch == L'%') {
                 // 跳过 "**"（由幂运算处理）
                 if (ch == L'*' && m_pos + 1 < m_s.size() && m_s[m_pos + 1] == L'*') {
                     break;
@@ -105,11 +120,11 @@ private:
                 if (ch == L'*') {
                     lhs *= rhs;
                 } else {
-                    if (std::fabs(rhs) < 1e-15) {
+                    if (rhs == 0.0) {
                         m_ok = false;
                         return 0.0;
                     }
-                    lhs /= rhs;
+                    lhs = (ch == L'%') ? std::fmod(lhs, rhs) : lhs / rhs;
                 }
             } else if (ch == L'(') {
                 // 隐式乘法，如 2(3+4) 或 (1+2)(3+4)
@@ -150,7 +165,12 @@ private:
                     m_ok = false;
                     return 0.0;
                 }
+                if (!std::isfinite(base) || !std::isfinite(expVal)) {
+                    m_ok = false;
+                    return 0.0;
+                }
                 base = std::pow(base, expVal);
+                if (!std::isfinite(base)) m_ok = false;
                 return base;
             }
         }
@@ -178,6 +198,12 @@ private:
         while (m_ok) {
             SkipSpaces();
             if (m_pos < m_s.size() && m_s[m_pos] == L'%') {
+                // 数字、小数点或左括号作为右操作数时，留给乘除层执行取余。
+                // 末尾及加减号前仍是百分比，如 100+10%、100%+3。
+                size_t next = m_pos + 1;
+                while (next < m_s.size() && iswspace(m_s[next])) ++next;
+                if (next < m_s.size() && ((m_s[next] >= L'0' && m_s[next] <= L'9') ||
+                                          m_s[next] == L'.' || m_s[next] == L'(')) break;
                 ++m_pos;
                 m_hasOp = true;
                 val *= 0.01;
@@ -219,32 +245,40 @@ private:
         std::string numUtf8;
         bool hasDigit = false;
         bool hasDot = false;
+        bool grouped = false;
+        size_t groupLength = 0;
         while (m_pos < m_s.size()) {
             const wchar_t ch = m_s[m_pos];
             if (ch >= L'0' && ch <= L'9') {
                 numUtf8.push_back(static_cast<char>(ch));
                 hasDigit = true;
+                if (!hasDot) ++groupLength;
                 ++m_pos;
             } else if (ch == L'.' && !hasDot) {
                 numUtf8.push_back('.');
                 hasDot = true;
                 ++m_pos;
             } else if (ch == L',' && hasDigit && !hasDot) {
+                if (!groupLength || groupLength > 3 || (grouped && groupLength != 3)) {
+                    m_ok = false;
+                    return 0.0;
+                }
+                grouped = true;
+                groupLength = 0;
                 ++m_pos;
             } else {
                 break;
             }
         }
-        if (!hasDigit || m_pos == start) {
+        if (!hasDigit || m_pos == start || (grouped && groupLength != 3)) {
             m_ok = false;
             return 0.0;
         }
-        try {
-            return std::stod(numUtf8);
-        } catch (...) {
-            m_ok = false;
-            return 0.0;
-        }
+        double value = 0.0;
+        const auto end = numUtf8.data() + numUtf8.size();
+        const auto parsed = std::from_chars(numUtf8.data(), end, value, std::chars_format::fixed);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) m_ok = false;
+        return value;
     }
 
     const std::wstring& m_s;
@@ -255,28 +289,7 @@ private:
 };
 
 inline void FormatNumber(double val, std::wstring& outCopy, std::wstring& outDisplay) {
-    // 消除 -0.0 与微小 IEEE-754 误差（如 0.1 + 0.2 = 0.30000000000000004）
-    if (std::fabs(val) < 1e-12) val = 0.0;
-    const double roundedInt = std::round(val);
-    if (std::fabs(val) < 1e15 && std::fabs(val - roundedInt) < 1e-9 * std::max(1.0, std::fabs(val))) {
-        const int64_t iv = static_cast<int64_t>(roundedInt);
-        outCopy = std::to_wstring(iv);
-    } else if (std::fabs(val) >= 1e15 || (val != 0.0 && std::fabs(val) < 1e-7)) {
-        std::wostringstream oss;
-        oss << std::setprecision(10) << val;
-        outCopy = oss.str();
-    } else {
-        std::wostringstream oss;
-        oss << std::fixed << std::setprecision(10) << val;
-        std::wstring s = oss.str();
-        const size_t dot = s.find(L'.');
-        if (dot != std::wstring::npos) {
-            while (!s.empty() && s.back() == L'0') s.pop_back();
-            if (!s.empty() && s.back() == L'.') s.pop_back();
-        }
-        if (s == L"-0") s = L"0";
-        outCopy = std::move(s);
-    }
+    outCopy = FormatCopyValue(val);
 
     // 为展示值添加千分位逗号（科学计数法除外）
     if (outCopy.find(L'e') != std::wstring::npos || outCopy.find(L'E') != std::wstring::npos) {
@@ -312,7 +325,7 @@ inline std::wstring BuildPrettyExpression(const std::wstring& norm) {
             continue;
         }
         if (ch == L'+' || ch == L'-' || ch == L'*' || ch == L'/') {
-            const bool isUnary = out.empty() || out.back() == L'(' || out.back() == L' ';
+            const bool isUnary = out.empty() || out.back() == L'(' || out.back() == L' ' || out.back() == L'^';
             const wchar_t sym = (ch == L'*') ? L'×' : (ch == L'/' ? L'÷' : ch);
             if (isUnary && (ch == L'+' || ch == L'-')) {
                 out.push_back(sym);

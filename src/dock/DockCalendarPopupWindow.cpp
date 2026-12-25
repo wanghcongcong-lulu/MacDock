@@ -20,6 +20,7 @@ constexpr float kPanelH = 398.0f;
 constexpr float kShadowPad = 14.0f;
 constexpr UINT_PTR kTimerCalAnim = 6101;
 constexpr UINT_PTR kTimerCalClock = 6102;
+constexpr UINT_PTR kTimerCalOutsideGuard = 6103;
 
 bool IsLeapYearG(int y) {
     return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
@@ -58,6 +59,7 @@ DockCalendarPopupWindow::~DockCalendarPopupWindow() {
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerCalAnim);
         KillTimer(m_hwnd, kTimerCalClock);
+        KillTimer(m_hwnd, kTimerCalOutsideGuard);
         DestroyWindow(m_hwnd);
     }
 }
@@ -153,6 +155,9 @@ void DockCalendarPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool 
         Hide();
         return;
     }
+    if (GetTickCount64() - m_lastHideMs < 220ULL) {
+        return;
+    }
     if (!m_hwnd) return;
 
     m_theme = theme;
@@ -234,6 +239,7 @@ void DockCalendarPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool 
 
     m_animProgress.Snap(0.0f);
     m_animProgress.target = 1.0f;
+    m_openMs = GetTickCount64();
     m_visible = true;
     Redraw();
     if (m_glass.Root()) m_glass.Root().Opacity(0.0f);
@@ -244,14 +250,17 @@ void DockCalendarPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool 
     if (m_visible) {
         SetTimer(m_hwnd, kTimerCalAnim, 16, nullptr);
         SetTimer(m_hwnd, kTimerCalClock, 1000, nullptr);
+        SetTimer(m_hwnd, kTimerCalOutsideGuard, 70, nullptr);
     }
 }
 
 void DockCalendarPopupWindow::Hide() {
     if (!m_visible) return;
     m_visible = false;
+    m_lastHideMs = GetTickCount64();
     KillTimer(m_hwnd, kTimerCalAnim);
     KillTimer(m_hwnd, kTimerCalClock);
+    KillTimer(m_hwnd, kTimerCalOutsideGuard);
     ShowWindow(m_hwnd, SW_HIDE);
     m_glass.ReleaseSurfaces();
     m_titleFmt = nullptr;
@@ -308,6 +317,9 @@ void DockCalendarPopupWindow::Redraw() {
             m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.10f), hoverBg.put());
         ctx->CreateSolidColorBrush(
             m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.09f), sepB.put());
+        if (!textB || !subB || !dimB || !accentB || !whiteB || !festB || !cardBg || !hoverBg || !sepB) {
+            return;
+        }
 
         // 1. 顶部标题（公历年月 + 干支生肖）与切月按钮
         const auto midMonthLunar = lunar_calendar::SolarToLunar(m_viewYear, m_viewMonth, 15);
@@ -439,6 +451,18 @@ LRESULT DockCalendarPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPara
                 StepPopAnim();
             } else if (wParam == kTimerCalClock && m_visible) {
                 Redraw();
+            } else if (wParam == kTimerCalOutsideGuard && m_visible) {
+                if (GetTickCount64() - m_openMs >= 200ULL) {
+                    const bool clicked = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                                         ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                    if (clicked) {
+                        POINT pt{};
+                        RECT wr{};
+                        if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr) && !PtInRect(&wr, pt)) {
+                            Hide();
+                        }
+                    }
+                }
             }
             return 0;
 
@@ -452,14 +476,18 @@ LRESULT DockCalendarPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPara
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (delta > 0) {
-                if (--m_viewMonth < 1) {
-                    m_viewMonth = 12;
-                    m_viewYear = std::max(1901, m_viewYear - 1);
+                if (m_viewYear > 1901 || m_viewMonth > 1) {
+                    if (--m_viewMonth < 1) {
+                        m_viewMonth = 12;
+                        --m_viewYear;
+                    }
                 }
             } else {
-                if (++m_viewMonth > 12) {
-                    m_viewMonth = 1;
-                    m_viewYear = std::min(2099, m_viewYear + 1);
+                if (m_viewYear < 2099 || m_viewMonth < 12) {
+                    if (++m_viewMonth > 12) {
+                        m_viewMonth = 1;
+                        ++m_viewYear;
+                    }
                 }
             }
             BuildMonthGrid();
@@ -468,6 +496,8 @@ LRESULT DockCalendarPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPara
         }
 
         case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
@@ -491,26 +521,38 @@ LRESULT DockCalendarPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wPara
             return 0;
         }
 
+        case WM_MOUSELEAVE:
+            if (m_hoverPrev || m_hoverToday || m_hoverNext || m_hoverCell != -1) {
+                m_hoverPrev = m_hoverToday = m_hoverNext = false;
+                m_hoverCell = -1;
+                if (m_visible) Redraw();
+            }
+            return 0;
+
         case WM_LBUTTONUP: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             if (m_rcPrev.Contains(lx, ly)) {
-                if (--m_viewMonth < 1) {
-                    m_viewMonth = 12;
-                    m_viewYear = std::max(1901, m_viewYear - 1);
+                if (m_viewYear > 1901 || m_viewMonth > 1) {
+                    if (--m_viewMonth < 1) {
+                        m_viewMonth = 12;
+                        --m_viewYear;
+                    }
+                    BuildMonthGrid();
+                    Redraw();
                 }
-                BuildMonthGrid();
-                Redraw();
                 return 0;
             }
             if (m_rcNext.Contains(lx, ly)) {
-                if (++m_viewMonth > 12) {
-                    m_viewMonth = 1;
-                    m_viewYear = std::min(2099, m_viewYear + 1);
+                if (m_viewYear < 2099 || m_viewMonth < 12) {
+                    if (++m_viewMonth > 12) {
+                        m_viewMonth = 1;
+                        ++m_viewYear;
+                    }
+                    BuildMonthGrid();
+                    Redraw();
                 }
-                BuildMonthGrid();
-                Redraw();
                 return 0;
             }
             if (m_rcToday.Contains(lx, ly)) {

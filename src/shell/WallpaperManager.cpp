@@ -1,8 +1,17 @@
 #include "pch.h"
+#include "app/Config.h"
+#include "core/FixtureBoundary.h"
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+#include "core/OfflineTest.h"
+#endif
 
-#include <dcomp.h>
 #include <fstream>
+#include <exception>
+#include <thread>
+#include <utility>
 #include <unordered_set>
+
+#include "miniz.h"
 
 #include "core/Log.h"
 #include "core/StringUtil.h"
@@ -15,10 +24,25 @@ constexpr wchar_t kCloudBaseUrl[] = L"https://macdock-win.pages.dev/wallpapers/"
 struct OfficialCloudDef {
     const wchar_t* id;
     const wchar_t* title;
-    bool isDynamic;
+    bool isNew;
 };
 
+// 官方 50 款纯静态真 4K (3840×2160) 云端壁纸目录：
+// 规则：每次新增壁纸均排在最前面并标记 isNew = true（界面标注「新」角标），已全面移除动态壁纸。
 constexpr OfficialCloudDef kOfficialCloudCatalog[] = {
+    // 新增 11 款（置顶 · 标注「新」）：1 张用户定制伦敦雨窗 + 10 款 Google Flow 原创设计 4K 壁纸
+    {L"45_london_rain_window", L"城市 · 伦敦雨窗泰晤士", true},
+    {L"46_flow_fuji_dawn", L"风景 · 富士晨岚湖影", true},
+    {L"47_flow_swiss_ridge", L"风景 · 瑞雪云脊暮光", true},
+    {L"48_flow_kyoto_rain", L"城市 · 古都烟雨青瓦", true},
+    {L"49_flow_santorini_blue", L"建筑 · 爱琴海蔚蓝白崖", true},
+    {L"50_flow_desert_ribbon", L"风景 · 鎏金沙浪晨光", true},
+    {L"51_flow_nordic_fjord", L"风景 · 挪威峡湾镜湖", true},
+    {L"52_flow_sequoia_silk", L"抽象 · 原生流韵琉璃", true},
+    {L"53_flow_obsidian_wave", L"抽象 · 深空曜石微光", true},
+    {L"54_flow_forest_sunbeam", L"自然 · 秘境森光晨曦", true},
+    {L"55_flow_coastal_lighthouse", L"海岸 · 海角灯塔晚霞", true},
+    // 保留全部 39 款经典官方真 4K 静态壁纸
     {L"01_tahoe_lake", L"太浩湖光 · Tahoe", false},
     {L"02_sequoia_dawn", L"红杉晨曦 · Sequoia", false},
     {L"03_liquid_glass", L"液态流光 · iOS 26", false},
@@ -29,12 +53,6 @@ constexpr OfficialCloudDef kOfficialCloudCatalog[] = {
     {L"08_monterey_canyon", L"蒙特雷峡谷 · Monterey", false},
     {L"09_catalina_island", L"卡塔利娜岛 · Catalina", false},
     {L"10_mojave_dunes", L"莫哈韦沙丘 · Mojave", false},
-    {L"11_dyn_sequoia_solar", L"✦ 动态 · 红杉昼夜流光", true},
-    {L"12_dyn_aurora_flow", L"✦ 动态 · 极光星河律动", true},
-    {L"13_dyn_liquid_prism", L"✦ 动态 · iOS 26 液态棱镜", true},
-    {L"14_dyn_pacific_tide", L"✦ 动态 · 太平洋潮汐光影", true},
-    {L"15_dyn_cosmic_nebula", L"✦ 动态 · 深空星云呼吸", true},
-    // v3.4.8 新增 10 款可在线下载真 4K 动漫、人物及自然风景壁纸
     {L"16_anime_starlight_train", L"动漫 · 星铁银河列车", false},
     {L"17_anime_sakura_harbor", L"动漫 · 樱花海港晴空", false},
     {L"18_anime_cyber_rain", L"动漫 · 霓虹雨夜天台", false},
@@ -45,7 +63,6 @@ constexpr OfficialCloudDef kOfficialCloudCatalog[] = {
     {L"23_landscape_dolomites_alpenglow", L"风景 · 多洛米蒂日照金山", false},
     {L"24_landscape_iceland_aurora", L"风景 · 冰岛极光冰河", false},
     {L"25_landscape_turquoise_fjord", L"风景 · 翡翠峡湾晨雾", false},
-    // v3.5.4 新增 7 款 8K 源无损重采样真 4K (3840×2160) 极致风光在线壁纸
     {L"26_landscape_nyc_bridge_night", L"风景 · 纽约大桥霓虹夜", false},
     {L"27_landscape_alpine_snow_peak", L"风景 · 阿尔卑斯雪峰", false},
     {L"28_landscape_snow_panorama", L"风景 · 雪域群峰全景", false},
@@ -53,7 +70,6 @@ constexpr OfficialCloudDef kOfficialCloudCatalog[] = {
     {L"30_landscape_antarctica_ice", L"风景 · 南极冰原极境", false},
     {L"31_landscape_storm_lake", L"风景 · 风暴云海静湖", false},
     {L"32_landscape_polar_glacier", L"风景 · 极地蓝冰冰川", false},
-    // v3.6.2 新增 10 款涵盖风景、建筑、自然与抽象光影的真 4K (3840×2160) 精选壁纸
     {L"33_landscape_kyoto_autumn", L"风景 · 京都红叶古寺", false},
     {L"34_landscape_amalfi_sunset", L"风景 · 阿马尔菲海岸暮色", false},
     {L"35_arch_minimal_concrete", L"建筑 · 极简光影清水建筑", false},
@@ -64,1045 +80,99 @@ constexpr OfficialCloudDef kOfficialCloudCatalog[] = {
     {L"40_nature_bamboo_mist", L"自然 · 幽谷翠竹云海晨光", false},
     {L"41_abstract_liquid_silk", L"抽象 · 液态钛金丝绸波纹", false},
     {L"42_abstract_obsidian_prism", L"抽象 · 黑曜石光学折射棱镜", false},
-    // v3.6.3 新增 2 款真 4K (3840×2160) 贝壳海滩精选壁纸（共 44 款官方 4K 壁纸）
     {L"43_beach_shell_shore", L"海滩 · 翡翠阳光贝壳海滩", false},
     {L"44_beach_sunset_shells", L"海滩 · 落日鎏金贝壳海滩", false},
 };
 
-// 原生 Win10 / Win11 (含 24H2 / 25H2 Build 26200 Raised Desktop) 桌面底层 30fps Direct3D 11 + Direct2D 1.1 + DirectComposition 动态壁纸引擎：
-// • 彻底抛弃旧版 GDI/WS_EX_LAYERED + ID2D1HwndRenderTarget（在 Win11 24H2/25H2 Progman WS_EX_NOREDIRECTIONBITMAP 下黑屏/不可见）
-// • 采用 WS_CHILD + WS_EX_NOREDIRECTIONBITMAP + DXGI CreateSwapChainForComposition + IDCompositionDevice::CreateTargetForHwnd
-// • 仅在缺少宿主时发送一次 0x052C，绝不每 3 秒重复发消息导致 Explorer 把静态 WorkerW 抬回前景
-// • 线程代次令牌（m_generation）彻底杜绝重载竞态，且任何 GPU TDR/设备重置/Explorer 重启均全自动重建与重挂
-class LiveDynamicWallpaperEngine {
-public:
-    static constexpr UINT kMsgStartOrUpdate = WM_APP + 1;
-    static constexpr UINT kMsgStop = WM_APP + 2;
-    static constexpr UINT kMsgReattach = WM_APP + 3;
-    static constexpr UINT kMsgResetDevice = WM_APP + 4;
-
-    static LiveDynamicWallpaperEngine& Instance() {
-        static LiveDynamicWallpaperEngine inst;
-        return inst;
-    }
-
-    void StartOrUpdate(const std::wstring& imagePath, const std::wstring& entryId, bool forceReload = false) {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        uint64_t fTime = 0, fSize = 0;
-        if (!imagePath.empty() && GetFileAttributesExW(imagePath.c_str(), GetFileExInfoStandard, &fad)) {
-            fTime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                    fad.ftLastWriteTime.dwLowDateTime;
-            fSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        }
-
-        bool needPost = forceReload;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (!m_wantActive) needPost = true;
-            m_wantActive = true;
-            if (forceReload || m_imagePath != imagePath || m_entryId != entryId ||
-                m_fileWriteTime != fTime || m_fileSize != fSize) {
-                m_imagePath = imagePath;
-                m_entryId = entryId;
-                m_fileWriteTime = fTime;
-                m_fileSize = fSize;
-                m_imageDirty = true;
-                m_brushesDirty = true;
-                needPost = true;
-            }
-        }
-        EnsureWorkerThread();
-        HWND hw = m_hwnd.load();
-        if (hw && IsWindow(hw)) {
-            if (needPost || !IsWindowVisible(hw)) {
-                PostMessageW(hw, kMsgStartOrUpdate, forceReload ? 1 : 0, 0);
-            }
-        } else if (hw != nullptr) {
-            // 窗口句柄已失效（如 Explorer 重启销毁子窗口），优雅回收旧线程后干净拉起新线程
-            Shutdown();
-            {
-                std::lock_guard<std::mutex> lk(m_mtx);
-                m_wantActive = true;
-                m_imageDirty = true;
-                m_brushesDirty = true;
-            }
-            EnsureWorkerThread();
-        }
-    }
-
-    void RequestReattach() {
-        HWND hw = m_hwnd.load();
-        if (hw && IsWindow(hw)) {
-            PostMessageW(hw, kMsgReattach, 0, 0);
-        }
-    }
-
-    void RequestDeviceReset() {
-        HWND hw = m_hwnd.load();
-        if (hw && IsWindow(hw)) {
-            PostMessageW(hw, kMsgResetDevice, 0, 0);
-        } else {
-            bool want = false;
-            {
-                std::lock_guard<std::mutex> lk(m_mtx);
-                want = m_wantActive;
-            }
-            if (want) {
-                Shutdown();
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    m_wantActive = true;
-                    m_imageDirty = true;
-                    m_brushesDirty = true;
-                }
-                EnsureWorkerThread();
-            }
-        }
-    }
-
-    void Stop() {
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_wantActive = false;
-        }
-        HWND hw = m_hwnd.load();
-        if (hw && IsWindow(hw)) {
-            PostMessageW(hw, kMsgStop, 0, 0);
-        }
-    }
-
-    void Shutdown() {
-        m_shuttingDown.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_wantActive = false;
-        }
-        std::thread toJoin;
-        {
-            std::lock_guard<std::mutex> tlk(m_threadMtx);
-            HWND hw = m_hwnd.load();
-            if (hw && IsWindow(hw)) {
-                PostMessageW(hw, WM_CLOSE, 0, 0);
-            } else if (const DWORD tid = m_workerTid.load(); tid != 0) {
-                PostThreadMessageW(tid, WM_QUIT, 0, 0);
-            }
-            if (m_workerThread.joinable() && m_workerThread.get_id() != std::this_thread::get_id()) {
-                toJoin = std::move(m_workerThread);
-            }
-        }
-        if (toJoin.joinable()) {
-            toJoin.join();
-        }
-        m_hwnd.store(nullptr);
-        m_started.store(false);
-        m_shuttingDown.store(false, std::memory_order_release);
-    }
-
-private:
-    LiveDynamicWallpaperEngine() = default;
-    ~LiveDynamicWallpaperEngine() { Shutdown(); }
-
-    void EnsureWorkerThread() {
-        std::lock_guard<std::mutex> tlk(m_threadMtx);
-        if (m_started.load()) return;
-        if (m_workerThread.joinable()) {
-            if (m_workerThread.get_id() != std::this_thread::get_id()) {
-                m_workerThread.join();
-            } else {
-                m_workerThread.detach();
-            }
-        }
-        m_shuttingDown.store(false, std::memory_order_release);
-        m_started.store(true);
-        const uint64_t gen = m_generation.fetch_add(1) + 1;
-        m_workerThread = std::thread([this, gen]() { ThreadMain(gen); });
-    }
-
-    static HWND FindDesktopWallpaperHost(HWND& outSiblingDefView, bool& outRaisedDesktop, bool sendSpawnMsg) {
-        outSiblingDefView = nullptr;
-        outRaisedDesktop = false;
-        HWND progman = FindWindowW(L"Progman", nullptr);
-        if (!progman) return nullptr;
-
-        // 1. 先检查 Win11 24H2 / 25H2 Raised Desktop 特征（Progman 带 WS_EX_NOREDIRECTIONBITMAP 或直接拥有 SHELLDLL_DefView）
-        HWND directDef = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-        const bool progmanNoRedir =
-            (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
-        if (directDef) {
-            outSiblingDefView = directDef;
-            outRaisedDesktop = progmanNoRedir || (FindWindowExW(progman, directDef, L"WorkerW", nullptr) != nullptr);
-            if (!outRaisedDesktop && sendSpawnMsg) {
-                DWORD_PTR res = 0;
-                SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 400, &res);
-                // 再次检查是否升级为 Raised Desktop 或拆出独立背景 WorkerW
-                directDef = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-                if (directDef) {
-                    outSiblingDefView = directDef;
-                    outRaisedDesktop = true;
-                    return progman;
-                }
-            } else {
-                return progman;
-            }
-        }
-
-        // 2. 检查 Win10 / Win11 21H2~23H2 传统 WorkerW 拓扑
-        auto findLegacyWorker = []() -> HWND {
-            HWND wallpaperWorker = nullptr;
-            EnumWindows(
-                [](HWND topHwnd, LPARAM lp) -> BOOL {
-                    if (FindWindowExW(topHwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
-                        HWND worker = FindWindowExW(nullptr, topHwnd, L"WorkerW", nullptr);
-                        if (worker) {
-                            *reinterpret_cast<HWND*>(lp) = worker;
-                            return FALSE;
-                        }
-                    }
-                    return TRUE;
-                },
-                reinterpret_cast<LPARAM>(&wallpaperWorker));
-            return wallpaperWorker;
-        };
-
-        HWND legacyWorker = findLegacyWorker();
-        if (!legacyWorker && sendSpawnMsg) {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 400, &res);
-            SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 400, &res);
-            directDef = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-            if (directDef) {
-                outSiblingDefView = directDef;
-                outRaisedDesktop = true;
-                return progman;
-            }
-            legacyWorker = findLegacyWorker();
-        }
-        return legacyWorker ? legacyWorker : progman;
-    }
-
-    struct MonitorOcclusionInfo {
-        HMONITOR hmon = nullptr;
-        RECT rcMon{};
-        bool occluded = false;
-    };
-
-    static std::vector<MonitorOcclusionInfo> QueryMonitorsAndOcclusion() {
-        std::vector<MonitorOcclusionInfo> mons;
-        EnumDisplayMonitors(
-            nullptr, nullptr,
-            [](HMONITOR hMon, HDC, LPRECT lprc, LPARAM lp) -> BOOL {
-                auto* vec = reinterpret_cast<std::vector<MonitorOcclusionInfo>*>(lp);
-                if (lprc && (lprc->right - lprc->left) > 0 && (lprc->bottom - lprc->top) > 0) {
-                    vec->push_back({hMon, *lprc, false});
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&mons));
-        if (mons.empty()) return mons;
-
-        QUERY_USER_NOTIFICATION_STATE quns{};
-        const bool d3dGlobalFs =
-            SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-            (quns == QUNS_PRESENTATION_MODE || quns == QUNS_RUNNING_D3D_FULL_SCREEN);
-        if (d3dGlobalFs) {
-            for (auto& m : mons) m.occluded = true;
-            return mons;
-        }
-
-        struct OcclusionCtx {
-            std::vector<MonitorOcclusionInfo>* mons;
-        } ctx{&mons};
-
-        EnumWindows(
-            [](HWND hwnd, LPARAM lp) -> BOOL {
-                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-                const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if ((ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0) return TRUE;
-                if ((ex & WS_EX_LAYERED) != 0) {
-                    BYTE alpha = 255;
-                    DWORD flags = 0;
-                    if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) &&
-                        (flags & LWA_ALPHA) != 0 && alpha < 235) {
-                        return TRUE;
-                    }
-                }
-                BOOL cloaked = FALSE;
-                if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
-                    return TRUE;
-                }
-                wchar_t cls[96]{};
-                GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
-                if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
-                    wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-                    wcsncmp(cls, L"MacDock", 7) == 0 || wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-                    wcscmp(cls, L"CEF-OSC-WIDGET") == 0 || wcscmp(cls, L"ForegroundStaging") == 0 ||
-                    wcscmp(cls, L"DummyDWMListenerWindow") == 0 || wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
-                    wcscmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0) {
-                    return TRUE;
-                }
-                RECT wr{};
-                if (!GetWindowRect(hwnd, &wr)) return TRUE;
-                const LONG ww = wr.right - wr.left;
-                const LONG wh = wr.bottom - wr.top;
-                if (ww < 400 || wh < 300) return TRUE;
-
-                auto* c = reinterpret_cast<OcclusionCtx*>(lp);
-                for (auto& m : *c->mons) {
-                    if (m.occluded) continue;
-                    const LONG mw = m.rcMon.right - m.rcMon.left;
-                    const LONG mh = m.rcMon.bottom - m.rcMon.top;
-                    const LONG ix0 = std::max(wr.left, m.rcMon.left);
-                    const LONG iy0 = std::max(wr.top, m.rcMon.top);
-                    const LONG ix1 = std::min(wr.right, m.rcMon.right);
-                    const LONG iy1 = std::min(wr.bottom, m.rcMon.bottom);
-                    if (ix1 > ix0 && iy1 > iy0) {
-                        const double cov = (static_cast<double>(ix1 - ix0) * static_cast<double>(iy1 - iy0)) /
-                                           (static_cast<double>(mw) * static_cast<double>(mh));
-                        if (cov >= 0.96 && (IsZoomed(hwnd) || cov >= 0.995)) {
-                            m.occluded = true;
-                        }
-                    }
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&ctx));
-        return mons;
-    }
-
-    struct ThreadRenderContext {
-        LiveDynamicWallpaperEngine* engine = nullptr;
-        bool raisedDesktop = false;
-        bool forceFirstFrame = true;
-        uint64_t startTickMs = 0;
-        uint64_t frameCounter = 0;
-        uint64_t lastOcclusionCheckMs = 0;
-        std::vector<MonitorOcclusionInfo> cachedMons;
-        int vOriginX = 0;
-        int vOriginY = 0;
-        UINT swapW = 0;
-        UINT swapH = 0;
-        float bmpAspect = 16.0f / 9.0f;
-        UINT msgTaskbarCreated = 0;
-        winrt::com_ptr<ID2D1Factory1> d2dFactory;
-        winrt::com_ptr<ID3D11Device> d3dDevice;
-        winrt::com_ptr<ID3D11DeviceContext> d3dCtx;
-        winrt::com_ptr<ID2D1Device> d2dDevice;
-        winrt::com_ptr<ID2D1DeviceContext> d2dCtx;
-        winrt::com_ptr<IDXGISwapChain1> swapChain;
-        winrt::com_ptr<IDCompositionDevice> dcompDevice;
-        winrt::com_ptr<IDCompositionTarget> dcompTarget;
-        winrt::com_ptr<IDCompositionVisual> dcompVisual;
-        winrt::com_ptr<ID2D1Bitmap1> targetBmp;
-        winrt::com_ptr<ID2D1Bitmap> baseBmp;
-        winrt::com_ptr<ID2D1RadialGradientBrush> orbBrushes[3];
-        winrt::com_ptr<ID2D1SolidColorBrush> sparkBrush;
-        winrt::com_ptr<IWICImagingFactory> wic;
-    };
-
-    bool EnsureAttachedAndZOrder(ThreadRenderContext& ctx, HWND hwnd, bool showWindow, bool allowSpawnMsg) {
-        if (!hwnd || !IsWindow(hwnd)) return false;
-        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int vw = std::max(640, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        const int vh = std::max(480, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-        HWND siblingDefView = nullptr;
-        bool raisedDesktop = false;
-        HWND hostHwnd = FindDesktopWallpaperHost(siblingDefView, raisedDesktop, allowSpawnMsg);
-        if (!hostHwnd || !IsWindow(hostHwnd)) return false;
-
-        const bool parentChanged = (GetParent(hwnd) != hostHwnd);
-        if (parentChanged) {
-            SetParent(hwnd, hostHwnd);
-            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            ex = (ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED)) |
-                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        }
-
-        POINT cliOrigin{vx, vy};
-        ScreenToClient(hostHwnd, &cliOrigin);
-
-        UINT flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
-        if (showWindow) flags |= SWP_SHOWWINDOW;
-        // 关键 Z-order：在 Win11 24H2/25H2 Raised Desktop 中紧贴 SHELLDLL_DefView（桌面图标层）正下方，
-        // 严格位于 Progman 内静态壁纸 WorkerW 之上；在传统 Win10/23H2 中置顶于背景 WorkerW 内部。
-        HWND insertAfter = siblingDefView ? siblingDefView : HWND_TOP;
-        SetWindowPos(hwnd, insertAfter, cliOrigin.x, cliOrigin.y, vw, vh, flags);
-
-        if (siblingDefView) {
-            HWND nextAfterDef = GetWindow(siblingDefView, GW_HWNDNEXT);
-            if (nextAfterDef && nextAfterDef != hwnd) {
-                SetWindowPos(hwnd, siblingDefView, cliOrigin.x, cliOrigin.y, vw, vh,
-                             SWP_NOACTIVATE | (showWindow ? SWP_SHOWWINDOW : 0));
-            }
-        }
-        ctx.vOriginX = vx;
-        ctx.vOriginY = vy;
-        ctx.raisedDesktop = raisedDesktop;
-        if (parentChanged) {
-            LOG(L"LiveDynamicWallpaperEngine: attached hwnd=%p to host=%p (raisedDesktop=%d, defView=%p, %dx%d)",
-                hwnd, hostHwnd, raisedDesktop ? 1 : 0, siblingDefView, vw, vh);
-        }
-        return true;
-    }
-
-    void ReleaseSwapChainTarget(ThreadRenderContext& ctx) {
-        if (ctx.d2dCtx) ctx.d2dCtx->SetTarget(nullptr);
-        ctx.targetBmp = nullptr;
-    }
-
-    void ReleaseRenderResources(ThreadRenderContext& ctx) {
-        ReleaseSwapChainTarget(ctx);
-        ctx.sparkBrush = nullptr;
-        for (auto& b : ctx.orbBrushes) b = nullptr;
-        ctx.baseBmp = nullptr;
-        if (ctx.dcompVisual) ctx.dcompVisual->SetContent(nullptr);
-        if (ctx.dcompTarget) ctx.dcompTarget->SetRoot(nullptr);
-        if (ctx.dcompDevice) ctx.dcompDevice->Commit();
-        ctx.dcompVisual = nullptr;
-        ctx.dcompTarget = nullptr;
-        ctx.dcompDevice = nullptr;
-        ctx.swapChain = nullptr;
-        ctx.d2dCtx = nullptr;
-        ctx.d2dDevice = nullptr;
-        ctx.d3dCtx = nullptr;
-        ctx.d3dDevice = nullptr;
-        ctx.swapW = 0;
-        ctx.swapH = 0;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_brushesDirty = true;
-        }
-    }
-
-    bool BindSwapChainBackBuffer(ThreadRenderContext& ctx) {
-        if (!ctx.swapChain || !ctx.d2dCtx) return false;
-        ReleaseSwapChainTarget(ctx);
-        winrt::com_ptr<IDXGISurface> backBuf;
-        HRESULT hr = ctx.swapChain->GetBuffer(0, IID_PPV_ARGS(backBuf.put()));
-        if (FAILED(hr) || !backBuf) {
-            LOG(L"LiveDynamicWallpaperEngine: GetBuffer failed hr=0x%08X", static_cast<unsigned>(hr));
-            return false;
-        }
-        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-        hr = ctx.d2dCtx->CreateBitmapFromDxgiSurface(backBuf.get(), &bp, ctx.targetBmp.put());
-        if (FAILED(hr) || !ctx.targetBmp) {
-            LOG(L"LiveDynamicWallpaperEngine: CreateBitmapFromDxgiSurface failed hr=0x%08X",
-                static_cast<unsigned>(hr));
-            return false;
-        }
-        ctx.d2dCtx->SetTarget(ctx.targetBmp.get());
-        ctx.d2dCtx->SetDpi(96.0f, 96.0f);
-        return true;
-    }
-
-    bool EnsureGraphicsPipeline(ThreadRenderContext& ctx, HWND hwnd, UINT w, UINT h) {
-        if (w == 0 || h == 0 || !ctx.d2dFactory) return false;
-        if (ctx.d3dDevice && ctx.d2dCtx && ctx.swapChain && ctx.dcompDevice && ctx.dcompTarget && ctx.dcompVisual) {
-            if (ctx.swapW == w && ctx.swapH == h && ctx.targetBmp) return true;
-            ReleaseSwapChainTarget(ctx);
-            HRESULT hr = ctx.swapChain->ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-            if (SUCCEEDED(hr) && BindSwapChainBackBuffer(ctx)) {
-                ctx.swapW = w;
-                ctx.swapH = h;
-                ctx.dcompDevice->Commit();
-                return true;
-            }
-            LOG(L"LiveDynamicWallpaperEngine: ResizeBuffers(%ux%u) failed hr=0x%08X, rebuilding pipeline", w, h,
-                static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-        }
-
-        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
-            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, kLevels,
-                                       ARRAYSIZE(kLevels), D3D11_SDK_VERSION, ctx.d3dDevice.put(), nullptr,
-                                       ctx.d3dCtx.put());
-        if (FAILED(hr) || !ctx.d3dDevice) {
-            LOG(L"LiveDynamicWallpaperEngine: D3D11 hardware device failed hr=0x%08X, falling back to WARP",
-                static_cast<unsigned>(hr));
-            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, kLevels, ARRAYSIZE(kLevels),
-                                   D3D11_SDK_VERSION, ctx.d3dDevice.put(), nullptr, ctx.d3dCtx.put());
-            if (FAILED(hr) || !ctx.d3dDevice) {
-                LOG(L"LiveDynamicWallpaperEngine: D3D11 WARP failed hr=0x%08X", static_cast<unsigned>(hr));
-                ReleaseRenderResources(ctx);
-                return false;
-            }
-        }
-
-        winrt::com_ptr<IDXGIDevice> dxgiDev;
-        hr = ctx.d3dDevice->QueryInterface(IID_PPV_ARGS(dxgiDev.put()));
-        if (FAILED(hr) || !dxgiDev) {
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-
-        hr = ctx.d2dFactory->CreateDevice(dxgiDev.get(), ctx.d2dDevice.put());
-        if (FAILED(hr) || !ctx.d2dDevice) {
-            LOG(L"LiveDynamicWallpaperEngine: D2D1 CreateDevice failed hr=0x%08X", static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-        hr = ctx.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, ctx.d2dCtx.put());
-        if (FAILED(hr) || !ctx.d2dCtx) {
-            LOG(L"LiveDynamicWallpaperEngine: D2D1 CreateDeviceContext failed hr=0x%08X",
-                static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-
-        winrt::com_ptr<IDXGIAdapter> adapter;
-        winrt::com_ptr<IDXGIFactory2> factory;
-        if (FAILED(dxgiDev->GetAdapter(adapter.put())) || !adapter ||
-            FAILED(adapter->GetParent(IID_PPV_ARGS(factory.put()))) || !factory) {
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-
-        DXGI_SWAP_CHAIN_DESC1 scd{};
-        scd.Width = w;
-        scd.Height = h;
-        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        scd.Stereo = FALSE;
-        scd.SampleDesc.Count = 1;
-        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 2;
-        scd.Scaling = DXGI_SCALING_STRETCH;
-        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        hr = factory->CreateSwapChainForComposition(dxgiDev.get(), &scd, nullptr, ctx.swapChain.put());
-        if (FAILED(hr) || !ctx.swapChain) {
-            LOG(L"LiveDynamicWallpaperEngine: CreateSwapChainForComposition failed hr=0x%08X",
-                static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-
-        hr = DCompositionCreateDevice(dxgiDev.get(), IID_PPV_ARGS(ctx.dcompDevice.put()));
-        if (FAILED(hr) || !ctx.dcompDevice) {
-            LOG(L"LiveDynamicWallpaperEngine: DCompositionCreateDevice failed hr=0x%08X",
-                static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-        hr = ctx.dcompDevice->CreateTargetForHwnd(hwnd, FALSE, ctx.dcompTarget.put());
-        if (FAILED(hr) || !ctx.dcompTarget) {
-            LOG(L"LiveDynamicWallpaperEngine: CreateTargetForHwnd failed hr=0x%08X",
-                static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-        hr = ctx.dcompDevice->CreateVisual(ctx.dcompVisual.put());
-        if (FAILED(hr) || !ctx.dcompVisual) {
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-        hr = ctx.dcompVisual->SetContent(ctx.swapChain.get());
-        if (FAILED(hr) || FAILED(ctx.dcompTarget->SetRoot(ctx.dcompVisual.get())) ||
-            FAILED(ctx.dcompDevice->Commit())) {
-            LOG(L"LiveDynamicWallpaperEngine: DComp bind/commit failed hr=0x%08X", static_cast<unsigned>(hr));
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-
-        if (!BindSwapChainBackBuffer(ctx)) {
-            ReleaseRenderResources(ctx);
-            return false;
-        }
-        ctx.swapW = w;
-        ctx.swapH = h;
-        ctx.baseBmp = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_brushesDirty = true;
-        }
-        LOG(L"LiveDynamicWallpaperEngine: D3D11 + D2D1.1 + DirectComposition pipeline ready (%ux%u, raisedDesktop=%d)",
-            w, h, ctx.raisedDesktop ? 1 : 0);
-        return true;
-    }
-
-    void ThreadMain(uint64_t gen) {
-        m_workerTid.store(GetCurrentThreadId());
-        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        {
-            ThreadRenderContext ctx;
-            ctx.engine = this;
-            D2D1_FACTORY_OPTIONS fo{};
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo,
-                              reinterpret_cast<void**>(ctx.d2dFactory.put()));
-            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                             IID_PPV_ARGS(ctx.wic.put()));
-
-            ctx.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-
-            WNDCLASSEXW wc{sizeof(wc)};
-            wc.hInstance = GetModuleHandleW(nullptr);
-            wc.lpfnWndProc = &LiveDynamicWallpaperEngine::WndProc;
-            wc.lpszClassName = L"MacDockLiveWallpaperCanvas";
-            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            RegisterClassExW(&wc);
-
-            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            const int vw = std::max(640, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-            const int vh = std::max(480, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-            HWND siblingDefView = nullptr;
-            bool raisedDesktop = false;
-            HWND initialHost = FindDesktopWallpaperHost(siblingDefView, raisedDesktop, true);
-
-            HWND hwnd = nullptr;
-            if (!m_shuttingDown.load(std::memory_order_acquire)) {
-                if (initialHost && IsWindow(initialHost)) {
-                    POINT cliOrigin{vx, vy};
-                    ScreenToClient(initialHost, &cliOrigin);
-                    hwnd = CreateWindowExW(
-                        WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-                        L"MacDockLiveWallpaperCanvas", L"",
-                        WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                        cliOrigin.x, cliOrigin.y, vw, vh, initialHost, nullptr, wc.hInstance, &ctx);
-                }
-                if (!hwnd) {
-                    hwnd = CreateWindowExW(
-                        WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-                        L"MacDockLiveWallpaperCanvas", L"", WS_POPUP,
-                        vx, vy, vw, vh, nullptr, nullptr, wc.hInstance, &ctx);
-                }
-            }
-
-            if (m_generation.load() == gen) {
-                m_hwnd.store(hwnd);
-            }
-            if (hwnd) {
-                if (m_shuttingDown.load(std::memory_order_acquire)) {
-                    DestroyWindow(hwnd);
-                } else {
-                    EnsureAttachedAndZOrder(ctx, hwnd, false, true);
-                    ctx.startTickMs = GetTickCount64();
-
-                    bool want = false;
-                    {
-                        std::lock_guard<std::mutex> lk(m_mtx);
-                        want = m_wantActive;
-                    }
-                    if (want) {
-                        PostMessageW(hwnd, kMsgStartOrUpdate, 1, 0);
-                    }
-
-                    MSG msg{};
-                    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                        TranslateMessage(&msg);
-                        DispatchMessage(&msg);
-                    }
-                }
-            }
-            ReleaseRenderResources(ctx);
-            ctx.wic = nullptr;
-            ctx.d2dFactory = nullptr;
-        }
-        m_workerTid.store(0);
-        if (m_generation.load() == gen) {
-            m_hwnd.store(nullptr);
-            m_started.store(false);
-        }
-        if (SUCCEEDED(hrCo)) CoUninitialize();
-    }
-
-    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        ThreadRenderContext* ctx = nullptr;
-        if (msg == WM_NCCREATE) {
-            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-            ctx = static_cast<ThreadRenderContext*>(cs->lpCreateParams);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
-        } else {
-            ctx = reinterpret_cast<ThreadRenderContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        }
-        return (ctx && ctx->engine) ? ctx->engine->HandleWndMsg(*ctx, hwnd, msg, wParam, lParam)
-                                    : DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-
-    void EnsureCachedBrushes(ThreadRenderContext& ctx) {
-        if (!ctx.d2dCtx) return;
-        if (!ctx.sparkBrush) {
-            ctx.d2dCtx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.35f), ctx.sparkBrush.put());
-        }
-        std::wstring entryId;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (!m_brushesDirty && ctx.orbBrushes[0] && ctx.orbBrushes[1] && ctx.orbBrushes[2]) return;
-            entryId = m_entryId;
-            m_brushesDirty = false;
-        }
-        D2D1_COLOR_F orbCols[3] = {
-            D2D1::ColorF(0.16f, 0.88f, 0.72f, 0.24f),
-            D2D1::ColorF(0.36f, 0.54f, 1.00f, 0.21f),
-            D2D1::ColorF(0.84f, 0.32f, 0.98f, 0.19f),
-        };
-        if (entryId.find(L"solar") != std::wstring::npos) {
-            orbCols[0] = D2D1::ColorF(1.00f, 0.62f, 0.18f, 0.26f);
-            orbCols[1] = D2D1::ColorF(1.00f, 0.38f, 0.44f, 0.20f);
-            orbCols[2] = D2D1::ColorF(0.32f, 0.68f, 1.00f, 0.18f);
-        } else if (entryId.find(L"tide") != std::wstring::npos) {
-            orbCols[0] = D2D1::ColorF(0.10f, 0.82f, 0.96f, 0.24f);
-            orbCols[1] = D2D1::ColorF(0.22f, 0.52f, 1.00f, 0.21f);
-            orbCols[2] = D2D1::ColorF(0.45f, 0.95f, 0.82f, 0.18f);
-        } else if (entryId.find(L"prism") != std::wstring::npos) {
-            orbCols[0] = D2D1::ColorF(0.28f, 0.76f, 1.00f, 0.24f);
-            orbCols[1] = D2D1::ColorF(0.96f, 0.42f, 0.82f, 0.20f);
-            orbCols[2] = D2D1::ColorF(0.46f, 0.92f, 0.78f, 0.19f);
-        }
-
-        for (int i = 0; i < 3; ++i) {
-            ctx.orbBrushes[i] = nullptr;
-            D2D1_GRADIENT_STOP stops[2] = {
-                {0.0f, orbCols[i]},
-                {1.0f, D2D1::ColorF(orbCols[i].r, orbCols[i].g, orbCols[i].b, 0.0f)},
-            };
-            winrt::com_ptr<ID2D1GradientStopCollection> gsc;
-            if (SUCCEEDED(ctx.d2dCtx->CreateGradientStopCollection(stops, 2, gsc.put()))) {
-                ctx.d2dCtx->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 100.0f, 100.0f),
-                    gsc.get(), ctx.orbBrushes[i].put());
-            }
-        }
-    }
-
-    void ReloadBaseBitmapIfNeeded(ThreadRenderContext& ctx) {
-        std::wstring path;
-        bool needLoad = false;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            if (m_imageDirty || (!ctx.baseBmp && !m_imagePath.empty())) {
-                path = m_imagePath;
-                m_imageDirty = false;
-                needLoad = true;
-            }
-        }
-        if (!needLoad || path.empty() || !ctx.d2dCtx || !ctx.wic) return;
-
-        winrt::com_ptr<IWICBitmapDecoder> dec;
-        winrt::com_ptr<IWICBitmapFrameDecode> frame;
-        if (FAILED(ctx.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                      WICDecodeMetadataCacheOnDemand, dec.put())) ||
-            !dec || FAILED(dec->GetFrame(0, frame.put())) || !frame) {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            m_imageDirty = true;
-            return;
-        }
-        UINT w = 0, h = 0;
-        frame->GetSize(&w, &h);
-        if (w == 0 || h == 0) return;
-
-        const double scale = std::min(1.0, std::min(2560.0 / static_cast<double>(w), 1440.0 / static_cast<double>(h)));
-        const UINT dstW = std::max<UINT>(320, static_cast<UINT>(std::lround(w * scale)));
-        const UINT dstH = std::max<UINT>(180, static_cast<UINT>(std::lround(h * scale)));
-
-        winrt::com_ptr<IWICBitmapScaler> scaler;
-        winrt::com_ptr<IWICFormatConverter> conv;
-        if (FAILED(ctx.wic->CreateBitmapScaler(scaler.put())) ||
-            FAILED(scaler->Initialize(frame.get(), dstW, dstH, WICBitmapInterpolationModeFant)) ||
-            FAILED(ctx.wic->CreateFormatConverter(conv.put())) ||
-            FAILED(conv->Initialize(scaler.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                                    nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-            return;
-        }
-        ctx.baseBmp = nullptr;
-        if (SUCCEEDED(ctx.d2dCtx->CreateBitmapFromWicBitmap(conv.get(), nullptr, ctx.baseBmp.put())) &&
-            ctx.baseBmp) {
-            ctx.bmpAspect = static_cast<float>(dstW) / static_cast<float>(std::max<UINT>(1, dstH));
-            ctx.forceFirstFrame = true;
-        }
-    }
-
-    void RenderDynamicFrame(ThreadRenderContext& ctx, HWND hwnd) {
-        if (!ctx.d2dFactory || !IsWindow(hwnd)) return;
-
-        // 每 120 帧（约 4 秒）轻量校验一次桌面父级与 Z-order（绝不重发 0x052C！），防止 Explorer 刷新压层
-        if (++ctx.frameCounter % 120 == 0 || !IsWindowVisible(hwnd)) {
-            HWND siblingDefView = nullptr;
-            bool raisedDesktop = false;
-            HWND expectedHost = FindDesktopWallpaperHost(siblingDefView, raisedDesktop, false);
-            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            const int vw = std::max(640, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-            const int vh = std::max(480, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            RECT curCli{};
-            GetClientRect(hwnd, &curCli);
-            const bool sizeChanged = ((curCli.right - curCli.left) != vw || (curCli.bottom - curCli.top) != vh ||
-                                      vx != ctx.vOriginX || vy != ctx.vOriginY);
-            const bool zOrderLost =
-                (expectedHost && GetParent(hwnd) != expectedHost) ||
-                (siblingDefView && GetWindow(siblingDefView, GW_HWNDNEXT) != hwnd);
-            if (sizeChanged || zOrderLost || !IsWindowVisible(hwnd)) {
-                EnsureAttachedAndZOrder(ctx, hwnd, true, expectedHost == nullptr);
-            }
-        }
-
-        // 每 600ms 缓存一次屏幕遮挡枚举，严禁 30fps 每帧全量 EnumWindows 造成掉帧！
-        const uint64_t nowMs = GetTickCount64();
-        if (ctx.cachedMons.empty() || ctx.forceFirstFrame || (nowMs - ctx.lastOcclusionCheckMs >= 600ULL)) {
-            ctx.cachedMons = QueryMonitorsAndOcclusion();
-            ctx.lastOcclusionCheckMs = nowMs;
-        }
-        const auto& mons = ctx.cachedMons;
-        bool anyVisibleMon = false;
-        for (const auto& m : mons) {
-            if (!m.occluded) {
-                anyVisibleMon = true;
-                break;
-            }
-        }
-        if (!anyVisibleMon && !ctx.forceFirstFrame) return;
-
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        const UINT w = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
-        const UINT h = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
-
-        if (!EnsureGraphicsPipeline(ctx, hwnd, w, h)) return;
-
-        ReloadBaseBitmapIfNeeded(ctx);
-        if (!ctx.baseBmp) return;
-        EnsureCachedBrushes(ctx);
-
-        const double tSec = static_cast<double>(GetTickCount64() - ctx.startTickMs) * 0.001;
-        const float t = static_cast<float>(tSec);
-
-        ctx.d2dCtx->BeginDraw();
-        ctx.d2dCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
-
-        for (const auto& m : mons) {
-            if (m.occluded && !ctx.forceFirstFrame) continue;
-            const float mx = static_cast<float>(m.rcMon.left - ctx.vOriginX);
-            const float my = static_cast<float>(m.rcMon.top - ctx.vOriginY);
-            const float mw = static_cast<float>(std::max<LONG>(1, m.rcMon.right - m.rcMon.left));
-            const float mh = static_cast<float>(std::max<LONG>(1, m.rcMon.bottom - m.rcMon.top));
-            const D2D1_RECT_F monClip = D2D1::RectF(mx, my, mx + mw, my + mh);
-
-            ctx.d2dCtx->PushAxisAlignedClip(monClip, D2D1_ANTIALIAS_MODE_ALIASED);
-
-            // 1. 电影级呼吸推拉运镜 (Ken-Burns Pan & Zoom) + Cover 等比裁切（多屏绝不拉伸变形）
-            const float zoom = 1.075f + 0.042f * std::sin(t * 0.46f);
-            const float monAspect = mw / mh;
-            float baseW = mw;
-            float baseH = mh;
-            if (monAspect > ctx.bmpAspect) {
-                baseW = mw;
-                baseH = mw / std::max(0.25f, ctx.bmpAspect);
-            } else {
-                baseH = mh;
-                baseW = mh * std::max(0.25f, ctx.bmpAspect);
-            }
-            const float drawW = baseW * zoom;
-            const float drawH = baseH * zoom;
-            const float panX = std::cos(t * 0.34f) * (mw * 0.025f);
-            const float panY = std::sin(t * 0.27f) * (mh * 0.021f);
-            const D2D1_RECT_F dstRc{
-                mx + (mw - drawW) * 0.5f + panX,
-                my + (mh - drawH) * 0.5f + panY,
-                mx + (mw + drawW) * 0.5f + panX,
-                my + (mh + drawH) * 0.5f + panY,
-            };
-            ctx.d2dCtx->DrawBitmap(ctx.baseBmp.get(), dstRc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-
-            // 2. 多重流光极光波带（复用缓存 RadialGradientBrush，零每帧 COM 分配）
-            for (int i = 0; i < 3; ++i) {
-                if (!ctx.orbBrushes[i]) continue;
-                const float phase = t * (0.44f + i * 0.14f) + i * 2.09f;
-                const float cx = mx + mw * (0.5f + 0.34f * std::cos(phase));
-                const float cy = my + mh * (0.44f + 0.26f * std::sin(phase * 0.82f));
-                const float rx = mw * (0.36f + 0.05f * std::sin(t * 0.7f + i));
-                const float ry = mh * (0.32f + 0.05f * std::cos(t * 0.6f + i));
-                ctx.orbBrushes[i]->SetCenter(D2D1::Point2F(cx, cy));
-                ctx.orbBrushes[i]->SetRadiusX(rx);
-                ctx.orbBrushes[i]->SetRadiusY(ry);
-                ctx.d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), ctx.orbBrushes[i].get());
-            }
-
-            // 3. 24 颗悬浮呼吸光尘微粒缓慢上浮飘移
-            if (ctx.sparkBrush) {
-                for (int p = 0; p < 24; ++p) {
-                    const float seed = static_cast<float>(p) * 17.371f;
-                    const float rx = std::fmod(seed * 97.0f + t * (14.0f + (p % 5) * 4.5f) +
-                                                   std::sin(t * 0.8f + seed) * 28.0f,
-                                               mw);
-                    float ry = mh - std::fmod(seed * 61.0f + t * (18.0f + (p % 4) * 5.0f), mh);
-                    if (ry < 0.0f) ry += mh;
-                    const float px = mx + (rx < 0.0f ? rx + mw : rx);
-                    const float py = my + ry;
-                    const float alpha = 0.16f + 0.30f * (0.5f + 0.5f * std::sin(t * 1.9f + seed));
-                    const float rad = 1.6f + (p % 3) * 1.15f;
-                    ctx.sparkBrush->SetOpacity(alpha);
-                    ctx.d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), rad, rad), ctx.sparkBrush.get());
-                }
-            }
-
-            ctx.d2dCtx->PopAxisAlignedClip();
-        }
-
-        const HRESULT endHr = ctx.d2dCtx->EndDraw();
-        if (FAILED(endHr)) {
-            LOG(L"LiveDynamicWallpaperEngine: EndDraw failed hr=0x%08X, rebuilding D3D11/DComp pipeline",
-                static_cast<unsigned>(endHr));
-            ReleaseRenderResources(ctx);
-            return;
-        }
-        const HRESULT presHr = ctx.swapChain->Present(0, 0);
-        if (FAILED(presHr)) {
-            LOG(L"LiveDynamicWallpaperEngine: Present failed hr=0x%08X, rebuilding D3D11/DComp pipeline",
-                static_cast<unsigned>(presHr));
-            ReleaseRenderResources(ctx);
-            return;
-        }
-        ctx.forceFirstFrame = false;
-    }
-
-    LRESULT HandleWndMsg(ThreadRenderContext& ctx, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        if (ctx.msgTaskbarCreated != 0 && msg == ctx.msgTaskbarCreated) {
-            bool want = false;
-            {
-                std::lock_guard<std::mutex> lk(m_mtx);
-                want = m_wantActive;
-            }
-            if (want) {
-                EnsureAttachedAndZOrder(ctx, hwnd, true, true);
-                ReleaseRenderResources(ctx);
-                ctx.forceFirstFrame = true;
-                RenderDynamicFrame(ctx, hwnd);
-            }
-            return 0;
-        }
-        switch (msg) {
-            case WM_NCHITTEST:
-                return HTTRANSPARENT;
-            case WM_ERASEBKGND:
-                return 1;
-            case WM_CLOSE:
-                DestroyWindow(hwnd);
-                return 0;
-            case WM_DESTROY:
-                KillTimer(hwnd, 1);
-                ReleaseRenderResources(ctx);
-                PostQuitMessage(0);
-                return 0;
-            case WM_DISPLAYCHANGE:
-            case WM_DPICHANGED: {
-                bool want = false;
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    want = m_wantActive;
-                }
-                if (want) {
-                    EnsureAttachedAndZOrder(ctx, hwnd, true, false);
-                    ReleaseRenderResources(ctx);
-                    ctx.forceFirstFrame = true;
-                    RenderDynamicFrame(ctx, hwnd);
-                }
-                return 0;
-            }
-            case WM_PAINT: {
-                PAINTSTRUCT ps{};
-                BeginPaint(hwnd, &ps);
-                EndPaint(hwnd, &ps);
-                bool want = false;
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    want = m_wantActive;
-                }
-                if (want) RenderDynamicFrame(ctx, hwnd);
-                return 0;
-            }
-            case kMsgStartOrUpdate: {
-                bool want = false;
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    want = m_wantActive;
-                }
-                if (want) {
-                    if (wParam != 0) ReleaseRenderResources(ctx);
-                    EnsureAttachedAndZOrder(ctx, hwnd, true, true);
-                    ctx.forceFirstFrame = true;
-                    SetTimer(hwnd, 1, 33, nullptr);  // 30 FPS 丝滑 D3D11 + DirectComposition 硬件渲染
-                    RenderDynamicFrame(ctx, hwnd);
-                }
-                return 0;
-            }
-            case kMsgStop:
-                KillTimer(hwnd, 1);
-                ShowWindow(hwnd, SW_HIDE);
-                return 0;
-            case kMsgReattach: {
-                bool want = false;
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    want = m_wantActive;
-                }
-                if (want) {
-                    EnsureAttachedAndZOrder(ctx, hwnd, true, false);
-                    ctx.forceFirstFrame = true;
-                    RenderDynamicFrame(ctx, hwnd);
-                }
-                return 0;
-            }
-            case kMsgResetDevice: {
-                bool want = false;
-                {
-                    std::lock_guard<std::mutex> lk(m_mtx);
-                    want = m_wantActive;
-                }
-                ReleaseRenderResources(ctx);
-                if (want) {
-                    EnsureAttachedAndZOrder(ctx, hwnd, true, true);
-                    ctx.forceFirstFrame = true;
-                    SetTimer(hwnd, 1, 33, nullptr);
-                    RenderDynamicFrame(ctx, hwnd);
-                }
-                return 0;
-            }
-            case WM_TIMER:
-                if (wParam == 1) {
-                    bool want = false;
-                    {
-                        std::lock_guard<std::mutex> lk(m_mtx);
-                        want = m_wantActive;
-                    }
-                    if (!want) {
-                        KillTimer(hwnd, 1);
-                        ShowWindow(hwnd, SW_HIDE);
-                        return 0;
-                    }
-                    RenderDynamicFrame(ctx, hwnd);
-                }
-                return 0;
-        }
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-
-    std::mutex m_mtx;
-    std::mutex m_threadMtx;
-    std::thread m_workerThread;
-    std::atomic<bool> m_started{false};
-    std::atomic<bool> m_shuttingDown{false};
-    std::atomic<uint64_t> m_generation{0};
-    std::atomic<HWND> m_hwnd{nullptr};
-    std::atomic<DWORD> m_workerTid{0};
-    bool m_wantActive = false;
-    bool m_imageDirty = false;
-    bool m_brushesDirty = true;
-    uint64_t m_fileWriteTime = 0;
-    uint64_t m_fileSize = 0;
-    std::wstring m_imagePath;
-    std::wstring m_entryId;
-};
-
 std::atomic<uint64_t> g_applyWallpaperSeq{0};
+
+void TouchWallpaperLruMtime(const std::wstring& path) {
+    if (path.empty()) return;
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        SetFileTime(h, nullptr, &nowFt, &nowFt);
+        CloseHandle(h);
+    }
+}
+
+// Only evict known, replaceable cloud JPEGs. A suffix fragment, a retired
+// prefix, or an in-flight .verify file is not proof of ownership.
+void PruneWallpaperCloudCache(const std::wstring& cacheDir, const std::wstring& protectedPath, uint64_t seq = 0) {
+    if (cacheDir.empty() || protectedPath.empty()) return;
+    const DWORD dir = GetFileAttributesW(cacheDir.c_str());
+    if (dir == INVALID_FILE_ATTRIBUTES || !(dir & FILE_ATTRIBUTE_DIRECTORY) ||
+        (dir & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+
+    constexpr uint64_t kMaxCacheBytes = 250ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kTargetCacheBytes = 200ULL * 1024ULL * 1024ULL;
+    constexpr DWORD skip = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                           FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN |
+                           FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_TEMPORARY;
+    struct CachedWp {
+        uint64_t mtime, bytes;
+        std::wstring path;
+    };
+    std::vector<CachedWp> items;
+    uint64_t totalBytes = 0;
+    const auto pair64 = [](DWORD hi, DWORD lo) { return (uint64_t(hi) << 32) | lo; };
+    const auto stamp = [&](FILETIME time) { return pair64(time.dwHighDateTime, time.dwLowDateTime); };
+    {
+        WIN32_FIND_DATAW fd{};
+        struct Cursor {
+            HANDLE h;
+            ~Cursor() { if (h != INVALID_HANDLE_VALUE) FindClose(h); }
+        } cursor{FindFirstFileW((cacheDir + L"\\*").c_str(), &fd)};
+        if (cursor.h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & skip) continue;
+            const std::wstring name = fd.cFileName;
+            if (name.size() <= 4 || _wcsicmp(name.c_str() + name.size() - 4, L".jpg") != 0) continue;
+            const std::wstring stem = name.substr(0, name.size() - 4);
+            bool managed = false;
+            for (const auto& def : kOfficialCloudCatalog) {
+                if (_wcsicmp(stem.c_str(), def.id) == 0) { managed = true; break; }
+            }
+            if (!managed) continue;
+            const uint64_t bytes = pair64(fd.nFileSizeHigh, fd.nFileSizeLow);
+            if (bytes < 250ull * 1024ull || totalBytes > UINT64_MAX - bytes) continue;
+            totalBytes += bytes;
+            const auto full = cacheDir + L"\\" + name;
+            if (_wcsicmp(full.c_str(), protectedPath.c_str()) != 0) {
+                items.push_back({stamp(fd.ftLastWriteTime), bytes, full});
+            }
+        } while (FindNextFileW(cursor.h, &fd));
+        if (GetLastError() != ERROR_NO_MORE_FILES) return;
+    }
+    if (totalBytes <= kMaxCacheBytes) return;
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
+    for (const auto& it : items) {
+        if (totalBytes <= kTargetCacheBytes || (seq && g_applyWallpaperSeq.load() != seq)) break;
+        // Refuse a moving, linked or replaced entry. Inspect and retire
+        // through the same handle, never a second lookup of the name.
+        HANDLE file = CreateFileW(it.path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) continue;
+        BY_HANDLE_FILE_INFORMATION info{};
+        BYTE header[3]{};
+        DWORD got = 0;
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if (GetFileInformationByHandle(file, &info) &&
+            !(info.dwFileAttributes & skip) && info.nNumberOfLinks == 1 &&
+            pair64(info.nFileSizeHigh, info.nFileSizeLow) == it.bytes &&
+            stamp(info.ftLastWriteTime) == it.mtime &&
+            ReadFile(file, header, sizeof(header), &got, nullptr) && got == sizeof(header) &&
+            header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff &&
+            (!seq || g_applyWallpaperSeq.load() == seq) &&
+            SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            totalBytes -= it.bytes;
+        }
+        CloseHandle(file);
+    }
+}
 
 std::filesystem::path MakeUniqueDestPath(const std::filesystem::path& dstDir,
                                          const std::filesystem::path& filename) {
@@ -1154,10 +224,11 @@ void WallpaperManager::SharedState::NotifyUiChanged() const {
     UINT msg = 0;
     {
         std::lock_guard<std::mutex> lk(mutex);
+        if (!alive.load()) return;
         hwnd = notifyHwnd;
         msg = notifyMsg;
     }
-    if (hwnd && msg != 0 && IsWindow(hwnd)) {
+    if (hwnd && msg != 0 && IsWindow(hwnd) && alive.load()) {
         PostMessageW(hwnd, msg, 0, 0);
     }
 }
@@ -1167,8 +238,8 @@ WallpaperManager::WallpaperManager() {
 }
 
 WallpaperManager::~WallpaperManager() {
+    if (m_scan) m_scan->cancelled.store(true);
     if (m_state) m_state->alive.store(false);
-    LiveDynamicWallpaperEngine::Instance().Shutdown();
 }
 
 void WallpaperManager::SetNotifyTarget(HWND notifyHwnd, UINT notifyMsg) {
@@ -1251,10 +322,8 @@ bool WallpaperManager::IsValidCached4KFile(const std::wstring& filePath) {
     return IsValidImageFile(filePath, 250ull * 1024ull);
 }
 
-bool WallpaperManager::IsDynamicWallpaperPath(const std::filesystem::path& p) {
-    std::wstring lower = p.stem().wstring();
-    if (!lower.empty()) CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
-    return lower.find(L"dyn_") != std::wstring::npos || lower.find(L"dynamic") != std::wstring::npos;
+bool WallpaperManager::IsDynamicWallpaperPath(const std::filesystem::path&) {
+    return false;
 }
 
 std::wstring WallpaperManager::FriendlyWallpaperTitle(const std::filesystem::path& p, bool builtIn) {
@@ -1267,31 +336,166 @@ std::wstring WallpaperManager::FriendlyWallpaperTitle(const std::filesystem::pat
             if (lower == def.id) return def.title;
         }
     }
-    if (IsDynamicWallpaperPath(p)) {
-        return L"✦ 动态 · " + (stem.size() > 14 ? stem.substr(0, 13) + L"…" : stem);
-    }
     if (stem.size() > 18) stem = stem.substr(0, 17) + L"…";
     return stem;
 }
 
-void WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
+bool WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
+    // Explicit import must see the copied items before selecting one. Invalidate
+    // any older cold lookup, including a result waiting to be collected.
+    if (m_scan) m_scan->cancelled.store(true);
+    m_requestedDir.reset();
+    m_catalogIntent.reset();
+    std::vector<WallpaperEntry> rows;
+    try {
+        rows = DiscoverCatalog(customDir, nullptr);
+    } catch (const std::exception&) {
+        // The previous list stays intact; the caller must not select from it.
+    }
+    if (rows.empty()) {
+        m_failedDir = customDir;
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->statusText = L"未能重新读取壁纸目录，已保留原列表。";
+        return false;
+    }
+    CommitCatalog(customDir, std::move(rows));
+    return true;
+}
+
+bool WallpaperManager::RequestCatalog(const std::wstring& customDir, bool retry) {
+    bool managed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        if (!m_state->entries.empty() && customDir == m_state->customDir) {
+            if (m_requestedDir && *m_requestedDir != customDir) {
+                if (m_scan) m_scan->cancelled.store(true);
+                m_requestedDir.reset();
+                m_catalogIntent.reset();
+                m_state->statusText.clear();
+            }
+            return true;
+        }
+        managed = m_state->notifyHwnd != nullptr;
+    }
+    if (!managed) return RefreshCatalog(customDir);
+    if (!retry && m_failedDir && *m_failedDir == customDir) return false;
+    m_failedDir.reset();
+    m_requestedDir = customDir;
+    if (m_scan) {
+        if (m_scan->dir != customDir) m_scan->cancelled.store(true);
+        return false; // DrainCatalog will service only the newest pending request.
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->statusText = L"正在读取壁纸列表…";
+    }
+    try {
+        auto scan = std::make_shared<CatalogScan>();
+        scan->dir = customDir;
+        std::thread([scan]() {
+            try {
+                if (!scan->cancelled.load()) scan->rows = DiscoverCatalog(scan->dir, &scan->cancelled);
+            } catch (const std::exception&) {
+                scan->rows.clear(); // DrainCatalog will report the failed lookup.
+            }
+            scan->done.store(true, std::memory_order_release);
+        }).detach();
+        m_scan = std::move(scan);
+    } catch (const std::exception&) {
+        m_requestedDir.reset();
+        m_failedDir = customDir;
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->statusText = L"壁纸目录暂时无法加载，请重新打开此页重试。";
+    }
+    return false;
+}
+
+bool WallpaperManager::DrainCatalog() {
+    if (!m_scan || !m_scan->done.load(std::memory_order_acquire)) return false;
+    auto scan = std::move(m_scan);
+    if (!m_requestedDir) return false;
+    const auto next = std::move(*m_requestedDir);
+    m_requestedDir.reset();
+    if (scan->cancelled.load() || scan->dir != next) {
+        RequestCatalog(next, true);
+        return m_failedDir.has_value();
+    }
+    if (scan->rows.empty()) {
+        m_failedDir = next;
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->statusText = L"读取壁纸列表失败，未自动切换。请检查目录并重新打开此页。";
+        return true;
+    }
+    CommitCatalog(next, std::move(scan->rows));
+    if (auto intent = std::exchange(m_catalogIntent, std::nullopt); intent && intent->dir == next) {
+        Configure(intent->mode, intent->index, intent->path, intent->minutes, next);
+    }
+    return true;
+}
+
+void WallpaperManager::CommitCatalog(const std::wstring& customDir, std::vector<WallpaperEntry> rows) {
+    // IDs of local files can change when an earlier same-stem item is inserted.
+    // Reuse thumbnails and preserve selection by full path, not ID or old slot.
+    const auto key = [](std::wstring path) {
+        if (!path.empty()) CharLowerBuffW(path.data(), static_cast<DWORD>(path.size()));
+        return path;
+    };
+    m_failedDir.reset();
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    std::unordered_map<std::wstring, size_t> prior;
+    prior.reserve(m_state->entries.size());
+    for (size_t i = 0; i < m_state->entries.size(); ++i) {
+        prior.emplace(key(m_state->entries[i].path), i);
+    }
+    int selected = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        auto& row = rows[i];
+        auto found = prior.find(key(row.path));
+        if (found == prior.end()) continue;
+        auto& old = m_state->entries[found->second];
+        if (row.isCloud != old.isCloud || (row.isCloud && row.id != old.id)) continue;
+        if (static_cast<int>(found->second) == m_state->currentIndex) selected = static_cast<int>(i);
+        row.thumb = std::move(old.thumb);
+        row.isDownloading = old.isDownloading;
+        row.downloadProgress = old.downloadProgress;
+    }
+    m_state->entries = std::move(rows);
+    m_state->customDir = customDir;
+    m_state->currentIndex = selected;
+    m_state->statusText.clear();
+}
+
+std::vector<WallpaperEntry> WallpaperManager::DiscoverCatalog(
+    const std::wstring& customDir, const std::atomic<bool>* cancel) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
+    const auto cancelled = [cancel] { return cancel && cancel->load(); };
+    if (cancelled()) return {};
     std::vector<WallpaperEntry> discovered;
     std::unordered_set<std::wstring> seenLower;
     std::unordered_set<std::wstring> seenIdsLower;
-
     const std::wstring cacheDir = CloudCacheDir();
     const std::wstring cacheThumbsDir = cacheDir + L"\\thumbs";
     SHCreateDirectoryExW(nullptr, cacheThumbsDir.c_str(), nullptr);
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // The isolated suite exercises the skip path; never evict fixture data.
+    ++offline_test::prunes;
+    PruneWallpaperCloudCache(cacheDir, L"");
+#endif
     const std::wstring bundledThumbsDir = BuiltInThumbsDir();
 
-    // 1. 32 款官方云端真 4K 壁纸（含 5 款实时 GPU 动态壁纸，4K JPG 作为高清基础纹理缓存，零安装包膨胀）
+    // 1. 50 款官方云端真 4K 静态壁纸（新增壁纸自动置顶并标注「新」，零安装包膨胀）
     for (const auto& def : kOfficialCloudCatalog) {
+        if (cancelled()) return {};
         WallpaperEntry we;
         we.id = def.id;
         we.displayName = def.title;
         we.builtIn = true;
         we.isCloud = true;
-        we.isDynamic = def.isDynamic;
+        we.isDynamic = false;
+        we.isNew = def.isNew;
         we.path = cacheDir + L"\\" + def.id + L".jpg";
         we.cloudUrl = std::wstring(kCloudBaseUrl) + def.id + L".jpg";
         we.thumbUrl = std::wstring(kCloudBaseUrl) + L"thumbs/" + def.id + L".jpg";
@@ -1306,9 +510,9 @@ void WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
             const std::wstring localBuiltIn4k = BuiltInWallpaperDir() + L"\\" + def.id + L".jpg";
             const std::wstring localRepo4k = Str::ResolveBundledPath(std::wstring(L"website\\wallpapers\\") + def.id + L".jpg");
             if (IsValidCached4KFile(localBuiltIn4k)) {
-                CopyFileW(localBuiltIn4k.c_str(), we.path.c_str(), FALSE);
+                CopyFileW(localBuiltIn4k.c_str(), we.path.c_str(), TRUE);
             } else if (!localRepo4k.empty() && IsValidCached4KFile(localRepo4k)) {
-                CopyFileW(localRepo4k.c_str(), we.path.c_str(), FALSE);
+                CopyFileW(localRepo4k.c_str(), we.path.c_str(), TRUE);
             }
         }
         we.isDownloaded = IsValidCached4KFile(we.path);
@@ -1324,19 +528,21 @@ void WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
 
     // 2. 用户导入的本地自定义壁纸（%APPDATA%\MacDock\wallpapers 与自定义目录）
     auto scanUserFolder = [&](const std::wstring& dir) {
-        if (dir.empty()) return;
+        if (dir.empty()) return true;
         std::error_code ec;
-        if (!std::filesystem::exists(dir, ec)) return;
-
+        if (!std::filesystem::exists(dir, ec)) return !ec;
         std::vector<std::filesystem::path> files;
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file(ec) && IsSupportedImageExt(entry.path())) {
-                files.push_back(entry.path());
-            }
+        std::filesystem::directory_iterator it(dir, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (cancelled()) return false;
+            std::error_code itemEc;
+            if (it->is_regular_file(itemEc) && IsSupportedImageExt(it->path())) files.push_back(it->path());
         }
+        if (ec) return false; // Never publish a partially enumerated set of rows.
         std::sort(files.begin(), files.end());
         int dupSeq = 1;
         for (const auto& f : files) {
+            if (cancelled()) return false;
             std::wstring full = f.wstring();
             std::wstring key = full;
             CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
@@ -1345,8 +551,8 @@ void WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
                 std::wstring candId = f.stem().wstring();
                 std::wstring candLow = candId;
                 if (!candLow.empty()) CharLowerBuffW(candLow.data(), static_cast<DWORD>(candLow.size()));
-                if (candId.empty() || seenIdsLower.count(candLow) > 0) {
-                    candId = L"local_" + candId + L"_" + std::to_wstring(++dupSeq);
+                while (candId.empty() || seenIdsLower.count(candLow) > 0) {
+                    candId = L"local_" + f.stem().wstring() + L"_" + std::to_wstring(++dupSeq);
                     candLow = candId;
                     CharLowerBuffW(candLow.data(), static_cast<DWORD>(candLow.size()));
                 }
@@ -1357,38 +563,19 @@ void WallpaperManager::RefreshCatalog(const std::wstring& customDir) {
                 we.displayName = FriendlyWallpaperTitle(f, false);
                 we.builtIn = false;
                 we.isCloud = false;
-                we.isDynamic = IsDynamicWallpaperPath(f);
+                we.isDynamic = false;
+                we.isNew = false;
                 we.isDownloaded = IsValidImageFile(full, 256);
                 discovered.push_back(std::move(we));
             }
         }
+        return true;
     };
 
-    scanUserFolder(UserWallpaperDir());
-    if (!customDir.empty()) {
-        scanUserFolder(Str::ExpandEnv(customDir));
-    }
-
-    std::lock_guard<std::mutex> lk(m_state->mutex);
-    for (auto& nw : discovered) {
-        for (auto& old : m_state->entries) {
-            const bool sameItem = (!nw.id.empty() && nw.id == old.id && nw.isCloud == old.isCloud) ||
-                                  (_wcsicmp(nw.path.c_str(), old.path.c_str()) == 0);
-            if (sameItem) {
-                if (!old.thumb.Empty()) nw.thumb = std::move(old.thumb);
-                nw.isDownloading = old.isDownloading;
-                nw.downloadProgress = old.downloadProgress;
-                break;
-            }
-        }
-    }
-    m_state->entries = std::move(discovered);
-    m_state->customDir = customDir;
-    if (!m_state->entries.empty()) {
-        m_state->currentIndex = std::clamp(m_state->currentIndex, 0, static_cast<int>(m_state->entries.size()) - 1);
-    } else {
-        m_state->currentIndex = 0;
-    }
+    if (!scanUserFolder(UserWallpaperDir()) ||
+        (!customDir.empty() && !scanUserFolder(Str::ExpandEnv(customDir))) || cancelled()) return {};
+    return discovered;
+#endif
 }
 
 std::vector<WallpaperEntry> WallpaperManager::Entries() {
@@ -1409,11 +596,10 @@ std::vector<WallpaperEntry> WallpaperManager::EntriesMeta() {
     std::vector<WallpaperEntry> out;
     out.reserve(m_state->entries.size());
     for (const auto& e : m_state->entries) {
-        WallpaperEntry meta = e;
-        meta.thumb.bgra.clear();
-        meta.thumb.width = 0;
-        meta.thumb.height = 0;
-        out.push_back(std::move(meta));
+        // Clearing a copied vector retains its allocated pixel buffer.
+        out.push_back({e.id, e.path, e.thumbPath, e.cloudUrl, e.thumbUrl, e.displayName,
+                       e.builtIn, e.isCloud, e.isDynamic, e.isNew, e.isDownloaded,
+                       e.isDownloading, e.downloadProgress, {}});
     }
     return out;
 }
@@ -1511,18 +697,20 @@ IconBitmap WallpaperManager::GetThumbnail(size_t index) {
         IconBitmap decoded = DecodeThumbWic(decodeSrc, 192, 108);
         if (!decoded.Empty()) {
             std::lock_guard<std::mutex> lk(m_state->mutex);
-            for (auto& e : m_state->entries) {
-                if ((!decodeEntryId.empty() && e.id == decodeEntryId) ||
-                    (!decodeEntryPath.empty() && _wcsicmp(e.path.c_str(), decodeEntryPath.c_str()) == 0)) {
-                    e.thumb = decoded;
-                    break;
-                }
-            }
+            if (index >= m_state->entries.size()) return {};
+            auto& live = m_state->entries[index];
+            if (live.id != decodeEntryId || _wcsicmp(live.path.c_str(), decodeEntryPath.c_str()) != 0) return {};
+            live.thumb = decoded;
         }
         return decoded;
     }
 
     // 单文件裸运行未带 thumbs 目录时，异步从云端拉取 18KB 超轻预览图并自动刷新界面（失败退避 60s）
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    if (!thumbUrl.empty()) ++offline_test::thumbnailMisses;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    if (!thumbUrl.empty()) (void)fixture_boundary::BlockExternal();
+#else
     if (!thumbUrl.empty() && !cacheThumbDst.empty() && m_state) {
         static std::mutex s_inflightMtx;
         static std::unordered_set<std::wstring> s_inflightThumbs;
@@ -1563,12 +751,20 @@ IconBitmap WallpaperManager::GetThumbnail(size_t index) {
             }).detach();
         }
     }
+#endif
     return {};
 }
 
 bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const std::wstring& dstPath,
                                                 uint64_t minExpectedBytes,
                                                 const std::function<void(int)>& onProgress) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // No retry, proxy lookup or network I/O, even for a missing thumbnail.
+    return false;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return false;
+#else
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t hostBuf[256]{};
@@ -1590,7 +786,8 @@ bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const s
 
     auto tryDownload = [&](DWORD accessType, LPCWSTR proxyName, LPCWSTR proxyBypass, const wchar_t* tag) -> bool {
         HINTERNET hSession = WinHttpOpen(
-            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) MacDock/4.0.0 (+https://macdock-win.pages.dev)",
+            (std::wstring(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) MacDock/") +
+             kMacDockVersionStr + L" (+https://macdock-win.pages.dev)").c_str(),
             accessType, proxyName, proxyBypass, 0);
         if (!hSession) return false;
         WinHttpSetTimeouts(hSession, 8000, 10000, 20000, 30000);
@@ -1626,8 +823,8 @@ bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const s
                         }
 
                         if (totalBytes > kMaxWallpaperDownloadBytes) {
-                            LOG(L"WallpaperManager[%s]: Content-Length %llu exceeds 64MB limit for %s", tag,
-                                static_cast<unsigned long long>(totalBytes), url.c_str());
+                            LOG(L"WallpaperManager[%s]: Content-Length %llu exceeds 64MB limit", tag,
+                                static_cast<unsigned long long>(totalBytes));
                         } else {
                             std::ofstream ofs(std::filesystem::path(partPath),
                                               std::ios::binary | std::ios::trunc);
@@ -1652,8 +849,7 @@ bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const s
                                         break;
                                     }
                                     if (got > kMaxWallpaperDownloadBytes - downloaded) {
-                                        LOG(L"WallpaperManager[%s]: stream exceeded 64MB limit for %s", tag,
-                                            url.c_str());
+                                        LOG(L"WallpaperManager[%s]: stream exceeded 64MB limit", tag);
                                         readErr = true;
                                         break;
                                     }
@@ -1692,11 +888,10 @@ bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const s
                             }
                         }
                     } else {
-                        LOG(L"WallpaperManager[%s]: HTTP status %lu for %s", tag, statusCode, url.c_str());
+                        LOG(L"WallpaperManager[%s]: HTTP status %lu", tag, statusCode);
                     }
                 } else {
-                    LOG(L"WallpaperManager[%s]: WinHttp request failed err=%lu for %s",
-                        tag, GetLastError(), url.c_str());
+                    LOG(L"WallpaperManager[%s]: WinHttp request failed err=%lu", tag, GetLastError());
                 }
                 WinHttpCloseHandle(hReq);
             }
@@ -1737,17 +932,24 @@ bool WallpaperManager::DownloadUrlToFileWinHttp(const std::wstring& url, const s
 
     // 3. 兜底直连（防止用户关闭代理软件后残留注册表导致代理端口拒绝连接）
     return tryDownload(WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, L"direct");
+#endif
 }
 
 void WallpaperManager::StartCloudDownloadAsync(const std::wstring& entryId, const std::wstring& cloudUrl,
                                                const std::wstring& dstPath, const std::wstring& displayName,
-                                               bool isDynamic) {
+                                               bool) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    ++offline_test::requested;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return;
+#else
     auto state = m_state;
     if (!state) return;
     {
         std::lock_guard<std::mutex> lk(state->mutex);
         for (auto& e : state->entries) {
-            if (e.id == entryId) {
+            if (e.isCloud && e.id == entryId && e.path == dstPath) {
                 if (e.isDownloading) return;
                 e.isDownloading = true;
                 e.downloadProgress = 2;
@@ -1758,132 +960,89 @@ void WallpaperManager::StartCloudDownloadAsync(const std::wstring& entryId, cons
     }
     state->NotifyUiChanged();
 
-    std::thread([state, entryId, cloudUrl, dstPath, displayName, isDynamic]() {
-        const std::wstring stagingPath = dstPath + L".verify";
-        const bool netOk = DownloadUrlToFileWinHttp(
-            cloudUrl, stagingPath, 250ull * 1024ull, [state, entryId, displayName](int pct) {
-                if (!state->alive.load()) return;
-                {
-                    std::lock_guard<std::mutex> lk(state->mutex);
-                    if (!state->alive.load()) return;
-                    for (auto& e : state->entries) {
-                        if (e.id == entryId) {
-                            e.downloadProgress = pct;
-                            break;
-                        }
-                    }
-                    state->statusText = L"☁ 正在从云端服务器下载真 4K 原画「" + displayName + L"」(" +
-                                        std::to_wstring(pct) + L"%)…";
-                }
-                state->NotifyUiChanged();
-            });
-
-        bool verifiedOk = false;
-        if (netOk && IsValidImageFile(stagingPath, 250ull * 1024ull) &&
-            VerifyWicImageMinDimensions(stagingPath, 3840, 2160)) {
-            verifiedOk = MoveFileExW(stagingPath.c_str(), dstPath.c_str(),
-                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-        } else {
-            DeleteFileW(stagingPath.c_str());
-        }
-
-        if (!state->alive.load()) return;
-
-        bool shouldApplyNow = false;
-        {
-            std::lock_guard<std::mutex> lk(state->mutex);
+    try {
+        std::thread([state, entryId, cloudUrl, dstPath, displayName]() {
             if (!state->alive.load()) return;
-            for (auto& e : state->entries) {
-                if (e.id == entryId) {
+            const std::wstring stagingPath = dstPath + L".verify";
+            const bool netOk = DownloadUrlToFileWinHttp(
+                cloudUrl, stagingPath, 250ull * 1024ull, [state, entryId, dstPath, displayName](int pct) {
+                    if (!state->alive.load()) return;
+                    {
+                        std::lock_guard<std::mutex> lk(state->mutex);
+                        if (!state->alive.load()) return;
+                        for (auto& e : state->entries) {
+                            if (e.isCloud && e.id == entryId && e.path == dstPath) {
+                                e.downloadProgress = pct;
+                                break;
+                            }
+                        }
+                        if (state->mode == L"off" || state->requestedApplyId != entryId ||
+                            state->requestedApplyPath != dstPath) return;
+                        state->statusText = L"☁ 正在从云端服务器下载真 4K 原画「" + displayName + L"」(" +
+                                            std::to_wstring(pct) + L"%)…";
+                    }
+                    state->NotifyUiChanged();
+                });
+
+            bool verifiedOk = false;
+            if (netOk && IsValidImageFile(stagingPath, 250ull * 1024ull) &&
+                VerifyWicImageMinDimensions(stagingPath, 3840, 2160)) {
+                verifiedOk = MoveFileExW(stagingPath.c_str(), dstPath.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            } else {
+                DeleteFileW(stagingPath.c_str());
+            }
+
+            if (!state->alive.load()) return;
+
+            uint64_t seq = 0;
+            {
+                std::lock_guard<std::mutex> lk(state->mutex);
+                if (!state->alive.load()) return;
+                for (auto& e : state->entries) {
+                    if (!e.isCloud || e.id != entryId || e.path != dstPath) continue;
                     e.isDownloading = false;
                     e.downloadProgress = verifiedOk ? 100 : 0;
-                    e.isDownloaded = verifiedOk && IsValidCached4KFile(dstPath);
+                    e.isDownloaded = verifiedOk;
+                    if (state->mode != L"off" && state->requestedApplyId == entryId &&
+                        state->requestedApplyPath == dstPath) {
+                        if (verifiedOk) {
+                            seq = state->requestedApplySeq;
+                            state->applying = true;
+                            state->statusText = L"原画已下载，正在请求切换壁纸。";
+                        } else {
+                            state->statusText = L"壁纸下载失败，请检查网络连接后重试。";
+                        }
+                    }
                     break;
                 }
             }
-            if (verifiedOk) {
-                state->statusText = isDynamic
-                                        ? (L"✦ 已完成真 4K 动态壁纸缓存并启动 30fps GPU 引擎：「" + displayName + L"」")
-                                        : (L"✓ 已完成真 4K (3840×2160) 原画下载并应用：「" + displayName + L"」");
-                if (state->requestedApplyId == entryId && state->mode != L"off") {
-                    state->lastAppliedPath = dstPath;
-                    shouldApplyNow = true;
+            if (seq) ApplyDesktopWallpaperAsync(state, dstPath, seq, true);
+            state->NotifyUiChanged();
+        }).detach();
+    } catch (const std::exception&) {
+        {
+            std::lock_guard<std::mutex> lk(state->mutex);
+            for (auto& e : state->entries) {
+                if (e.isCloud && e.id == entryId && e.path == dstPath) {
+                    e.isDownloading = false;
+                    e.downloadProgress = 0;
+                    break;
                 }
-            } else {
-                state->statusText = L"⚠ 云端 4K 壁纸「" + displayName + L"」下载失败，请检查网络连接后再次点击重试";
             }
-        }
-
-        if (shouldApplyNow) {
-            ApplyDesktopWallpaperAsync(dstPath, isDynamic);
-            SyncLiveDynamicOverlayState(isDynamic, dstPath, entryId, true);
+            if (state->mode != L"off" && state->requestedApplyId == entryId &&
+                state->requestedApplyPath == dstPath) state->statusText = L"无法开始下载，请稍后重试。";
         }
         state->NotifyUiChanged();
-    }).detach();
+    }
+#endif
 }
 
-void WallpaperManager::SyncLiveDynamicOverlayState(bool active, const std::wstring& imagePath,
-                                                   const std::wstring& entryId, bool forceReload) {
-    if (active && !imagePath.empty() && IsValidImageFile(imagePath, 1024)) {
-        LiveDynamicWallpaperEngine::Instance().StartOrUpdate(imagePath, entryId, forceReload);
-    } else {
-        LiveDynamicWallpaperEngine::Instance().Stop();
-    }
-}
+void WallpaperManager::SyncLiveDynamicOverlayState(bool, const std::wstring&, const std::wstring&, bool) {}
 
-void WallpaperManager::OnDisplayOrDeviceChanged() {
-    bool isDyn = false;
-    {
-        std::lock_guard<std::mutex> lk(m_state->mutex);
-        if (m_state->mode != L"off" && !m_state->entries.empty()) {
-            const int idx = std::clamp(m_state->currentIndex, 0, static_cast<int>(m_state->entries.size()) - 1);
-            isDyn = m_state->entries[idx].isDynamic;
-        }
-    }
-    if (isDyn) {
-        LiveDynamicWallpaperEngine::Instance().RequestDeviceReset();
-    }
-}
+void WallpaperManager::OnDisplayOrDeviceChanged() {}
 
-void WallpaperManager::ReloadDynamicWallpaper() {
-    size_t targetIdx = 0;
-    bool hasTarget = false;
-    bool targetIsDynamic = false;
-    bool fileReady = false;
-    std::wstring dynPath, dynId, dispName;
-    {
-        std::lock_guard<std::mutex> lk(m_state->mutex);
-        if (m_state->mode != L"off" && !m_state->entries.empty()) {
-            targetIdx = static_cast<size_t>(
-                std::clamp(m_state->currentIndex, 0, static_cast<int>(m_state->entries.size()) - 1));
-            hasTarget = true;
-            const auto& e = m_state->entries[targetIdx];
-            targetIsDynamic = e.isDynamic;
-            dynPath = e.path;
-            dynId = e.id;
-            dispName = e.displayName;
-            fileReady = e.isCloud ? IsValidCached4KFile(e.path) : IsValidImageFile(e.path, 256);
-            if (!targetIsDynamic) {
-                m_state->statusText =
-                    L"ℹ 当前选中的是静态壁纸「" + dispName + L"」，请先点击带「✦ 动态」标识的壁纸再重载引擎";
-            } else if (fileReady) {
-                m_state->statusText =
-                    L"✦ 已强制重载动态壁纸引擎（DirectComposition + D3D11）：「" + dispName + L"」";
-            }
-        }
-    }
-    if (hasTarget && targetIsDynamic && fileReady) {
-        // 避免在重载时再次调用 IDesktopWallpaper::SetWallpaper 导致 Explorer 重新抬升静态 WorkerW！
-        LiveDynamicWallpaperEngine::Instance().StartOrUpdate(dynPath, dynId, true);
-        NotifyUiChanged();
-    } else if (hasTarget && targetIsDynamic) {
-        EnsureEntryAvailableAndApply(targetIdx, true);
-    } else if (hasTarget) {
-        NotifyUiChanged();
-    } else {
-        LiveDynamicWallpaperEngine::Instance().RequestDeviceReset();
-    }
-}
+void WallpaperManager::ReloadDynamicWallpaper() {}
 
 void WallpaperManager::SetRotationSelection(bool customOnly, const std::vector<std::wstring>& selectedIds) {
     std::lock_guard<std::mutex> lk(m_state->mutex);
@@ -1898,53 +1057,60 @@ void WallpaperManager::SetRotationSelection(bool customOnly, const std::vector<s
     }
 }
 
-int WallpaperManager::PickNextRotationIndexLocked(int fromIndex) const {
-    const int n = static_cast<int>(m_state->entries.size());
-    if (n <= 0) return 0;
-    const int start = std::clamp(fromIndex, 0, n - 1);
-    if (m_state->rotateCustomOnly && !m_state->rotateSelectedIds.empty()) {
-        for (int step = 1; step <= n; ++step) {
-            const int cand = (start + step) % n;
-            std::wstring cid = m_state->entries[cand].id;
-            if (!cid.empty()) CharLowerBuffW(cid.data(), static_cast<DWORD>(cid.size()));
-            std::wstring cpath = m_state->entries[cand].path;
-            if (!cpath.empty()) CharLowerBuffW(cpath.data(), static_cast<DWORD>(cpath.size()));
-            if (m_state->rotateSelectedIds.count(cid) > 0 || m_state->rotateSelectedIds.count(cpath) > 0) {
-                return cand;
-            }
-        }
-        // 已勾选列表在当前目录无任何匹配项时，稳妥回退保持当前项而非越权轮换未勾选壁纸
-        return start;
-    }
-    return (start + 1) % n;
+bool WallpaperManager::RotationAllowsLocked(int index) const {
+    if (index < 0 || static_cast<size_t>(index) >= m_state->entries.size()) return false;
+    if (!m_state->rotateCustomOnly) return true;
+    auto matches = [&](std::wstring value) {
+        if (value.empty()) return false;
+        CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
+        return m_state->rotateSelectedIds.count(value) != 0;
+    };
+    const auto& row = m_state->entries[index];
+    return matches(row.id) || matches(row.path);
 }
 
-void WallpaperManager::EnsureEntryAvailableAndApply(size_t index, bool forceReloadDynamic) {
+int WallpaperManager::PickNextRotationIndexLocked(int fromIndex) const {
+    const int n = static_cast<int>(m_state->entries.size());
+    if (n <= 0) return -1;
+    const int start = std::clamp(fromIndex, 0, n - 1);
+    for (int step = 1; step <= n; ++step) {
+        const int candidate = (start + step) % n;
+        if (RotationAllowsLocked(candidate)) return candidate;
+    }
+    return -1; // No matching checked rows: keep the current desktop as-is.
+}
+
+void WallpaperManager::EnsureEntryAvailableAndApply(size_t index, bool) {
     std::wstring pathToApply;
     std::wstring entryId;
     std::wstring cloudUrl;
     std::wstring dstPath;
     std::wstring displayName;
     bool needCloudDownload = false;
-    bool isDynamic = false;
+    bool cloud = false;
+    uint64_t seq = 0;
 
     {
         std::lock_guard<std::mutex> lk(m_state->mutex);
         if (index >= m_state->entries.size()) return;
         auto& e = m_state->entries[index];
+        // Issue the generation at selection, not in a delayed completion.
+        // A cloud miss must supersede an older ready file immediately.
+        seq = g_applyWallpaperSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
         m_state->requestedApplyId = e.id;
+        m_state->requestedApplyPath = e.path;
+        m_state->requestedApplySeq = seq;
+        m_state->applying = false;
+        cloud = e.isCloud;
         entryId = e.id;
-        isDynamic = e.isDynamic;
         displayName = e.displayName;
 
         const bool fileReady = e.isCloud ? IsValidCached4KFile(e.path) : IsValidImageFile(e.path, 256);
         if (fileReady) {
             e.isDownloaded = true;
-            m_state->lastAppliedPath = e.path;
+            m_state->applying = true;
             pathToApply = e.path;
-            m_state->statusText = isDynamic
-                                      ? (L"✦ 已启用 30fps 实时流光动态壁纸：「" + e.displayName + L"」")
-                                      : (L"✓ 当前已应用真 4K 超清壁纸：「" + e.displayName + L"」");
+            m_state->statusText = L"正在请求切换壁纸…";
         } else if (e.isCloud) {
             e.isDownloaded = false;
             needCloudDownload = true;
@@ -1957,74 +1123,98 @@ void WallpaperManager::EnsureEntryAvailableAndApply(size_t index, bool forceRelo
     }
 
     if (!pathToApply.empty()) {
-        ApplyDesktopWallpaperAsync(pathToApply, isDynamic);
-        SyncLiveDynamicOverlayState(isDynamic, pathToApply, entryId, forceReloadDynamic);
+        ApplyDesktopWallpaperAsync(m_state, pathToApply, seq, cloud);
         NotifyUiChanged();
     } else if (needCloudDownload) {
-        StartCloudDownloadAsync(entryId, cloudUrl, dstPath, displayName, isDynamic);
+        StartCloudDownloadAsync(entryId, cloudUrl, dstPath, displayName, false);
     } else {
         NotifyUiChanged();
     }
 }
 
-void WallpaperManager::ApplyDesktopWallpaperAsync(const std::wstring& imagePath, bool notifyLiveReattach) {
-    if (imagePath.empty() || GetFileAttributesW(imagePath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+void WallpaperManager::FinishWallpaperApply(const std::shared_ptr<SharedState>& state,
+                                             uint64_t seq, const std::wstring& path, bool applied) {
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->alive.load() || state->mode == L"off" ||
+            state->requestedApplySeq != seq || state->requestedApplyPath != path ||
+            g_applyWallpaperSeq.load(std::memory_order_acquire) != seq) return;
+        state->applying = false;
+        if (applied) state->lastAppliedPath = path;
+        state->statusText = applied ? L"✓ 系统已接受壁纸切换。" : L"壁纸切换未成功，请确认文件可用后重试。";
+    }
+    state->NotifyUiChanged();
+}
 
-    const uint64_t seq = g_applyWallpaperSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    std::thread([imagePath, notifyLiveReattach, seq]() {
-        if (g_applyWallpaperSeq.load(std::memory_order_acquire) != seq) return;
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        bool applied = false;
-        if (g_applyWallpaperSeq.load(std::memory_order_acquire) == seq) {
-            winrt::com_ptr<IDesktopWallpaper> dw;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL,
-                                           IID_PPV_ARGS(dw.put()))) &&
-                dw) {
-                dw->SetPosition(DWPOS_FILL);
-                if (g_applyWallpaperSeq.load(std::memory_order_acquire) == seq &&
-                    SUCCEEDED(dw->SetWallpaper(nullptr, imagePath.c_str()))) {
-                    applied = true;
+void WallpaperManager::ApplyDesktopWallpaperAsync(const std::shared_ptr<SharedState>& state,
+                                                   const std::wstring& imagePath, uint64_t seq, bool cloud) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    ++offline_test::applied;
+#elif defined(MACDOCK_INTERNAL_VERIFY)
+    (void)fixture_boundary::BlockExternal();
+    return;
+#else
+    try {
+        std::thread([state, imagePath, seq, cloud]() {
+            const auto current = [&] {
+                return state->alive.load() && g_applyWallpaperSeq.load(std::memory_order_acquire) == seq;
+            };
+            if (!current()) return;
+            if (imagePath.empty() || GetFileAttributesW(imagePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                FinishWallpaperApply(state, seq, imagePath, false);
+                return;
+            }
+            if (!current()) return;
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            bool applied = false;
+            if (current()) {
+                winrt::com_ptr<IDesktopWallpaper> dw;
+                if (SUCCEEDED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL,
+                                               IID_PPV_ARGS(dw.put()))) && dw && current()) {
+                    dw->SetPosition(DWPOS_FILL);
+                    if (current() && SUCCEEDED(dw->SetWallpaper(nullptr, imagePath.c_str()))) applied = true;
                 }
             }
-        }
-        if (!applied && g_applyWallpaperSeq.load(std::memory_order_acquire) == seq) {
-            SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(imagePath.c_str()),
-                                  SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE);
-        }
-        if (g_applyWallpaperSeq.load(std::memory_order_acquire) == seq) {
-            LOG(L"WallpaperManager: applied 4K desktop wallpaper -> %s", imagePath.c_str());
-        }
-        if (SUCCEEDED(hr)) CoUninitialize();
-
-        // 关键修复：Explorer 刷新系统静态壁纸后会异步把静态 WorkerW 抬升到最前；
-        // 分两段（320ms + 1100ms）向动态壁纸引擎投递重挂 Z-order 指令，确保 Win11 24H2/25H2 动态层绝不被静态图盖住！
-        if (notifyLiveReattach && g_applyWallpaperSeq.load(std::memory_order_acquire) == seq) {
-            Sleep(320);
-            if (g_applyWallpaperSeq.load(std::memory_order_acquire) != seq) return;
-            LiveDynamicWallpaperEngine::Instance().RequestReattach();
-            Sleep(780);
-            if (g_applyWallpaperSeq.load(std::memory_order_acquire) != seq) return;
-            LiveDynamicWallpaperEngine::Instance().RequestReattach();
-        }
-    }).detach();
+            if (!applied && current()) {
+                applied = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(imagePath.c_str()),
+                                               SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE) != FALSE;
+            }
+            if (SUCCEEDED(hr)) CoUninitialize();
+            FinishWallpaperApply(state, seq, imagePath, applied);
+            if (applied && cloud && current()) {
+                TouchWallpaperLruMtime(imagePath);
+                if (current()) PruneWallpaperCloudCache(CloudCacheDir(), imagePath, seq);
+            }
+        }).detach();
+    } catch (const std::exception&) {
+        FinishWallpaperApply(state, seq, imagePath, false);
+    }
+#endif
 }
 
 void WallpaperManager::Configure(const std::wstring& mode, int selectedIndex, const std::wstring& fixedPath,
                                  int rotateMinutes, const std::wstring& customDir) {
-    bool needRescan = false;
-    {
-        std::lock_guard<std::mutex> lk(m_state->mutex);
-        needRescan = m_state->entries.empty() || (customDir != m_state->customDir);
+    m_catalogIntent.reset();
+    if (mode != L"off" && !RequestCatalog(customDir, true)) {
+        // A newer selection replaces any pending one. Pause the prior rotation
+        // and do not apply an entry from the old directory while this loads.
+        m_catalogIntent = CatalogIntent{mode, selectedIndex, fixedPath, rotateMinutes, customDir};
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->mode = L"off";
+        m_state->requestedApplyId.clear();
+        m_state->requestedApplyPath.clear();
+        m_state->applying = false;
+        g_applyWallpaperSeq.fetch_add(1, std::memory_order_acq_rel);
+        return;
     }
-    if (needRescan) {
-        RefreshCatalog(customDir);
+    if (mode == L"off" && m_requestedDir && *m_requestedDir != customDir) {
+        if (m_scan) m_scan->cancelled.store(true);
+        m_requestedDir.reset();
     }
 
     bool shouldTriggerApply = false;
-    bool ensureDynamicRunning = false;
     bool turnedOff = false;
     size_t targetIdx = 0;
-    std::wstring dynPath, dynId;
     {
         std::lock_guard<std::mutex> lk(m_state->mutex);
         const bool modeChanged = (mode != m_state->mode);
@@ -2033,37 +1223,61 @@ void WallpaperManager::Configure(const std::wstring& mode, int selectedIndex, co
 
         if (m_state->mode == L"off") {
             turnedOff = true;
+            m_state->requestedApplyId.clear();
+            m_state->requestedApplyPath.clear();
+            m_state->applying = false;
         } else if (!m_state->entries.empty()) {
+            const auto decline = [&](const wchar_t* reason) {
+                m_state->mode = L"off";
+                m_state->requestedApplyPath.clear();
+                m_state->requestedApplyId.clear();
+                m_state->applying = false;
+                m_state->statusText = reason;
+                g_applyWallpaperSeq.fetch_add(1, std::memory_order_acq_rel);
+            };
             if (!fixedPath.empty() && mode == L"fixed") {
-                const std::wstring fixedStem = std::filesystem::path(fixedPath).stem().wstring();
+                const auto path = std::filesystem::path(fixedPath);
+                const std::wstring fixedStem = path.stem().wstring();
+                const bool legacyCloud = _wcsicmp(path.parent_path().filename().c_str(), L"wallpapers_4k") == 0 &&
+                                         _wcsicmp(path.extension().c_str(), L".jpg") == 0;
+                int legacyMatch = -1;
                 for (size_t i = 0; i < m_state->entries.size(); ++i) {
-                    if (_wcsicmp(m_state->entries[i].path.c_str(), fixedPath.c_str()) == 0 ||
-                        (!m_state->entries[i].id.empty() && !fixedStem.empty() &&
-                         _wcsicmp(m_state->entries[i].id.c_str(), fixedStem.c_str()) == 0)) {
-                        selectedIndex = static_cast<int>(i);
+                    const auto& row = m_state->entries[i];
+                    if (_wcsicmp(row.path.c_str(), fixedPath.c_str()) == 0) {
+                        legacyMatch = static_cast<int>(i);
                         break;
                     }
+                    // Old settings may contain a relocated cache path. Its stem
+                    // must never shadow an exact user path later in the list.
+                    if (legacyCloud && row.isCloud && legacyMatch < 0 && !fixedStem.empty() &&
+                        _wcsicmp(row.id.c_str(), fixedStem.c_str()) == 0) {
+                        legacyMatch = static_cast<int>(i);
+                    }
                 }
+                if (legacyMatch < 0) {
+                    decline(L"未找到上次选中的壁纸，已保留当前桌面。");
+                    return;
+                }
+                selectedIndex = legacyMatch;
             }
             m_state->currentIndex = std::clamp(selectedIndex, 0, static_cast<int>(m_state->entries.size()) - 1);
-            // 若处于「仅轮播已勾选壁纸」模式，自动对齐到已勾选列表内
-            if (m_state->mode == L"rotate" && m_state->rotateCustomOnly && !m_state->rotateSelectedIds.empty()) {
-                std::wstring cid = m_state->entries[m_state->currentIndex].id;
-                if (!cid.empty()) CharLowerBuffW(cid.data(), static_cast<DWORD>(cid.size()));
-                if (m_state->rotateSelectedIds.count(cid) == 0) {
-                    m_state->currentIndex = PickNextRotationIndexLocked(m_state->currentIndex);
+            if (m_state->mode == L"rotate" && !RotationAllowsLocked(m_state->currentIndex)) {
+                const int next = PickNextRotationIndexLocked(m_state->currentIndex);
+                if (next < 0) {
+                    decline(L"没有可用的已勾选壁纸，已暂停轮换。");
+                    return;
                 }
+                m_state->currentIndex = next;
             }
             targetIdx = static_cast<size_t>(m_state->currentIndex);
             const auto& entry = m_state->entries[m_state->currentIndex];
             const bool fileReady = entry.isCloud ? IsValidCached4KFile(entry.path) : IsValidImageFile(entry.path, 256);
-            // 关键修复：严禁在无关设置变更时因为 isDynamic 而无条件重调 IDesktopWallpaper::SetWallpaper（那会把静态 WorkerW 抬到动态层上方！）
-            if (modeChanged || _wcsicmp(entry.path.c_str(), m_state->lastAppliedPath.c_str()) != 0 || !fileReady) {
+            const bool applying = m_state->applying && m_state->requestedApplyPath == entry.path &&
+                                  m_state->requestedApplySeq == g_applyWallpaperSeq.load();
+            const bool superseding = !m_state->requestedApplyPath.empty() && m_state->requestedApplyPath != entry.path;
+            if (!applying && (modeChanged || superseding ||
+                _wcsicmp(entry.path.c_str(), m_state->lastAppliedPath.c_str()) != 0 || !fileReady)) {
                 shouldTriggerApply = true;
-            } else if (entry.isDynamic) {
-                ensureDynamicRunning = true;
-                dynPath = entry.path;
-                dynId = entry.id;
             }
         }
         if (modeChanged) {
@@ -2073,11 +1287,8 @@ void WallpaperManager::Configure(const std::wstring& mode, int selectedIndex, co
 
     if (turnedOff) {
         g_applyWallpaperSeq.fetch_add(1, std::memory_order_acq_rel);
-        LiveDynamicWallpaperEngine::Instance().Stop();
     } else if (shouldTriggerApply) {
         EnsureEntryAvailableAndApply(targetIdx, false);
-    } else if (ensureDynamicRunning) {
-        SyncLiveDynamicOverlayState(true, dynPath, dynId, false);
     }
 }
 
@@ -2085,8 +1296,9 @@ bool WallpaperManager::ApplyByIndex(int index) {
     size_t targetIdx = 0;
     {
         std::lock_guard<std::mutex> lk(m_state->mutex);
-        if (m_state->entries.empty()) return false;
-        m_state->currentIndex = std::clamp(index, 0, static_cast<int>(m_state->entries.size()) - 1);
+        if (m_requestedDir || index < 0 || static_cast<size_t>(index) >= m_state->entries.size()) return false;
+        m_catalogIntent.reset();
+        m_state->currentIndex = index;
         if (m_state->mode == L"off") m_state->mode = L"fixed";
         m_state->lastRotateTickMs = GetTickCount64();
         m_state->lastDynamicTickMs = m_state->lastRotateTickMs;
@@ -2101,8 +1313,14 @@ int WallpaperManager::NextWallpaper() {
     int nextIdx = 0;
     {
         std::lock_guard<std::mutex> lk(m_state->mutex);
-        if (m_state->entries.empty()) return 0;
-        m_state->currentIndex = PickNextRotationIndexLocked(m_state->currentIndex);
+        if (m_requestedDir || m_state->entries.empty()) return -1;
+        m_catalogIntent.reset();
+        const int candidate = PickNextRotationIndexLocked(m_state->currentIndex);
+        if (candidate < 0) {
+            m_state->statusText = L"没有可用的已勾选壁纸，未切换。";
+            return -1;
+        }
+        m_state->currentIndex = candidate;
         if (m_state->mode == L"off") m_state->mode = L"fixed";
         nextIdx = m_state->currentIndex;
         m_state->lastRotateTickMs = GetTickCount64();
@@ -2122,7 +1340,7 @@ bool WallpaperManager::TickRotation(int& outNewIndex) {
 
         m_state->lastRotateTickMs = now;
         const int nextCand = PickNextRotationIndexLocked(m_state->currentIndex);
-        if (nextCand == m_state->currentIndex) return false;
+        if (nextCand < 0 || nextCand == m_state->currentIndex) return false;
         m_state->currentIndex = nextCand;
         outNewIndex = m_state->currentIndex;
         targetIdx = static_cast<size_t>(m_state->currentIndex);
@@ -2132,52 +1350,75 @@ bool WallpaperManager::TickRotation(int& outNewIndex) {
 }
 
 void WallpaperManager::RenderAndApplyDynamicFrameAsync(const std::wstring& baseImagePath, float) {
-    ApplyDesktopWallpaperAsync(baseImagePath, true);
-}
-
-void WallpaperManager::TickDynamicLiveFrame() {
-    std::wstring dynPath;
-    std::wstring dynId;
-    std::wstring redownloadUrl;
-    std::wstring redownloadName;
-    bool wantDyn = false;
-    bool triggerRedownload = false;
-    const ULONGLONG now = GetTickCount64();
+    // Legacy hook: it must not bypass the current selection or revive an
+    // already disabled session if it is wired up again.
+    size_t index = 0;
     {
-        std::lock_guard<std::mutex> lk(m_state->mutex);
-        if (m_state->mode != L"off" && !m_state->entries.empty()) {
-            const int idx = std::clamp(m_state->currentIndex, 0, static_cast<int>(m_state->entries.size()) - 1);
-            auto& e = m_state->entries[idx];
-            if (e.isDynamic) {
-                const bool ready = e.isCloud ? IsValidCached4KFile(e.path) : IsValidImageFile(e.path, 256);
-                if (ready) {
-                    e.isDownloaded = true;
-                    wantDyn = true;
-                    dynPath = e.path;
-                    dynId = e.id;
-                } else if (e.isCloud && !e.isDownloading && (now - m_state->lastAutoRedownloadMs >= 30000ULL)) {
-                    // 缓存目录中的 4K 基础纹理被意外删除后自动触发自愈重下并恢复动态引擎！
-                    e.isDownloaded = false;
-                    m_state->lastAutoRedownloadMs = now;
-                    m_state->requestedApplyId = e.id;
-                    triggerRedownload = true;
-                    dynId = e.id;
-                    dynPath = e.path;
-                    redownloadUrl = e.cloudUrl;
-                    redownloadName = e.displayName;
-                }
-            }
-        }
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        index = static_cast<size_t>(m_state->currentIndex);
+        if (m_state->mode == L"off" || index >= m_state->entries.size() ||
+            m_state->entries[index].path != baseImagePath) return;
     }
-    if (triggerRedownload) {
-        StartCloudDownloadAsync(dynId, redownloadUrl, dynPath, redownloadName, true);
-        return;
-    }
-    SyncLiveDynamicOverlayState(wantDyn, dynPath, dynId, false);
+    EnsureEntryAvailableAndApply(index, true);
 }
 
-bool WallpaperManager::ImportArchiveOrImage(const std::wstring& filePath, int& outImportedCount) {
+void WallpaperManager::TickDynamicLiveFrame() {}
+
+bool WallpaperManager::ValidateZipQuota(const std::wstring& zipPath, size_t maxEntries,
+                                        uint64_t maxTotalUncompressedBytes) {
+    std::error_code ec;
+    const uint64_t rawSize = std::filesystem::file_size(zipPath, ec);
+    // 单包原始体积上限 256 MB，避免恶意超大文件一次性耗尽内存
+    constexpr uint64_t kMaxRawZipBytes = 256ULL * 1024 * 1024;
+    if (ec || rawSize == 0 || rawSize > kMaxRawZipBytes) return false;
+
+    std::ifstream ifs(std::filesystem::path(zipPath), std::ios::binary);
+    if (!ifs) return false;
+    std::vector<uint8_t> raw(static_cast<size_t>(rawSize));
+    if (!ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
+        return false;
+    }
+
+    mz_zip_archive zip{};
+    if (!mz_zip_reader_init_mem(&zip, raw.data(), raw.size(), 0)) {
+        return false;
+    }
+    const mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
+    if (numFiles == 0 || numFiles > maxEntries) {
+        mz_zip_reader_end(&zip);
+        return false;
+    }
+
+    uint64_t totalUncompressed = 0;
+    bool ok = true;
+    for (mz_uint i = 0; i < numFiles; ++i) {
+        mz_zip_archive_file_stat st{};
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) {
+            ok = false;
+            break;
+        }
+        // 拒绝绝对路径或含 ".." 的路径穿越条目
+        const std::string name(st.m_filename);
+        if (!name.empty() && (name[0] == '/' || name[0] == '\\' || name.find(':') != std::string::npos ||
+                              name.find("..") != std::string::npos)) {
+            ok = false;
+            break;
+        }
+        if (st.m_uncomp_size > maxTotalUncompressedBytes ||
+            totalUncompressed > maxTotalUncompressedBytes - st.m_uncomp_size) {
+            ok = false;
+            break;
+        }
+        totalUncompressed += st.m_uncomp_size;
+    }
+    mz_zip_reader_end(&zip);
+    return ok;
+}
+
+bool WallpaperManager::ImportArchiveOrImage(const std::wstring& filePath, int& outImportedCount,
+                                             std::wstring* firstImportedPath) {
     outImportedCount = 0;
+    if (firstImportedPath) firstImportedPath->clear();
     if (filePath.empty() || GetFileAttributesW(filePath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
 
     const std::filesystem::path src(filePath);
@@ -2190,6 +1431,7 @@ bool WallpaperManager::ImportArchiveOrImage(const std::wstring& filePath, int& o
         if (std::filesystem::is_symlink(src, ec)) return false;
         const std::filesystem::path dst = MakeUniqueDestPath(dstDir, src.filename());
         if (std::filesystem::copy_file(src, dst, std::filesystem::copy_options::none, ec)) {
+            if (firstImportedPath) *firstImportedPath = dst.wstring();
             outImportedCount = 1;
             return true;
         }
@@ -2197,12 +1439,19 @@ bool WallpaperManager::ImportArchiveOrImage(const std::wstring& filePath, int& o
     }
 
     if (ext == L".zip") {
+        // P2-11：解压前严格校验条目数、解压总配额与路径穿越，阻断 ZIP 压缩炸弹
+        if (!ValidateZipQuota(filePath)) {
+            LOG(L"WallpaperManager: rejected zip archive failing quota/safety check");
+            return false;
+        }
         wchar_t tmpBase[MAX_PATH]{};
-        GetTempPathW(ARRAYSIZE(tmpBase), tmpBase);
+        const DWORD tempLength = GetTempPathW(ARRAYSIZE(tmpBase), tmpBase);
+        if (!tempLength || tempLength >= ARRAYSIZE(tmpBase)) return false;
         const std::filesystem::path stageDir =
             std::filesystem::path(tmpBase) / (L"macdock_wp_" + std::to_wstring(GetTickCount64()));
         std::error_code ec;
-        std::filesystem::create_directories(stageDir, ec);
+        // Cleanup below is permitted only for a directory this import created.
+        if (!std::filesystem::create_directory(stageDir, ec) || ec) return false;
 
         wchar_t sysDir[MAX_PATH]{};
         GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
@@ -2243,6 +1492,7 @@ bool WallpaperManager::ImportArchiveOrImage(const std::wstring& filePath, int& o
                 const std::filesystem::path dst = MakeUniqueDestPath(dstDir, entry.path().filename());
                 if (std::filesystem::copy_file(entry.path(), dst, std::filesystem::copy_options::none,
                                                entryEc)) {
+                    if (firstImportedPath && outImportedCount == 0) *firstImportedPath = dst.wstring();
                     ++outImportedCount;
                 }
             }

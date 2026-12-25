@@ -64,13 +64,15 @@ inline std::wstring WideLowerCopy(std::wstring_view s) {
     return out;
 }
 
+inline constexpr size_t kMaxExtensionBytes = 16;
+
 inline std::string_view ExtractExtViewUtf8(std::string_view name) {
     const size_t dot = name.rfind('.');
     if (dot == std::string_view::npos || dot == 0 || dot + 1 >= name.size()) {
         return {};
     }
     const std::string_view ext = name.substr(dot + 1);
-    if (ext.size() > 12) return {};
+    if (ext.size() > kMaxExtensionBytes) return {};
     return ext;
 }
 
@@ -87,7 +89,7 @@ inline FileCategory ClassifyFileCategory(std::string_view nameUtf8, bool isDir) 
     const std::string_view ext = ExtractExtViewUtf8(nameUtf8);
     if (ext.empty()) return FileCategory::All;
 
-    char buf[16]{};
+    char buf[kMaxExtensionBytes]{};
     const size_t n = ext.size();
     for (size_t i = 0; i < n; ++i) buf[i] = AsciiLowerByte(ext[i]);
     const std::string_view e(buf, n);
@@ -171,22 +173,33 @@ inline bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view bLow
     return true;
 }
 
-// 线性时间非递归通配符匹配（支持 * 和 ?，ASCII 大小写无关，兼容 UTF-8）
+// UTF-8 文件名中的 ? 消耗一个码点；* 回溯时也只停在码点边界。
+inline size_t NextUtf8Offset(std::string_view text, size_t offset) {
+    if (offset >= text.size()) return text.size();
+    ++offset;
+    while (offset < text.size() && (static_cast<unsigned char>(text[offset]) & 0xC0u) == 0x80u) ++offset;
+    return offset;
+}
+
 inline bool WildcardMatchAsciiCaseInsensitive(std::string_view text, std::string_view patLower) {
     size_t ti = 0;
     size_t pi = 0;
     size_t starPi = std::string_view::npos;
     size_t starTi = 0;
     while (ti < text.size()) {
-        if (pi < patLower.size() && (patLower[pi] == '?' || AsciiLowerByte(text[ti]) == patLower[pi])) {
-            ++ti;
+        if (pi < patLower.size() && patLower[pi] == '?') {
+            ti = NextUtf8Offset(text, ti);
             ++pi;
         } else if (pi < patLower.size() && patLower[pi] == '*') {
             starPi = pi++;
             starTi = ti;
+        } else if (pi < patLower.size() && AsciiLowerByte(text[ti]) == patLower[pi]) {
+            ++ti;
+            ++pi;
         } else if (starPi != std::string_view::npos) {
             pi = starPi + 1;
-            ti = ++starTi;
+            starTi = NextUtf8Offset(text, starTi);
+            ti = starTi;
         } else {
             return false;
         }
@@ -218,7 +231,7 @@ inline void AppendExtList(std::string_view listRaw, std::vector<std::string>& ou
         if (sep == std::string_view::npos) sep = listRaw.size();
         std::string_view item = listRaw.substr(pos, sep - pos);
         while (!item.empty() && item.front() == '.') item.remove_prefix(1);
-        if (!item.empty() && item.size() <= 16) {
+        if (!item.empty() && item.size() <= kMaxExtensionBytes) {
             out.push_back(AsciiLowerCopy(item));
         }
         pos = sep + 1;

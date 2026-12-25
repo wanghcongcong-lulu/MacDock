@@ -1,4 +1,8 @@
 #include "pch.h"
+#include "ui/QueryIme.h"
+#include "core/FixtureBoundary.h"
+#include "render/LiquidGlass.h"
+#include "shell/ClipboardIO.h"
 
 #include "core/Log.h"
 #include "core/MathUtil.h"
@@ -14,10 +18,69 @@ constexpr UINT_PTR kTimerMirrorPoll = 910;
 constexpr UINT kMsgIpResolved = WM_APP + 91;
 constexpr UINT kMsgAdbScanDone = WM_APP + 92;
 constexpr UINT kMsgAndroidToast = WM_APP + 93;
+constexpr UINT kMsgFirewallDone = WM_APP + 94;
+
+// 模块1 #2：基于 GetEnvironmentStringsW 构造局部 Unicode 环境块，在不篡改进程全局环境的前提下安全覆盖 ADB 变量
+std::vector<wchar_t> BuildChildUnicodeEnvironmentWithOverride(const std::wstring& key, const std::wstring& value) {
+    std::vector<wchar_t> block;
+    const std::wstring keyPrefix = key + L"=";
+    if (LPWCH envRaw = GetEnvironmentStringsW()) {
+        const wchar_t* p = envRaw;
+        while (*p) {
+            const size_t len = wcslen(p);
+            const bool isTarget =
+                (len >= keyPrefix.size() && _wcsnicmp(p, keyPrefix.c_str(), keyPrefix.size()) == 0);
+            if (!isTarget) {
+                block.insert(block.end(), p, p + len + 1);
+            }
+            p += len + 1;
+        }
+        FreeEnvironmentStringsW(envRaw);
+    }
+    const std::wstring entry = keyPrefix + value;
+    block.insert(block.end(), entry.begin(), entry.end());
+    block.push_back(L'\0');
+    block.push_back(L'\0');
+    return block;
+}
+
+void PostCloseToProcessWindows(DWORD pid) {
+    if (pid == 0) return;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            DWORD wp = 0;
+            GetWindowThreadProcessId(hwnd, &wp);
+            if (wp == static_cast<DWORD>(lp)) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            return TRUE;
+        },
+        static_cast<LPARAM>(pid));
+}
+
+bool HasFirewallRule(const std::wstring& netshExe) {
+    std::wstring cmd = android_mirror::QuoteCommandArg(netshExe) +
+                       L" advfirewall firewall show rule name=\"MacDock Phone Mirroring\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(netshExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                        &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 3500);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
 
 constexpr float kFullCardWDip = 424.0f;
-constexpr float kFullCardHDip = 678.0f;
-constexpr float kFoldCardWDip = 418.0f;
+constexpr float kFullCardHDip = 724.0f;
+constexpr float kFoldCardWDip = 468.0f;
 constexpr float kFoldCardHDip = 52.0f;
 constexpr float kPadDip = 18.0f;
 
@@ -30,6 +93,10 @@ struct AdbScanPayload {
 };
 
 std::wstring QueryLocalIpv4Hint() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+    (void)fixture_boundary::BlockExternal();
+    return {};
+#else
     char hostName[256]{};
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return L"同一局域网 Wi-Fi";
@@ -54,6 +121,7 @@ std::wstring QueryLocalIpv4Hint() {
     }
     WSACleanup();
     return ipStr;
+#endif
 }
 
 void PopLastWideChar(std::wstring& s) {
@@ -70,6 +138,14 @@ void PopLastWideChar(std::wstring& s) {
 IPhoneMirrorWindow::~IPhoneMirrorWindow() {
     m_visible = false;
     StopEngine(true);
+    // 模块1 #3：退出时仅对本套件内置路径的 adb 限时执行 kill-server，避免内置 adb.exe 锁文件阻碍覆盖热更/卸载
+    if (m_adbUsed) {
+        const std::wstring adbExe = LocateAndroidAdbExe();
+        if (!adbExe.empty()) {
+            std::string dummyOut;
+            RunCommandCaptureUtf8(adbExe, L"kill-server", dummyOut, 900);
+        }
+    }
     if (m_jobHandle) {
         CloseHandle(m_jobHandle);
         m_jobHandle = nullptr;
@@ -78,6 +154,14 @@ IPhoneMirrorWindow::~IPhoneMirrorWindow() {
         KillTimer(m_hwnd, kTimerMirrorPoll);
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
+    }
+}
+
+void IPhoneMirrorWindow::ReleaseSurfaces() {
+    m_glass.ReleaseSurfaces();
+    // 模块1 #6：设备重置（DeviceLost）发生且投屏窗口仍可见时立即重建并重绘，杜绝透明空白死窗
+    if (m_visible && m_hwnd && IsWindow(m_hwnd)) {
+        ReconfigureCardGeometry(true);
     }
 }
 
@@ -277,12 +361,12 @@ bool IPhoneMirrorWindow::IsEngineRunning() const {
     return GetExitCodeProcess(m_procHandle, &code) && code == STILL_ACTIVE;
 }
 
-bool IPhoneMirrorWindow::HasActiveVideoWindow() const {
-    if (!IsEngineRunning() || m_enginePid == 0) return false;
+HWND IPhoneMirrorWindow::FindActiveVideoWindowHwnd() const {
+    if (!IsEngineRunning() || m_enginePid == 0) return nullptr;
     struct FindVideoCtx {
         DWORD targetPid = 0;
-        bool found = false;
-    } ctx{m_enginePid, false};
+        HWND hwnd = nullptr;
+    } ctx{m_enginePid, nullptr};
 
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -293,13 +377,17 @@ bool IPhoneMirrorWindow::HasActiveVideoWindow() const {
             if (pid != c->targetPid) return TRUE;
             RECT rc{};
             if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 160 && (rc.bottom - rc.top) >= 160) {
-                c->found = true;
+                c->hwnd = hwnd;
                 return FALSE;
             }
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&ctx));
-    return ctx.found;
+    return ctx.hwnd;
+}
+
+bool IPhoneMirrorWindow::HasActiveVideoWindow() const {
+    return FindActiveVideoWindowHwnd() != nullptr;
 }
 
 void IPhoneMirrorWindow::AdaptIPhoneVideoWindowOrientation() {
@@ -352,70 +440,88 @@ void IPhoneMirrorWindow::AdaptIPhoneVideoWindowOrientation() {
     const bool isLandscape = (cw > ch);
     const int orient = isLandscape ? 2 : 1;
 
+    // 模块1 #6：仅在首次出现或横竖屏真正切换时自适应尺寸与居中，且拖动期间绝不干扰用户把投屏窗放到屏幕任意位置！
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+    if (m_lastAdaptedVideoOrientation == orient) return;
+
     if (!isLandscape) {
-        // 竖屏模式：保留完整的长手机页面（绝不裁剪），并确保长窗口完整显示在工作区内不被上下边缘截断
         const int maxClientH = std::max(360, workH - frameExtraH - 24);
-        if (m_lastAdaptedVideoOrientation != orient || ch > maxClientH ||
-            winRc.top < mi.rcWork.top || winRc.bottom > mi.rcWork.bottom) {
-            const float aspect = std::clamp(static_cast<float>(cw) / static_cast<float>(ch), 0.42f, 0.75f);
-            const int targetClientH = std::min(ch > maxClientH ? maxClientH : std::max(ch, static_cast<int>(maxClientH * 0.88f)),
-                                               maxClientH);
-            const int targetClientW = std::max(220, static_cast<int>(std::lround(targetClientH * aspect)));
-            const int targetWinW = targetClientW + frameExtraW;
-            const int targetWinH = targetClientH + frameExtraH;
-            const int targetX = mi.rcWork.left + (workW - targetWinW) / 2;
-            const int targetY = mi.rcWork.top + std::max(8, (workH - targetWinH) / 2);
-            SetWindowPos(ctx.videoHwnd, nullptr, targetX, targetY, targetWinW, targetWinH,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            m_lastAdaptedVideoOrientation = orient;
-        }
+        const float aspect = std::clamp(static_cast<float>(cw) / static_cast<float>(ch), 0.42f, 0.75f);
+        const int targetClientH = std::min(ch > maxClientH ? maxClientH : std::max(ch, static_cast<int>(maxClientH * 0.88f)),
+                                           maxClientH);
+        const int targetClientW = std::max(220, static_cast<int>(std::lround(targetClientH * aspect)));
+        const int targetWinW = targetClientW + frameExtraW;
+        const int targetWinH = targetClientH + frameExtraH;
+        const int targetX = mi.rcWork.left + (workW - targetWinW) / 2;
+        const int targetY = mi.rcWork.top + std::max(8, (workH - targetWinH) / 2);
+        SetWindowPos(ctx.videoHwnd, nullptr, targetX, targetY, targetWinW, targetWinH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        m_lastAdaptedVideoOrientation = orient;
     } else {
-        // 横屏模式：仅在横屏时自动适配横向宽屏显示并居中
-        if (m_lastAdaptedVideoOrientation != orient) {
-            const float aspect = std::clamp(static_cast<float>(cw) / static_cast<float>(ch), 1.33f, 2.35f);
-            const int targetClientW = std::min(static_cast<int>(workW * 0.76f), workW - frameExtraW - 40);
-            const int targetClientH = std::clamp(static_cast<int>(std::lround(targetClientW / aspect)),
-                                                 240, workH - frameExtraH - 40);
-            const int targetWinW = targetClientW + frameExtraW;
-            const int targetWinH = targetClientH + frameExtraH;
-            const int targetX = mi.rcWork.left + (workW - targetWinW) / 2;
-            const int targetY = mi.rcWork.top + std::max(12, (workH - targetWinH) / 2);
-            SetWindowPos(ctx.videoHwnd, nullptr, targetX, targetY, targetWinW, targetWinH,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-            m_lastAdaptedVideoOrientation = orient;
+        // 横屏钳制高度后同步等比回算宽度，杜绝画面变形拉伸
+        const float aspect = std::clamp(static_cast<float>(cw) / static_cast<float>(ch), 1.33f, 2.35f);
+        const int maxW = std::max(360, workW - frameExtraW - 40);
+        const int maxH = std::max(240, workH - frameExtraH - 40);
+        int targetClientW = std::min(static_cast<int>(workW * 0.76f), maxW);
+        int targetClientH = static_cast<int>(std::lround(targetClientW / aspect));
+        if (targetClientH > maxH) {
+            targetClientH = maxH;
+            targetClientW = std::clamp(static_cast<int>(std::lround(targetClientH * aspect)), 320, maxW);
         }
+        const int targetWinW = targetClientW + frameExtraW;
+        const int targetWinH = targetClientH + frameExtraH;
+        const int targetX = mi.rcWork.left + (workW - targetWinW) / 2;
+        const int targetY = mi.rcWork.top + std::max(12, (workH - targetWinH) / 2);
+        SetWindowPos(ctx.videoHwnd, nullptr, targetX, targetY, targetWinW, targetWinH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        m_lastAdaptedVideoOrientation = orient;
     }
 }
 
-bool IPhoneMirrorWindow::ConfigureFirewallRuleElevated(HWND ownerHwnd, const std::wstring& exePath) {
-    if (exePath.empty()) return false;
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
-    const std::wstring netsh = std::wstring(sysDir) + L"\\netsh.exe";
-    const std::wstring cmdLine =
-        L"/c \"\"" + netsh +
-        L"\" advfirewall firewall delete rule name=\"MacDock Phone Mirroring\" >nul 2>&1 & \"" + netsh +
-        L"\" advfirewall firewall add rule name=\"MacDock Phone Mirroring\" dir=in action=allow program=" +
-        android_mirror::QuoteCommandArg(exePath) + L" enable=yes\"";
+void IPhoneMirrorWindow::ConfigureFirewallRuleElevatedAsync(HWND ownerHwnd, const std::wstring& exePath) {
+    if (exePath.empty()) return;
+    bool expected = false;
+    if (!m_firewallBusy || !m_firewallBusy->compare_exchange_strong(expected, true)) return;
 
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-    sei.hwnd = ownerHwnd;
-    sei.lpVerb = L"runas";
-    sei.lpFile = L"cmd.exe";
-    sei.lpParameters = cmdLine.c_str();
-    sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) {
-        return false;
-    }
-    DWORD exitCode = 1;
-    if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 8000);
-        GetExitCodeProcess(sei.hProcess, &exitCode);
-        CloseHandle(sei.hProcess);
-    }
-    return exitCode == 0;
+    m_statusMsg = L"正在请求管理员权限配置局域网防火墙规则…";
+    if (m_visible) Redraw();
+
+    HWND targetHwnd = m_hwnd;
+    auto busy = m_firewallBusy;
+    // 模块1 #4：防主线程冻死 8 秒 + 彻底去除 cmd /c 元字符注入风险，直接提权调用 System32\netsh.exe（先删后加不堆叠）
+    std::thread([busy, ownerHwnd, targetHwnd, exePath]() {
+        bool ok = false;
+        wchar_t sysDir[MAX_PATH]{};
+        GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+        const std::wstring netsh = std::wstring(sysDir) + L"\\netsh.exe";
+
+        if (HasFirewallRule(netsh)) {
+            ok = true;
+        } else {
+            const std::wstring addParams =
+                L"advfirewall firewall add rule name=\"MacDock Phone Mirroring\" dir=in action=allow program=" +
+                android_mirror::QuoteCommandArg(exePath) + L" enable=yes";
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.hwnd = ownerHwnd;
+            sei.lpVerb = L"runas";
+            sei.lpFile = netsh.c_str();
+            sei.lpParameters = addParams.c_str();
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, 8000);
+                DWORD exitCode = 1;
+                GetExitCodeProcess(sei.hProcess, &exitCode);
+                CloseHandle(sei.hProcess);
+                ok = (exitCode == 0);
+            }
+        }
+        busy->store(false, std::memory_order_release);
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, kMsgFirewallDone, ok ? 1 : 0, 1);
+        }
+    }).detach();
 }
 
 void IPhoneMirrorWindow::ApplyVideoWindowStayOnTop(bool stayOnTop) {
@@ -447,27 +553,61 @@ void IPhoneMirrorWindow::ApplyVideoWindowStayOnTop(bool stayOnTop) {
 
 void IPhoneMirrorWindow::EnsureFirewallRuleAsync(const std::wstring& exePath) {
     if (m_firewallConfigured || exePath.empty()) return;
-    m_firewallConfigured = true;
-    std::thread([exePath]() {
+    bool expected = false;
+    if (!m_firewallBusy || !m_firewallBusy->compare_exchange_strong(expected, true)) return;
+    HWND targetHwnd = m_hwnd;
+    auto busy = m_firewallBusy;
+    // 模块1 #4：先 show rule 去重防无限堆叠，且仅在真正返回 exitCode == 0 时才标记 m_firewallConfigured = true！
+    std::thread([busy, targetHwnd, exePath]() {
+        bool configured = false;
         wchar_t sysDir[MAX_PATH]{};
         GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
         const std::wstring netsh = std::wstring(sysDir) + L"\\netsh.exe";
-        std::wstring cmd = android_mirror::QuoteCommandArg(netsh) +
-                           L" advfirewall firewall add rule name=\"MacDock Phone Mirroring\" dir=in "
-                           L"action=allow program=" +
-                           android_mirror::QuoteCommandArg(exePath) + L" enable=yes";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(netsh.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                           nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 4000);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+        if (HasFirewallRule(netsh)) {
+            configured = true;
+        } else {
+            std::wstring cmd = android_mirror::QuoteCommandArg(netsh) +
+                               L" advfirewall firewall add rule name=\"MacDock Phone Mirroring\" dir=in "
+                               L"action=allow program=" +
+                               android_mirror::QuoteCommandArg(exePath) + L" enable=yes";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(netsh.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                               nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 4000);
+                DWORD code = 1;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                configured = (code == 0);
+            }
+        }
+        busy->store(false, std::memory_order_release);
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, kMsgFirewallDone, configured ? 1 : 0, 0);
         }
     }).detach();
+}
+
+std::wstring IPhoneMirrorWindow::BestDeviceLabelForUi() const {
+    if (m_adbDevices.empty()) return {};
+    if (!m_activeAndroidSerial.empty()) {
+        for (const auto& d : m_adbDevices) {
+            if (d.serial == m_activeAndroidSerial) return d.DisplayLabel();
+        }
+    }
+    if (!m_preferredWirelessEndpoint.empty()) {
+        for (const auto& d : m_adbDevices) {
+            if (d.serial == m_preferredWirelessEndpoint) return d.DisplayLabel();
+        }
+    }
+    for (const auto& d : m_adbDevices) {
+        if (d.IsAuthorized()) return d.DisplayLabel();
+    }
+    return m_adbDevices.front().DisplayLabel();
 }
 
 void IPhoneMirrorWindow::RefreshAndroidDevicesAsync(bool autoStartIfAuthorized) {
@@ -475,9 +615,11 @@ void IPhoneMirrorWindow::RefreshAndroidDevicesAsync(bool autoStartIfAuthorized) 
     if (!m_adbBusy || !m_adbBusy->compare_exchange_strong(expected, true)) return;
 
     const std::wstring adbExe = LocateAndroidAdbExe();
-    const std::wstring hdcExe = LocateHarmonyHdcExe();
     const MirrorPlatform originTab = ActivePlatform();
     const bool harmonyMode = (originTab == MirrorPlatform::Harmony);
+    // 模块1 #5：仅在鸿蒙 Tab 探测 hdc.exe，安卓 Tab 不多余每 1.6s 拉起 hdc.exe
+    const std::wstring hdcExe = harmonyMode ? LocateHarmonyHdcExe() : std::wstring{};
+    if (!adbExe.empty()) m_adbUsed = true;
     HWND targetHwnd = m_hwnd;
     if (adbExe.empty() && hdcExe.empty()) {
         m_adbBusy->store(false);
@@ -771,12 +913,176 @@ void IPhoneMirrorWindow::SwitchAndroidUsbToWirelessAsync() {
 void IPhoneMirrorWindow::SendAndroidKeyEventAsync(int androidKeyCode) {
     const std::wstring adbExe = LocateAndroidAdbExe();
     if (adbExe.empty()) return;
-    const std::wstring serial = m_activeAndroidSerial;
+    std::wstring serial = m_activeAndroidSerial;
+    if (serial.empty()) {
+        for (const auto& d : m_adbDevices) {
+            if (!d.isHdc && d.IsAuthorized()) {
+                serial = d.serial;
+                break;
+            }
+        }
+    }
     std::thread([adbExe, serial, androidKeyCode]() {
         std::wstring args = serial.empty() ? L"" : (L"-s " + android_mirror::QuoteCommandArg(serial) + L" ");
         args += L"shell input keyevent " + std::to_wstring(androidKeyCode);
         std::string dummy;
         RunCommandCaptureUtf8(adbExe, args, dummy, 2500);
+    }).detach();
+}
+
+void IPhoneMirrorWindow::SyncDirectInputImePosition() {
+    if (!m_hwnd) return;
+    if (HIMC himc = ImmGetContext(m_hwnd)) {
+        const float pad = m_glass.ShadowPadPx();
+        const LONG cx = static_cast<LONG>(std::lround((m_directInputDipRect.left + 10.0f) * m_dpiScale + pad));
+        const LONG cy = static_cast<LONG>(std::lround((m_directInputDipRect.bottom - 2.0f) * m_dpiScale + pad));
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = {cx, cy};
+        ImmSetCompositionWindow(himc, &cf);
+        CANDIDATEFORM cand{};
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_CANDIDATEPOS;
+        cand.ptCurrentPos = {cx, cy};
+        ImmSetCandidateWindow(himc, &cand);
+        ImmReleaseContext(m_hwnd, himc);
+    }
+}
+
+void IPhoneMirrorWindow::SendAndroidDirectTextAsync(const std::wstring& rawText) {
+    const std::wstring text = android_mirror::SanitizeMirrorDirectText(rawText);
+    if (text.empty()) return;
+
+    const bool harmonyMode = IsHarmonyTab();
+    std::wstring& statusRef = harmonyMode ? m_harmonyStatusMsg : m_androidStatusMsg;
+    const std::wstring adbExe = LocateAndroidAdbExe();
+    std::wstring serial = m_activeAndroidSerial;
+    if (serial.empty()) {
+        for (const auto& d : m_adbDevices) {
+            if (!d.isHdc && d.IsAuthorized()) {
+                serial = d.serial;
+                break;
+            }
+        }
+    }
+
+    std::wstring preview = text.size() > 14 ? (text.substr(0, 14) + L"…") : text;
+    HWND targetHwnd = m_hwnd;
+
+    // 快路径 A：纯安全 ASCII 文本直接经 `adb shell input text` 注入，0 剪贴板读写、0 焦点切换！
+    std::wstring encodedAscii;
+    if (!adbExe.empty() && !serial.empty() && android_mirror::TryEncodeSafeAdbAsciiText(text, encodedAscii)) {
+        statusRef = L"⌨ 正在向手机输入：" + preview;
+        if (m_visible) Redraw();
+        std::thread([adbExe, serial, encodedAscii, preview, targetHwnd, harmonyMode]() {
+            std::wstring args =
+                L"-s " + android_mirror::QuoteCommandArg(serial) + L" shell input text " + encodedAscii;
+            std::string dummy;
+            const bool ok = RunCommandCaptureUtf8(adbExe, args, dummy, 3000);
+            if (targetHwnd && IsWindow(targetHwnd)) {
+                auto* toast = new std::wstring(
+                    ok ? (L"✓ 已向手机输入：" + preview)
+                       : L"输入未响应 · 小米/vivo/OPPO 请在开发者选项开启「USB 调试（安全设置）」");
+                if (!PostMessageW(targetHwnd, kMsgAndroidToast, harmonyMode ? 1 : 0,
+                                  reinterpret_cast<LPARAM>(toast))) {
+                    delete toast;
+                }
+            }
+        }).detach();
+        return;
+    }
+
+    // 完整中文 / 标点 / Emoji 路径 B：联动运行中的 scrcpy 窗口执行原生 MOD+V 剪贴板同步并自动粘贴上屏
+    HWND videoHwnd = FindActiveVideoWindowHwnd();
+    if (!videoHwnd) {
+        statusRef = L"请先点击下方「立即启动触控镜像」打开手机画面窗口，再发送中文或特殊符号";
+        if (m_visible) Redraw();
+        return;
+    }
+
+    std::wstring priorClipText;
+    bool restorePriorTextOnly = false;
+    DWORD originalSequence = 0;
+    {
+        clipboard_io::Session session(m_hwnd);
+        if (session) {
+            const bool hasRichClip = IsClipboardFormatAvailable(CF_DIB) ||
+                                     IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP);
+            if (!hasRichClip && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                priorClipText = clipboard_io::ReadTextLocked(std::wstring::npos, clipboard_io::TextMode::Raw);
+                restorePriorTextOnly = !priorClipText.empty();
+            }
+            originalSequence = GetClipboardSequenceNumber();
+        }
+    }
+
+    DWORD sentSequence = 0;
+    if (!originalSequence || !clipboard_io::WriteText(m_hwnd, text, &sentSequence, originalSequence)) {
+        statusRef = L"剪贴板正被占用或内容已变化，未发送文本，请重试";
+        if (m_visible) Redraw();
+        return;
+    }
+    statusRef = L"⌨ 正在发送中文/文本到手机：" + preview;
+    if (m_visible) Redraw();
+
+    std::thread([targetHwnd, videoHwnd, adbExe, serial, preview, harmonyMode, sentSequence,
+                 priorClipText = std::move(priorClipText), restorePriorTextOnly]() {
+        if (IsIconic(videoHwnd)) {
+            ShowWindow(videoHwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(videoHwnd);
+        bool focusedVideo = false;
+        for (int i = 0; i < 8; ++i) {
+            if (GetForegroundWindow() == videoHwnd) {
+                focusedVideo = true;
+                break;
+            }
+            Sleep(15);
+        }
+
+        bool submitted = false;
+        const bool unchanged = sentSequence && GetClipboardSequenceNumber() == sentSequence;
+        if (unchanged && focusedVideo && GetForegroundWindow() == videoHwnd) {
+            // scrcpy v5 默认快捷键 LAlt+V：同步电脑剪贴板至 Android ClipboardManager 并注入 KEYCODE_PASTE
+            INPUT inputs[4]{};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = VK_LMENU;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = 'V';
+            inputs[2].type = INPUT_KEYBOARD;
+            inputs[2].ki.wVk = 'V';
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD;
+            inputs[3].ki.wVk = VK_LMENU;
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            submitted = SendInput(4, inputs, sizeof(INPUT)) == 4;
+        } else if (unchanged && !adbExe.empty()) {
+            std::wstring args = serial.empty() ? L"" : (L"-s " + android_mirror::QuoteCommandArg(serial) + L" ");
+            args += L"shell input keyevent 279";
+            std::string dummy;
+            submitted = RunCommandCaptureUtf8(adbExe, args, dummy, 2500);
+        }
+
+        Sleep(95);
+        if (GetForegroundWindow() == videoHwnd && targetHwnd && IsWindow(targetHwnd) && IsWindowVisible(targetHwnd)) {
+            SetForegroundWindow(targetHwnd);
+        }
+
+        if (restorePriorTextOnly && sentSequence && targetHwnd) {
+            Sleep(140);
+            // 在 OpenClipboard 持锁期间复核序号，勿覆盖用户刚复制的新内容。
+            if (IsWindow(targetHwnd)) {
+                clipboard_io::WriteText(targetHwnd, priorClipText, nullptr, sentSequence);
+            }
+        }
+
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            auto* toast = new std::wstring(submitted ? (L"已提交粘贴请求：" + preview)
+                : (unchanged ? L"粘贴请求失败，请检查镜像窗口和手机连接" : L"剪贴板内容已变化，已取消粘贴"));
+            if (!PostMessageW(targetHwnd, kMsgAndroidToast, harmonyMode ? 1 : 0, reinterpret_cast<LPARAM>(toast))) {
+                delete toast;
+            }
+        }
     }).detach();
 }
 
@@ -801,7 +1107,8 @@ bool IPhoneMirrorWindow::StartIPhoneEngine(const DockConfig& cfg) {
     const std::wstring mode = (cfg.iphoneMirrorMode == L"balanced" || cfg.iphoneMirrorMode == L"performance")
                                   ? cfg.iphoneMirrorMode
                                   : L"quality";
-    const std::wstring crop = L"off";
+    // 模块1 #1：真实透传 iphoneMirrorAutoCrop，消除“假开关却断流重启引擎”缺陷
+    const std::wstring crop = cfg.iphoneMirrorAutoCrop ? L"auto" : L"off";
 
     std::wstring cmd = android_mirror::QuoteCommandArg(engineExe) + L" -n " +
                        android_mirror::QuoteCommandArg(srvName) + L" -mode " + mode + L" -crop " + crop;
@@ -820,13 +1127,23 @@ bool IPhoneMirrorWindow::StartIPhoneEngine(const DockConfig& cfg) {
         return false;
     }
 
-    if (m_jobHandle) AssignProcessToJobObject(m_jobHandle, pi.hProcess);
+    if (m_jobHandle) {
+        CloseHandle(m_jobHandle);
+        m_jobHandle = nullptr;
+    }
+    m_jobHandle = CreateJobObjectW(nullptr, nullptr);
+    if (m_jobHandle) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(m_jobHandle, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        AssignProcessToJobObject(m_jobHandle, pi.hProcess);
+    }
     CloseHandle(pi.hThread);
     m_procHandle = pi.hProcess;
     m_enginePid = pi.dwProcessId;
     m_runningPlatform = MirrorPlatform::IPhone;
     m_statusMsg = L"正在广播「" + srvName + L"」（IP: " + m_cachedLocalIp + L"）";
-    LOG(L"IPhoneMirrorWindow: started mirror_dock.exe (%s)", cmd.c_str());
+    LOG(L"IPhoneMirrorWindow: started mirror_dock.exe");
     if (m_visible) Redraw();
     return true;
 }
@@ -906,29 +1223,32 @@ bool IPhoneMirrorWindow::StartAndroidEngine(const DockConfig& cfg, bool isHarmon
     const std::wstring& mode = isHarmony ? cfg.harmonyMirrorMode : cfg.androidMirrorMode;
     const bool screenOff = isHarmony ? cfg.harmonyTurnScreenOff : cfg.androidTurnScreenOff;
     const bool stayTop = isHarmony ? cfg.harmonyStayOnTop : cfg.androidStayOnTop;
-    std::wstring cmd =
-        android_mirror::BuildScrcpyCommandLine(scrcpyExe, chosenSerial, mode, screenOff, stayTop, title);
+    const std::wstring kbMode = android_mirror::NormalizeAndroidKeyboardMode(cfg.androidKeyboardMode);
+    bool uhidSupported = false;
+    if (kbMode == L"uhid") {
+        std::string uhidProbeOut;
+        RunCommandCaptureUtf8(adbExe,
+                              L"-s " + android_mirror::QuoteCommandArg(chosenSerial) +
+                                  L" shell \"test -w /dev/uhid && echo UHID_OK\"",
+                              uhidProbeOut, 650);
+        uhidSupported = android_mirror::IsUhidProbeSupported(uhidProbeOut);
+    }
+    std::wstring cmd = android_mirror::BuildScrcpyCommandLine(scrcpyExe, chosenSerial, mode, screenOff, stayTop,
+                                                               title, kbMode, uhidSupported);
     const std::wstring workDir = Str::ParentDirectory(scrcpyExe);
 
-    // 需求 5 核心防线：强制给 scrcpy 注入内置 ADB=<bundled adb.exe> 环境变量，
-    // 防止 scrcpy 读到系统 PATH/环境变量里的旧版 adb.exe 触发 server 版本冲突把刚建立的无线连接当场杀掉！
-    wchar_t prevAdbEnv[MAX_PATH * 2]{};
-    const DWORD prevAdbLen = GetEnvironmentVariableW(L"ADB", prevAdbEnv, ARRAYSIZE(prevAdbEnv));
-    SetEnvironmentVariableW(L"ADB", adbExe.c_str());
+    // 模块1 #2：使用局部 CREATE_UNICODE_ENVIRONMENT 环境块为 scrcpy 注入内置 ADB，零污染 MacDock.exe 全局环境变量！
+    m_adbUsed = true;
+    std::vector<wchar_t> childEnv = BuildChildUnicodeEnvironmentWithOverride(L"ADB", adbExe);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessW(scrcpyExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                                        nullptr, workDir.c_str(), &si, &pi);
-
-    if (prevAdbLen > 0 && prevAdbLen < ARRAYSIZE(prevAdbEnv)) {
-        SetEnvironmentVariableW(L"ADB", prevAdbEnv);
-    } else {
-        SetEnvironmentVariableW(L"ADB", nullptr);
-    }
+    const BOOL created = CreateProcessW(scrcpyExe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, childEnv.data(),
+                                        workDir.c_str(), &si, &pi);
 
     if (!created) {
         statusRef = L"启动触控镜像引擎 scrcpy 失败，请检查安全软件拦截";
@@ -936,39 +1256,66 @@ bool IPhoneMirrorWindow::StartAndroidEngine(const DockConfig& cfg, bool isHarmon
         return false;
     }
 
-    if (m_jobHandle) AssignProcessToJobObject(m_jobHandle, pi.hProcess);
+    if (m_jobHandle) {
+        CloseHandle(m_jobHandle);
+        m_jobHandle = nullptr;
+    }
+    m_jobHandle = CreateJobObjectW(nullptr, nullptr);
+    if (m_jobHandle) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(m_jobHandle, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        AssignProcessToJobObject(m_jobHandle, pi.hProcess);
+    }
     CloseHandle(pi.hThread);
     m_procHandle = pi.hProcess;
     m_enginePid = pi.dwProcessId;
     m_runningPlatform = isHarmony ? MirrorPlatform::Harmony : MirrorPlatform::Android;
     m_activeAndroidSerial = chosenSerial;
-    statusRef = (isHarmony ? L"✓ 正在 120Hz 实时镜像鸿蒙手机：" : L"✓ 正在 120Hz 超低延迟镜像：") +
-                (chosenModel.empty() ? chosenSerial : chosenModel);
-    LOG(L"IPhoneMirrorWindow: started scrcpy.exe (%s)", cmd.c_str());
+    const wchar_t* kbBadge = (kbMode == L"uhid" && uhidSupported) ? L" · HID 物理键盘直输" : L" · 支持直输栏中文打字";
+    statusRef = (isHarmony ? L"✓ 正在 120Hz 实时镜像鸿蒙：" : L"✓ 正在 120Hz 超低延迟镜像：") +
+                (chosenModel.empty() ? chosenSerial : chosenModel) + kbBadge;
+    LOG(L"IPhoneMirrorWindow: started scrcpy.exe (uhid=%d)", uhidSupported ? 1 : 0);
     if (m_visible) Redraw();
     return true;
 }
 
 void IPhoneMirrorWindow::StopEngine(bool syncWait) {
-    if (m_procHandle) {
+    // 模块1 #3：先 WM_CLOSE 等待 600ms 让 scrcpy 优雅恢复手机亮屏与撤销 adb reverse，再用独立 Job 清理全进程树防孙进程残留！
+    if (m_procHandle || m_jobHandle) {
         HANDLE hToClose = m_procHandle;
+        HANDLE hJobToClose = m_jobHandle;
+        const DWORD pidToClose = m_enginePid;
         m_procHandle = nullptr;
+        m_jobHandle = nullptr;
         m_enginePid = 0;
-        if (syncWait) {
-            DWORD code = 0;
-            if (GetExitCodeProcess(hToClose, &code) && code == STILL_ACTIVE) {
-                TerminateProcess(hToClose, 0);
-                WaitForSingleObject(hToClose, 300);
-            }
-            CloseHandle(hToClose);
-        } else {
-            std::thread([hToClose]() {
+        m_activeAndroidSerial.clear();
+        m_lastAdaptedVideoOrientation = 0;
+
+        auto gracefulStop = [](HANDLE hProc, HANDLE hJob, DWORD pid) {
+            if (hProc) {
                 DWORD code = 0;
-                if (GetExitCodeProcess(hToClose, &code) && code == STILL_ACTIVE) {
-                    TerminateProcess(hToClose, 0);
-                    WaitForSingleObject(hToClose, 400);
+                if (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE) {
+                    PostCloseToProcessWindows(pid);
+                    if (WaitForSingleObject(hProc, 600) != WAIT_OBJECT_0) {
+                        if (hJob) TerminateJobObject(hJob, 0);
+                        TerminateProcess(hProc, 0);
+                        WaitForSingleObject(hProc, 300);
+                    }
                 }
-                CloseHandle(hToClose);
+                CloseHandle(hProc);
+            }
+            if (hJob) {
+                TerminateJobObject(hJob, 0);
+                CloseHandle(hJob);
+            }
+        };
+
+        if (syncWait) {
+            gracefulStop(hToClose, hJobToClose, pidToClose);
+        } else {
+            std::thread([gracefulStop, hToClose, hJobToClose, pidToClose]() {
+                gracefulStop(hToClose, hJobToClose, pidToClose);
             }).detach();
         }
     }
@@ -1019,16 +1366,26 @@ void IPhoneMirrorWindow::ReconfigureCardGeometry(bool preserveTopRight) {
     const int winH = m_glass.WindowHeightPx();
 
     int x = 0, y = 0;
+    HMONITOR curMon = hadPos ? MonitorFromRect(&prevRc, MONITOR_DEFAULTTONEAREST)
+                             : (m_monitor ? m_monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(curMon, &mi);
+    const int padPx = static_cast<int>(m_glass.ShadowPadPx());
     if (hadPos) {
         x = prevRc.right - winW;
         y = prevRc.top;
     } else {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(m_monitor ? m_monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
         x = mi.rcWork.right - winW - static_cast<int>(std::lround(24.0f * m_dpiScale));
         y = mi.rcWork.top + static_cast<int>(std::lround(14.0f * m_dpiScale));
     }
+    // 模块1 #6：精简条拖到屏幕底部展开时自动夹紧至当前屏工作区内，防止下半截掉出屏幕！
+    const int minX = mi.rcWork.left - padPx;
+    const int maxX = std::max(minX, static_cast<int>(mi.rcWork.right - winW + padPx));
+    const int minY = mi.rcWork.top - padPx;
+    const int maxY = std::max(minY, static_cast<int>(mi.rcWork.bottom - winH + padPx));
+    x = std::clamp(x, minX, maxX);
+    y = std::clamp(y, minY, maxY);
 
     Redraw();
     if (m_visible) {
@@ -1044,6 +1401,8 @@ void IPhoneMirrorWindow::SetFoldedState(bool folded, bool byUser) {
     if (m_folded == folded) return;
     m_folded = folded;
     m_editingAndroidIp = false;
+    m_editingAndroidField = 0;
+    m_directInputImeComp.clear();
     if (m_visible) {
         ReconfigureCardGeometry(true);
     }
@@ -1125,7 +1484,7 @@ void IPhoneMirrorWindow::Redraw() {
         const bool dark = m_theme.dark;
 
         winrt::com_ptr<ID2D1SolidColorBrush> fgB, dimB, accentB, androidGreenB, harmonyBlueB, greenB, redB,
-            cardB, hoverB, borderB, phoneBezelB, phoneScreenB, whiteB, inputBgB;
+            borderB, phoneBezelB, phoneScreenB, whiteB, inputBgB;
         ctx->CreateSolidColorBrush(dark ? D2D1::ColorF(0.97f, 0.98f, 1.0f, 0.98f)
                                         : D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.96f),
                                    fgB.put());
@@ -1138,10 +1497,6 @@ void IPhoneMirrorWindow::Redraw() {
                                    harmonyBlueB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.82f, 0.42f, 0.96f), greenB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.27f, 0.24f, 0.95f), redB.put());
-        ctx->CreateSolidColorBrush(dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.05f),
-                                   cardB.put());
-        ctx->CreateSolidColorBrush(dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.10f),
-                                   hoverB.put());
         ctx->CreateSolidColorBrush(dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.12f),
                                    borderB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.20f, 0.24f, 0.98f), phoneBezelB.put());
@@ -1154,10 +1509,14 @@ void IPhoneMirrorWindow::Redraw() {
             isHarmony ? harmonyBlueB.get() : (isAndroid ? androidGreenB.get() : accentB.get());
 
         const float rad = m_folded ? 18.0f : 26.0f;
-        ctx->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(0.5f * s, 0.5f * s, (W - 0.5f) * s, (H - 0.5f) * s),
-                              rad * s, rad * s),
-            borderB.get(), 1.0f * s);
+        LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0, 0, W * s, H * s), rad * s, dark, s);
+        const auto paintButton = [&](D2D1_RECT_F dip, HitId key, ID2D1SolidColorBrush* tint = nullptr) {
+            const bool tab = key == HitId::TabIPhone || key == HitId::TabAndroid || key == HitId::TabHarmony;
+            if (tab && !tint && m_hoverId != key) return;
+            const auto rc = D2D1::RectF(dip.left * s, dip.top * s, dip.right * s, dip.bottom * s);
+            LiquidGlass::DrawGlassPill(ctx, rc, (rc.bottom - rc.top) * 0.46f, m_hoverId == key, tint != nullptr,
+                                       tint ? tint->GetColor() : D2D1_COLOR_F{}, dark, s);
+        };
 
         if (m_folded) {
             // ---- 精简悬浮导航状态条（安卓 / 鸿蒙 2·3·4 均支持 ◁返回 / ○主页 / □多任务 / 🌙息屏 四大按键！）----
@@ -1169,42 +1528,32 @@ void IPhoneMirrorWindow::Redraw() {
                 const struct {
                     HitId id;
                     const wchar_t* label;
-                } navBtns[4] = {
+                } navBtns[5] = {
                     {HitId::AndroidNavBack, L"◁ 返回"},
                     {HitId::AndroidNavHome, L"○ 主页"},
                     {HitId::AndroidNavRecents, L"□ 多任务"},
                     {HitId::AndroidNavPower, L"🌙 息屏"},
+                    {HitId::AndroidFoldKeyboardBtn, L"⌨ 打字"},
                 };
-                float nx = 34.0f;
+                float nx = 32.0f;
                 for (const auto& nb : navBtns) {
-                    const D2D1_RECT_F nr{nx, 10.0f, nx + 56.0f, 42.0f};
+                    const D2D1_RECT_F nr{nx, 10.0f, nx + 55.0f, 42.0f};
                     m_zones.push_back({nb.id, nr});
-                    ctx->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(nr.left * s, nr.top * s, nr.right * s, nr.bottom * s),
-                                          8.0f * s, 8.0f * s),
-                        m_hoverId == nb.id ? hoverB.get() : cardB.get());
+                    paintButton(nr, nb.id);
                     if (m_smallFmt) {
                         ctx->DrawTextW(nb.label, static_cast<UINT32>(wcslen(nb.label)), m_smallFmt.get(),
                                        D2D1::RectF(nr.left * s, nr.top * s, nr.right * s, nr.bottom * s),
                                        fgB.get());
                     }
-                    nx += 60.0f;
+                    nx += 58.0f;
                 }
 
-                const D2D1_RECT_F expBtn{276.0f, 10.0f, 344.0f, 42.0f};
-                const D2D1_RECT_F stopBtn{348.0f, 10.0f, W - 10.0f, 42.0f};
+                const D2D1_RECT_F expBtn{324.0f, 10.0f, 390.0f, 42.0f};
+                const D2D1_RECT_F stopBtn{394.0f, 10.0f, W - 10.0f, 42.0f};
                 m_zones.push_back({HitId::FoldToggleBtn, expBtn});
                 m_zones.push_back({HitId::StartStopBtn, stopBtn});
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(expBtn.left * s, expBtn.top * s, expBtn.right * s, expBtn.bottom * s),
-                        8.0f * s, 8.0f * s),
-                    m_hoverId == HitId::FoldToggleBtn ? hoverB.get() : cardB.get());
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(stopBtn.left * s, stopBtn.top * s, stopBtn.right * s, stopBtn.bottom * s),
-                        8.0f * s, 8.0f * s),
-                    running ? redB.get() : brandB);
+                paintButton(expBtn, HitId::FoldToggleBtn);
+                paintButton(stopBtn, HitId::StartStopBtn, running ? redB.get() : brandB);
                 if (m_smallFmt) {
                     ctx->DrawTextW(L"▾ 展开", 4, m_smallFmt.get(),
                                    D2D1::RectF(expBtn.left * s, expBtn.top * s, expBtn.right * s, expBtn.bottom * s),
@@ -1228,16 +1577,8 @@ void IPhoneMirrorWindow::Redraw() {
                 const D2D1_RECT_F stopBtn{336.0f, 10.0f, W - 12.0f, 42.0f};
                 m_zones.push_back({HitId::FoldToggleBtn, expBtn});
                 m_zones.push_back({HitId::StartStopBtn, stopBtn});
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(expBtn.left * s, expBtn.top * s, expBtn.right * s, expBtn.bottom * s),
-                        8.0f * s, 8.0f * s),
-                    m_hoverId == HitId::FoldToggleBtn ? hoverB.get() : cardB.get());
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(stopBtn.left * s, stopBtn.top * s, stopBtn.right * s, stopBtn.bottom * s),
-                        8.0f * s, 8.0f * s),
-                    running ? redB.get() : brandB);
+                paintButton(expBtn, HitId::FoldToggleBtn);
+                paintButton(stopBtn, HitId::StartStopBtn, running ? redB.get() : brandB);
                 if (m_smallFmt) {
                     ctx->DrawTextW(L"▾ 展开面板", 6, m_smallFmt.get(),
                                    D2D1::RectF(expBtn.left * s, expBtn.top * s, expBtn.right * s, expBtn.bottom * s),
@@ -1266,10 +1607,7 @@ void IPhoneMirrorWindow::Redraw() {
 
         const D2D1_RECT_F foldRc{W - 82.0f, 13.0f, W - 16.0f, 37.0f};
         m_zones.push_back({HitId::FoldToggleBtn, foldRc});
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(foldRc.left * s, foldRc.top * s, foldRc.right * s, foldRc.bottom * s),
-                              7.5f * s, 7.5f * s),
-            m_hoverId == HitId::FoldToggleBtn ? hoverB.get() : cardB.get());
+        paintButton(foldRc, HitId::FoldToggleBtn);
         if (m_smallFmt) {
             const wchar_t* foldTxt = L"▴ 精简条";
             ctx->DrawTextW(foldTxt, static_cast<UINT32>(wcslen(foldTxt)), m_smallFmt.get(),
@@ -1288,18 +1626,9 @@ void IPhoneMirrorWindow::Redraw() {
         m_zones.push_back({HitId::TabAndroid, adTabRc});
         m_zones.push_back({HitId::TabHarmony, hmTabRc});
 
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(ipTabRc.left * s, ipTabRc.top * s, ipTabRc.right * s, ipTabRc.bottom * s),
-                              9.0f * s, 9.0f * s),
-            (!isScrcpy) ? accentB.get() : (m_hoverId == HitId::TabIPhone ? hoverB.get() : cardB.get()));
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(adTabRc.left * s, adTabRc.top * s, adTabRc.right * s, adTabRc.bottom * s),
-                              9.0f * s, 9.0f * s),
-            isAndroid ? androidGreenB.get() : (m_hoverId == HitId::TabAndroid ? hoverB.get() : cardB.get()));
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(hmTabRc.left * s, hmTabRc.top * s, hmTabRc.right * s, hmTabRc.bottom * s),
-                              9.0f * s, 9.0f * s),
-            isHarmony ? harmonyBlueB.get() : (m_hoverId == HitId::TabHarmony ? hoverB.get() : cardB.get()));
+        paintButton(ipTabRc, HitId::TabIPhone, !isScrcpy ? accentB.get() : nullptr);
+        paintButton(adTabRc, HitId::TabAndroid, isAndroid ? androidGreenB.get() : nullptr);
+        paintButton(hmTabRc, HitId::TabHarmony, isHarmony ? harmonyBlueB.get() : nullptr);
         if (m_smallFmt) {
             const wchar_t* t1 = L"🍎 iPhone 镜像";
             const wchar_t* t2 = L"🤖 安卓 120Hz";
@@ -1350,15 +1679,16 @@ void IPhoneMirrorWindow::Redraw() {
                 phoneBezelB.get());
         }
 
-        const bool hasReadyAndroid = !m_adbDevices.empty() && m_adbDevices.front().IsAuthorized();
+        const bool hasReadyAndroid = std::any_of(
+            m_adbDevices.begin(), m_adbDevices.end(), [](const auto& d) { return d.IsAuthorized(); });
+        const std::wstring bestDevLabel = BestDeviceLabelForUi();
         ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(W * 0.5f * s, (py + 66.0f) * s), 15.0f * s, 15.0f * s),
                          (running || (isScrcpy && hasReadyAndroid)) ? greenB.get() : borderB.get());
 
         if (m_smallFmt) {
             if (isHarmony) {
                 std::wstring line1 = running ? L"正在 120Hz 实时镜像鸿蒙"
-                                             : (m_adbDevices.empty() ? L"鸿蒙 2·3·4 / 5 NEXT 全兼容"
-                                                                     : m_adbDevices.front().DisplayLabel());
+                                             : (bestDevLabel.empty() ? L"鸿蒙 2·3·4 / 5 NEXT 全兼容" : bestDevLabel);
                 std::wstring line2 = L"鸿蒙 2/3/4：USB/无线 120Hz 触控";
                 std::wstring line3 = L"纯血鸿蒙 5：一键 Miracast 无线投屏";
                 ctx->DrawTextW(line1.c_str(), static_cast<UINT32>(line1.size()), m_smallFmt.get(),
@@ -1375,8 +1705,7 @@ void IPhoneMirrorWindow::Redraw() {
                                dimB.get());
             } else if (isAndroid) {
                 std::wstring line1 = running ? L"正在 120Hz 实时镜像操控"
-                                             : (m_adbDevices.empty() ? L"等待连接安卓手机"
-                                                                     : m_adbDevices.front().DisplayLabel());
+                                             : (bestDevLabel.empty() ? L"等待连接安卓手机" : bestDevLabel);
                 std::wstring line2 = L"支持电脑鼠标触控 · 键盘打字粘贴";
                 std::wstring line3 = L"快捷键：Alt+O 息屏 · Alt+F 全屏";
                 ctx->DrawTextW(line1.c_str(), static_cast<UINT32>(line1.size()), m_smallFmt.get(),
@@ -1432,10 +1761,10 @@ void IPhoneMirrorWindow::Redraw() {
                 D2D1::RoundedRect(D2D1::RectF(ipBox.left * s, ipBox.top * s, ipBox.right * s, ipBox.bottom * s),
                                   8.0f * s, 8.0f * s),
                 inputBgB.get());
-            ctx->DrawRoundedRectangle(
+            if (editingIp) ctx->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(ipBox.left * s, ipBox.top * s, ipBox.right * s, ipBox.bottom * s),
                                   8.0f * s, 8.0f * s),
-                editingIp ? brandB : borderB.get(), (editingIp ? 1.6f : 1.0f) * s);
+                brandB, 1.5f * s);
 
             const std::wstring& wireAddr = isHarmony ? m_cfg.harmonyWirelessAddr : m_cfg.androidWirelessAddr;
             if (m_bodyFmt) {
@@ -1449,11 +1778,7 @@ void IPhoneMirrorWindow::Redraw() {
                     (emptyIp && !editingIp) ? dimB.get() : fgB.get());
             }
 
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(connBtn.left * s, connBtn.top * s, connBtn.right * s, connBtn.bottom * s),
-                    8.0f * s, 8.0f * s),
-                m_hoverId == HitId::AndroidConnectWifiBtn ? hoverB.get() : cardB.get());
+            paintButton(connBtn, HitId::AndroidConnectWifiBtn);
             if (m_smallFmt) {
                 ctx->DrawTextW(
                     L"连接无线", 4, m_smallFmt.get(),
@@ -1477,10 +1802,10 @@ void IPhoneMirrorWindow::Redraw() {
                     D2D1::RoundedRect(D2D1::RectF(rc.left * s, rc.top * s, rc.right * s, rc.bottom * s), 7.5f * s,
                                       7.5f * s),
                     inputBgB.get());
-                ctx->DrawRoundedRectangle(
+                if (active) ctx->DrawRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(rc.left * s, rc.top * s, rc.right * s, rc.bottom * s), 7.5f * s,
                                       7.5f * s),
-                    active ? brandB : borderB.get(), (active ? 1.5f : 1.0f) * s);
+                    brandB, 1.5f * s);
                 if (m_smallFmt) {
                     const std::wstring txt = val.empty() ? (active ? L"|" : ph) : (val + (active ? L"|" : L""));
                     ctx->DrawTextW(
@@ -1492,11 +1817,7 @@ void IPhoneMirrorWindow::Redraw() {
             drawSubInput(pairAddrBox, m_androidPairAddr, L"配对 IP:端口（首次配对）", editingPairAddr);
             drawSubInput(pairCodeBox, m_androidPairCode, L"6位配对码", editingPairCode);
 
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(pairBtn.left * s, pairBtn.top * s, pairBtn.right * s, pairBtn.bottom * s),
-                    7.5f * s, 7.5f * s),
-                m_hoverId == HitId::AndroidPairBtn ? hoverB.get() : cardB.get());
+            paintButton(pairBtn, HitId::AndroidPairBtn);
             if (m_smallFmt) {
                 ctx->DrawTextW(
                     L"无线配对", 4, m_smallFmt.get(),
@@ -1524,10 +1845,7 @@ void IPhoneMirrorWindow::Redraw() {
             const D2D1_RECT_F rc{x0, curY, x0 + segW, curY + 30.0f};
             m_zones.push_back({modes[i].id, rc});
             const bool sel = (activeMode == modes[i].key);
-            ctx->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(rc.left * s, rc.top * s, rc.right * s, rc.bottom * s),
-                                  8.0f * s, 8.0f * s),
-                sel ? brandB : (m_hoverId == modes[i].id ? hoverB.get() : cardB.get()));
+            if (sel || m_hoverId == modes[i].id) paintButton(rc, modes[i].id, sel ? brandB : nullptr);
             if (m_smallFmt) {
                 ctx->DrawTextW(modes[i].label, static_cast<UINT32>(wcslen(modes[i].label)), m_smallFmt.get(),
                                D2D1::RectF(rc.left * s, rc.top * s, rc.right * s, rc.bottom * s),
@@ -1536,13 +1854,67 @@ void IPhoneMirrorWindow::Redraw() {
         }
         curY += 36.0f;
 
+        if (isScrcpy) {
+            // 电脑物理键盘中英文直输栏 + [发送] + [HID物理键盘 / 兼容键盘] 快捷切换
+            const D2D1_RECT_F kbInputBox{18.0f, curY, W - 134.0f, curY + 30.0f};
+            const D2D1_RECT_F kbSendBtn{W - 129.0f, curY, W - 79.0f, curY + 30.0f};
+            const D2D1_RECT_F kbModeBtn{W - 74.0f, curY, W - 18.0f, curY + 30.0f};
+            m_directInputDipRect = kbInputBox;
+            m_zones.push_back({HitId::AndroidDirectTextInput, kbInputBox});
+            m_zones.push_back({HitId::AndroidDirectTextSendBtn, kbSendBtn});
+            m_zones.push_back({HitId::AndroidKeyboardModeBtn, kbModeBtn});
+
+            const bool editingDirect = m_editingAndroidIp && m_editingAndroidField == 4;
+            ctx->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(kbInputBox.left * s, kbInputBox.top * s, kbInputBox.right * s, kbInputBox.bottom * s),
+                    8.0f * s, 8.0f * s),
+                inputBgB.get());
+            if (editingDirect) ctx->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(kbInputBox.left * s, kbInputBox.top * s, kbInputBox.right * s, kbInputBox.bottom * s),
+                    8.0f * s, 8.0f * s),
+                brandB, 1.5f * s);
+
+            if (m_smallFmt) {
+                const bool emptyDirect = m_directInputText.empty() && m_directInputImeComp.empty();
+                std::wstring dispTxt;
+                if (emptyDirect) {
+                    dispTxt = editingDirect ? L"|" : L"⌨ 电脑键盘直输手机（支持中文拼音 · 回车即发）";
+                } else {
+                    dispTxt = m_directInputText;
+                    if (!m_directInputImeComp.empty()) {
+                        dispTxt += L"[" + m_directInputImeComp + L"]";
+                    }
+                    if (editingDirect) dispTxt += L"|";
+                }
+                ctx->DrawTextW(dispTxt.c_str(), static_cast<UINT32>(dispTxt.size()), m_smallFmt.get(),
+                               D2D1::RectF((kbInputBox.left + 8.0f) * s, kbInputBox.top * s,
+                                           (kbInputBox.right - 6.0f) * s, kbInputBox.bottom * s),
+                               (emptyDirect && !editingDirect) ? dimB.get() : fgB.get());
+            }
+
+            paintButton(kbSendBtn, HitId::AndroidDirectTextSendBtn, m_directInputText.empty() ? nullptr : brandB);
+            const bool isUhid = (android_mirror::NormalizeAndroidKeyboardMode(m_cfg.androidKeyboardMode) == L"uhid");
+            paintButton(kbModeBtn, HitId::AndroidKeyboardModeBtn);
+            if (m_smallFmt) {
+                ctx->DrawTextW(
+                    L"发送", 2, m_smallFmt.get(),
+                    D2D1::RectF(kbSendBtn.left * s, kbSendBtn.top * s, kbSendBtn.right * s, kbSendBtn.bottom * s),
+                    (!m_directInputText.empty()) ? whiteB.get() : fgB.get());
+                const wchar_t* modeLbl = isUhid ? L"HID键盘" : L"兼容键";
+                ctx->DrawTextW(
+                    modeLbl, static_cast<UINT32>(wcslen(modeLbl)), m_smallFmt.get(),
+                    D2D1::RectF(kbModeBtn.left * s, kbModeBtn.top * s, kbModeBtn.right * s, kbModeBtn.bottom * s),
+                    isUhid ? brandB : fgB.get());
+            }
+            curY += 35.0f;
+        }
+
         // 选项行 1
         const D2D1_RECT_F opt1Rc{18.0f, curY, W - 18.0f, curY + 29.0f};
         m_zones.push_back({HitId::ToggleOpt1, opt1Rc});
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(opt1Rc.left * s, opt1Rc.top * s, opt1Rc.right * s, opt1Rc.bottom * s),
-                              8.0f * s, 8.0f * s),
-            m_hoverId == HitId::ToggleOpt1 ? hoverB.get() : cardB.get());
+        paintButton(opt1Rc, HitId::ToggleOpt1);
         if (m_bodyFmt) {
             const bool scOff = isHarmony ? m_cfg.harmonyTurnScreenOff : m_cfg.androidTurnScreenOff;
             const std::wstring txt1 =
@@ -1561,10 +1933,7 @@ void IPhoneMirrorWindow::Redraw() {
         // 选项行 2
         const D2D1_RECT_F opt2Rc{18.0f, curY, W - 18.0f, curY + 29.0f};
         m_zones.push_back({HitId::ToggleOpt2, opt2Rc});
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(opt2Rc.left * s, opt2Rc.top * s, opt2Rc.right * s, opt2Rc.bottom * s),
-                              8.0f * s, 8.0f * s),
-            m_hoverId == HitId::ToggleOpt2 ? hoverB.get() : cardB.get());
+        paintButton(opt2Rc, HitId::ToggleOpt2);
         if (m_bodyFmt) {
             const bool stayTop = isHarmony ? m_cfg.harmonyStayOnTop : m_cfg.androidStayOnTop;
             const std::wstring txt2 =
@@ -1582,11 +1951,7 @@ void IPhoneMirrorWindow::Redraw() {
         // 主启动 / 停止按钮
         const D2D1_RECT_F mainBtn{18.0f, curY, W - 18.0f, curY + 38.0f};
         m_zones.push_back({HitId::StartStopBtn, mainBtn});
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(
-                D2D1::RectF(mainBtn.left * s, mainBtn.top * s, mainBtn.right * s, mainBtn.bottom * s),
-                11.0f * s, 11.0f * s),
-            running ? redB.get() : brandB);
+        paintButton(mainBtn, HitId::StartStopBtn, running ? redB.get() : brandB);
         if (m_btnFmt) {
             const wchar_t* btnTxt =
                 isHarmony ? (running ? L"■ 停止鸿蒙手机屏幕镜像" : L"▶ 立即启动鸿蒙 120Hz / 无线投屏")
@@ -1608,16 +1973,8 @@ void IPhoneMirrorWindow::Redraw() {
         m_zones.push_back({leftHit, leftAux});
         m_zones.push_back({rightHit, rightAux});
 
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(
-                D2D1::RectF(leftAux.left * s, leftAux.top * s, leftAux.right * s, leftAux.bottom * s),
-                8.5f * s, 8.5f * s),
-            m_hoverId == leftHit ? hoverB.get() : cardB.get());
-        ctx->FillRoundedRectangle(
-            D2D1::RoundedRect(
-                D2D1::RectF(rightAux.left * s, rightAux.top * s, rightAux.right * s, rightAux.bottom * s),
-                8.5f * s, 8.5f * s),
-            m_hoverId == rightHit ? hoverB.get() : cardB.get());
+        paintButton(leftAux, leftHit);
+        paintButton(rightAux, rightHit);
         if (m_smallFmt) {
             const wchar_t* lTxt = isHarmony ? L"📡 纯血鸿蒙 5 无线投屏接收"
                                             : (isAndroid ? L"⇄ USB 一键转无线投屏" : L"配置 USB 有线镜像驱动");
@@ -1632,20 +1989,17 @@ void IPhoneMirrorWindow::Redraw() {
         }
         curY += 38.0f;
 
-        // 三步引导说明
+        // 三步引导说明（附带厂商键盘/触控权限指引与 iOS AirPlay 协议边界说明）
         if (m_guideFmt) {
             const wchar_t* guide =
                 isHarmony
-                    ? L"① 鸿蒙 2/3/4：设置 → 关于手机连点版本号开开发者选项 → 打开「USB 调试」与「仅充电模式下允许 ADB 调试」\n"
-                      L"② 插线允许授权后即可 120Hz 键鼠直控，也可输入无线 IP:端口享受同 Wi-Fi 无线投屏\n"
-                      L"③ 纯血鸿蒙 5 / HarmonyOS NEXT：点左侧「📡 无线投屏接收」，手机下拉控制中心选「无线投屏」即刻上屏！"
+                    ? L"① 鸿蒙 2/3/4：开启「USB 调试」与「仅充电模式下允许 ADB 调试」，支持画面内 HID 物理键盘直打与上方中文直输栏\n"
+                      L"② 纯血鸿蒙 5 / HarmonyOS NEXT：点左侧「📡 无线投屏接收」，手机下拉控制中心选「无线投屏」即刻上屏！"
                     : (isAndroid
-                           ? L"① Android 11+ 免线无线调试：打开手机「开发者选项 → 无线调试」→ 点「使用配对码配对设备」，将配对 IP:端口与 6 位码填入上方点「无线配对」\n"
-                             L"② 配对成功后，填入无线调试主页面的「IP 地址和端口」点「连接无线」即可 120Hz 触控直投\n"
-                             L"③ 有线方式：开启「USB 调试」插线允许授权即可直投，并可点「USB 一键转无线投屏」拔线使用"
-                           : L"① 确保 iPhone 与电脑连接同一 Wi-Fi（或插入 USB 数据线）\n"
-                             L"② 下拉 iPhone 右上角「控制中心」→ 点击「屏幕镜像」\n"
-                             L"③ 点击列表中的「MacDock AirPlay」，画面与声音即刻同步上屏");
+                           ? L"① 电脑打字支持双模式：直接在投屏画面用 HID 物理键盘输入，或在上方「⌨ 电脑键盘直输栏」用电脑中文输入法回车直发\n"
+                             L"② 小米澎湃OS / vivo / OPPO 若无法键盘输入或鼠标点击，请在手机开发者选项开启「USB 调试（安全设置）/ 模拟点击」"
+                           : L"① 确保 iPhone 与电脑连接同一 Wi-Fi（或 USB 线）→ 下拉控制中心点「屏幕镜像」选「MacDock AirPlay」\n"
+                             L"② 键鼠边界说明：Apple AirPlay 为单向音视频协议，Windows 不支持经 AirPlay 反向注入打字；如需电脑键盘输入请通过蓝牙连接 iPhone");
             ctx->DrawTextW(guide, static_cast<UINT32>(wcslen(guide)), m_guideFmt.get(),
                            D2D1::RectF(20.0f * s, curY * s, (W - 20.0f) * s, (H - 10.0f) * s), dimB.get());
         }
@@ -1680,11 +2034,32 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
         return 0;
     }
 
+    if (msg == kMsgFirewallDone) {
+        const bool ok = (wParam != 0);
+        const bool userTriggered = (lParam != 0);
+        m_firewallConfigured = ok;
+        if (userTriggered) {
+            m_statusMsg = ok ? L"✓ 已通过管理员权限放行 Windows 局域网镜像防火墙规则！"
+                             : L"未能配置防火墙放行规则（已取消 UAC 授权或系统拦截）";
+            if (m_visible) Redraw();
+        }
+        return 0;
+    }
+
+    if (msg == kMsgAndroidToast) {
+        std::unique_ptr<std::wstring> toast(reinterpret_cast<std::wstring*>(lParam));
+        if (toast && !toast->empty()) {
+            if (wParam != 0) m_harmonyStatusMsg = *toast;
+            else m_androidStatusMsg = *toast;
+            if (m_visible) Redraw();
+        }
+        return 0;
+    }
+
     if (msg == kMsgAdbScanDone) {
         std::unique_ptr<AdbScanPayload> payload(reinterpret_cast<AdbScanPayload*>(lParam));
         if (payload) {
             m_adbDevices = std::move(payload->devices);
-            // BUG-P1-32：严格按发起异步任务时的 originTab 落盘配置、更新状态与启动引擎，杜绝切页串写！
             const bool originIsHarmony = (payload->originTab == MirrorPlatform::Harmony);
             if (!payload->discoveredWirelessEndpoint.empty()) {
                 if (originIsHarmony) m_cfg.harmonyWirelessAddr = payload->discoveredWirelessEndpoint;
@@ -1700,11 +2075,11 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                                 ? L"未检测到 USB 鸿蒙设备 · 纯血鸿蒙 5 可直接点下方「📡 无线投屏接收」"
                                 : L"未检测到安卓手机 · 请插入 USB 数据线（开启 USB 调试）或输入无线 IP";
                 } else {
-                    stRef = m_adbDevices.front().DisplayLabel();
+                    stRef = BestDeviceLabelForUi();
                 }
             }
-            if (payload->autoStart && ActivePlatform() == payload->originTab && IsScrcpyTab()) {
-                // 传 allowWirelessFallback=false 彻底切断 offline 无线设备引发的自动重连死循环
+            // 模块1 #5：仅窗口仍可见时才响应延迟到达的 autoStart，避免 Hide() 后凭空拉起 scrcpy
+            if (m_visible && payload->autoStart && ActivePlatform() == payload->originTab && IsScrcpyTab()) {
                 StartAndroidEngine(m_cfg, originIsHarmony, false);
             } else if (m_visible) {
                 Redraw();
@@ -1714,6 +2089,22 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
 
     switch (msg) {
+        case WM_DPICHANGED: {
+            const float newScale = std::max(1.0f, static_cast<float>(HIWORD(wParam)) / 96.0f);
+            if (std::fabs(newScale - m_dpiScale) > 0.01f) {
+                m_dpiScale = newScale;
+                m_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (m_visible) {
+                    ReconfigureCardGeometry(true);
+                    if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                        SetWindowPos(hwnd, HWND_TOPMOST, suggested->left, suggested->top, m_glass.WindowWidthPx(),
+                                     m_glass.WindowHeightPx(), SWP_NOACTIVATE);
+                    }
+                }
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wParam == kTimerMirrorPoll && m_visible) {
                 if (IsScrcpyTab() && !IsEngineRunning()) {
@@ -1736,15 +2127,118 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             return 0;
 
+        case WM_IME_SETCONTEXT:
+            return DefWindowProcW(hwnd,msg,wParam,query_ime::InlineContext(lParam));
+
+        case WM_IME_STARTCOMPOSITION:
+            if (m_editingAndroidIp && m_editingAndroidField == 4) {
+                SyncDirectInputImePosition();
+            }
+            if (m_editingAndroidIp && m_editingAndroidField == 4) return 0;
+            break;
+
+        case WM_IME_COMPOSITION:
+            if (m_editingAndroidIp && m_editingAndroidField == 4) {
+                if (HIMC himc = ImmGetContext(hwnd)) {
+                    if (lParam & GCS_COMPSTR) {
+                        const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                        if (bytes > 0) {
+                            std::wstring comp(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                            ImmGetCompositionStringW(himc, GCS_COMPSTR, comp.data(), static_cast<DWORD>(bytes));
+                            while (!comp.empty() && comp.back() == L'\0') comp.pop_back();
+                            m_directInputImeComp = std::move(comp);
+                        } else {
+                            m_directInputImeComp.clear();
+                        }
+                        Redraw();
+                        SyncDirectInputImePosition();
+                    }
+                    if (lParam & GCS_RESULTSTR) {
+                        m_directInputImeComp.clear();
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+            break;
+
+        case WM_IME_ENDCOMPOSITION:
+            if (!m_directInputImeComp.empty()) {
+                m_directInputImeComp.clear();
+                Redraw();
+            }
+            break;
+
         case WM_KEYDOWN:
+            if (wParam == VK_PROCESSKEY) {
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
                 if (m_editingAndroidIp) {
                     m_editingAndroidIp = false;
                     m_editingAndroidField = 0;
                     m_editSelectAll = false;
+                    m_directInputImeComp.clear();
                     Redraw();
                 } else {
                     Hide();
+                }
+                return 0;
+            }
+            if (m_editingAndroidIp && m_editingAndroidField == 4) {
+                if (wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                    m_editSelectAll = true;
+                    return 0;
+                }
+                if (wParam == VK_BACK) {
+                    if (m_editSelectAll && !m_directInputText.empty()) {
+                        m_directInputText.clear();
+                        m_editSelectAll = false;
+                        Redraw();
+                    } else if (!m_directInputText.empty()) {
+                        PopLastWideChar(m_directInputText);
+                        Redraw();
+                    } else {
+                        // 直输栏为空时按退格键直接删除手机焦点输入框中的字符 (KEYCODE_DEL = 67)
+                        SendAndroidKeyEventAsync(67);
+                    }
+                    return 0;
+                }
+                if (wParam == VK_RETURN) {
+                    if (!m_directInputText.empty()) {
+                        const std::wstring toSend = m_directInputText;
+                        m_directInputText.clear();
+                        m_directInputImeComp.clear();
+                        m_editSelectAll = false;
+                        SendAndroidDirectTextAsync(toSend);
+                        Redraw();
+                    } else {
+                        // 直输栏为空时按回车键直接向手机发送回车/发送键 (KEYCODE_ENTER = 66)
+                        SendAndroidKeyEventAsync(66);
+                    }
+                    return 0;
+                }
+                if (m_directInputText.empty()) {
+                    if (wParam == VK_UP) { SendAndroidKeyEventAsync(19); return 0; }
+                    if (wParam == VK_DOWN) { SendAndroidKeyEventAsync(20); return 0; }
+                    if (wParam == VK_LEFT) { SendAndroidKeyEventAsync(21); return 0; }
+                    if (wParam == VK_RIGHT) { SendAndroidKeyEventAsync(22); return 0; }
+                }
+                if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                    const auto piece = android_mirror::SanitizeMirrorDirectText(
+                        clipboard_io::ReadText(hwnd, 65536, clipboard_io::TextMode::Raw));
+                    if (!piece.empty()) {
+                        if (m_editSelectAll) {
+                            m_directInputText.clear();
+                            m_editSelectAll = false;
+                        }
+                        const size_t room = 512 - std::min<size_t>(512, m_directInputText.size());
+                        m_directInputText.append(piece, 0, room);
+                        if (!m_directInputText.empty() && IS_HIGH_SURROGATE(m_directInputText.back())) {
+                            m_directInputText.pop_back();
+                        }
+                        Redraw();
+                    }
+                    return 0;
                 }
                 return 0;
             }
@@ -1773,7 +2267,6 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                     } else {
                         PopLastWideChar(fieldRef);
                     }
-                    if (isConfigAddr && m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                     Redraw();
                     return 0;
                 }
@@ -1782,6 +2275,7 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                     m_editingAndroidIp = false;
                     m_editingAndroidField = 0;
                     m_editSelectAll = false;
+                    if (isConfigAddr && m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                     if (curField == 1) {
                         ConnectAndroidWirelessAsync(fieldRef);
                     } else {
@@ -1790,29 +2284,21 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                     return 0;
                 }
                 if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-                    if (OpenClipboard(hwnd)) {
-                        if (HANDLE hClip = GetClipboardData(CF_UNICODETEXT)) {
-                            if (const auto* wtxt = static_cast<const wchar_t*>(GlobalLock(hClip))) {
-                                std::wstring sanitized;
-                                const size_t maxLen = (m_editingAndroidField == 3) ? 6 : 64;
-                                for (const wchar_t* p = wtxt; *p && sanitized.size() < maxLen; ++p) {
-                                    const wchar_t norm = android_mirror::NormalizeEndpointInputChar(*p);
-                                    if (m_editingAndroidField == 3) {
-                                        if (norm >= L'0' && norm <= L'9') sanitized.push_back(norm);
-                                    } else if (android_mirror::IsAllowedWirelessEndpointChar(norm)) {
-                                        sanitized.push_back(norm);
-                                    }
-                                }
-                                GlobalUnlock(hClip);
-                                fieldRef = std::move(sanitized);
-                                m_editSelectAll = false;
-                                if (isConfigAddr && m_callbacks.onConfigChanged) {
-                                    m_callbacks.onConfigChanged(m_cfg, true);
-                                }
-                                Redraw();
-                            }
+                    std::wstring sanitized;
+                    const size_t maxLen = (m_editingAndroidField == 3) ? 6 : 64;
+                    for (wchar_t ch : clipboard_io::ReadText(hwnd, 65536)) {
+                        const wchar_t norm = android_mirror::NormalizeEndpointInputChar(ch);
+                        if (m_editingAndroidField == 3 ? (norm >= L'0' && norm <= L'9')
+                                                       : android_mirror::IsAllowedWirelessEndpointChar(norm)) {
+                            sanitized.push_back(norm);
+                            if (sanitized.size() == maxLen) break;
                         }
-                        CloseClipboard();
+                    }
+                    if (!sanitized.empty()) {
+                        fieldRef = std::move(sanitized);
+                        m_editSelectAll = false;
+                        if (isConfigAddr && m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
+                        Redraw();
                     }
                     return 0;
                 }
@@ -1820,6 +2306,20 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
 
         case WM_CHAR:
+            if (m_editingAndroidIp && m_editingAndroidField == 4) {
+                const wchar_t ch = static_cast<wchar_t>(wParam);
+                if (ch >= 0x20 && ch != 0x7F) {
+                    if (m_editSelectAll) {
+                        m_directInputText.clear();
+                        m_editSelectAll = false;
+                    }
+                    if (m_directInputText.size() < 512) {
+                        m_directInputText.push_back(ch);
+                        Redraw();
+                    }
+                }
+                return 0;
+            }
             if (m_editingAndroidIp && m_editingAndroidField >= 1 && m_editingAndroidField <= 3) {
                 std::wstring& fieldRef =
                     (m_editingAndroidField == 2)
@@ -1827,7 +2327,6 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                         : ((m_editingAndroidField == 3)
                                ? m_androidPairCode
                                : (IsHarmonyTab() ? m_cfg.harmonyWirelessAddr : m_cfg.androidWirelessAddr));
-                const bool isConfigAddr = (m_editingAndroidField == 1);
                 const wchar_t rawCh = static_cast<wchar_t>(wParam);
                 const wchar_t normCh = android_mirror::NormalizeEndpointInputChar(rawCh);
                 const bool validCh = (m_editingAndroidField == 3)
@@ -1841,7 +2340,7 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                     }
                     if (fieldRef.size() < maxLen) {
                         fieldRef.push_back(normCh);
-                        if (isConfigAddr && m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, false);
+                        // 模块1 #5：打字过程仅重绘本窗，失焦/回车再统一落盘，绝不每敲一字重绘全 Dock
                         Redraw();
                     }
                 }
@@ -1873,7 +2372,8 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                     break;
                 }
             }
-            if (hit == HitId::AndroidIpInput) {
+            if (hit == HitId::AndroidIpInput || hit == HitId::AndroidPairAddrInput ||
+                hit == HitId::AndroidPairCodeInput || hit == HitId::AndroidDirectTextInput) {
                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
             } else {
                 SetCursor(LoadCursorW(nullptr, hit != HitId::None ? IDC_HAND : IDC_ARROW));
@@ -1921,13 +2421,23 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                 m_editingAndroidIp = true;
                 m_editingAndroidField = 3;
                 m_editSelectAll = false;
+                m_directInputImeComp.clear();
                 Redraw();
                 return 0;
             }
-            if (m_editingAndroidIp) {
+            if (hit == HitId::AndroidDirectTextInput) {
+                m_editingAndroidIp = true;
+                m_editingAndroidField = 4;
+                m_editSelectAll = false;
+                SyncDirectInputImePosition();
+                Redraw();
+                return 0;
+            }
+            if (m_editingAndroidIp && hit != HitId::AndroidDirectTextSendBtn) {
                 m_editingAndroidIp = false;
                 m_editingAndroidField = 0;
                 m_editSelectAll = false;
+                m_directInputImeComp.clear();
                 if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                 Redraw();
             }
@@ -1963,17 +2473,20 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
             } else if (hit == HitId::TabIPhone && ActivePlatform() != MirrorPlatform::IPhone) {
                 m_cfg.phoneMirrorTab = L"iphone";
                 m_editingAndroidIp = false;
+                m_preferredWirelessEndpoint.clear();
                 if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                 Redraw();
             } else if (hit == HitId::TabAndroid && ActivePlatform() != MirrorPlatform::Android) {
                 m_cfg.phoneMirrorTab = L"android";
                 m_editingAndroidIp = false;
+                m_preferredWirelessEndpoint.clear();
                 if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                 RefreshAndroidDevicesAsync(false);
                 Redraw();
             } else if (hit == HitId::TabHarmony && ActivePlatform() != MirrorPlatform::Harmony) {
                 m_cfg.phoneMirrorTab = L"harmony";
                 m_editingAndroidIp = false;
+                m_preferredWirelessEndpoint.clear();
                 if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
                 RefreshAndroidDevicesAsync(false);
                 Redraw();
@@ -2052,6 +2565,43 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                 SendAndroidKeyEventAsync(187);  // KEYCODE_APP_SWITCH
             } else if (hit == HitId::AndroidNavPower) {
                 SendAndroidKeyEventAsync(26);   // KEYCODE_POWER
+            } else if (hit == HitId::AndroidFoldKeyboardBtn) {
+                SetFoldedState(false, true);
+                m_editingAndroidIp = true;
+                m_editingAndroidField = 4;
+                m_editSelectAll = false;
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                SyncDirectInputImePosition();
+                Redraw();
+            } else if (hit == HitId::AndroidDirectTextSendBtn) {
+                if (!m_directInputText.empty()) {
+                    const std::wstring toSend = m_directInputText;
+                    m_directInputText.clear();
+                    m_directInputImeComp.clear();
+                    m_editSelectAll = false;
+                    SendAndroidDirectTextAsync(toSend);
+                } else {
+                    m_editingAndroidIp = true;
+                    m_editingAndroidField = 4;
+                    SetFocus(hwnd);
+                    SyncDirectInputImePosition();
+                }
+                Redraw();
+            } else if (hit == HitId::AndroidKeyboardModeBtn) {
+                m_cfg.androidKeyboardMode =
+                    (android_mirror::NormalizeAndroidKeyboardMode(m_cfg.androidKeyboardMode) == L"uhid") ? L"sdk"
+                                                                                                          : L"uhid";
+                if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_cfg, true);
+                std::wstring& stRef = IsHarmonyTab() ? m_harmonyStatusMsg : m_androidStatusMsg;
+                stRef = (m_cfg.androidKeyboardMode == L"uhid")
+                            ? L"已切换为 HID 物理硬件键盘模式（下次启动或重连投屏时模拟真实外接键盘）"
+                            : L"已切换为 SDK 系统兼容键盘模式（配合直输栏支持任意中文输入法打字）";
+                if (IsEngineRunning() && (m_runningPlatform == ActivePlatform())) {
+                    StartEngine(m_cfg);
+                } else {
+                    Redraw();
+                }
             } else if (hit == HitId::InstallUsbBtn) {
                 const std::wstring exe = LocateMirrorEngineExe();
                 if (!exe.empty()) {
@@ -2066,14 +2616,10 @@ LRESULT IPhoneMirrorWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
                 const std::wstring exe = LocateMirrorEngineExe();
                 if (exe.empty()) {
                     m_statusMsg = L"未找到镜像引擎程序，无法配置防火墙规则";
-                } else if (ConfigureFirewallRuleElevated(hwnd, exe)) {
-                    m_firewallConfigured = true;
-                    m_statusMsg = L"✓ 已通过管理员权限放行 Windows 局域网镜像防火墙规则！";
+                    Redraw();
                 } else {
-                    m_firewallConfigured = false;
-                    m_statusMsg = L"未能配置防火墙放行规则（已取消 UAC 授权或系统拦截）";
+                    ConfigureFirewallRuleElevatedAsync(hwnd, exe);
                 }
-                Redraw();
             }
             return 0;
         }

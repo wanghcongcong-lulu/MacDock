@@ -60,7 +60,7 @@ inline bool ShouldRetryCompositorClock(double nowSec, double fallbackSinceSec) {
 }
 
 inline int ClampDisplayRefreshHz(DWORD rawHz) {
-    if (rawHz < 60) return 120;
+    if (rawHz < 50) return 120;
     if (rawHz > 240) return 240;
     return static_cast<int>(rawHz);
 }
@@ -95,6 +95,9 @@ public:
         bool usedTimerPacing = false;
     };
 
+    FrameClock() = default;
+    FrameClock(const FrameClock&) = delete;
+    FrameClock& operator=(const FrameClock&) = delete;
     ~FrameClock();
     void Initialize();
     double Now() const;
@@ -121,6 +124,7 @@ private:
     using TimePeriodFn = UINT(WINAPI*)(UINT);
     WaitForClockFn m_waitForClock = nullptr;
     BoostClockFn m_boostClock = nullptr;
+    HMODULE m_dcompMod = nullptr;
     HMODULE m_winmmMod = nullptr;
     TimePeriodFn m_timeBeginPeriod = nullptr;
     TimePeriodFn m_timeEndPeriod = nullptr;

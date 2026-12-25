@@ -1,0 +1,19 @@
+name: Feature Request / 功能建议
+description: 提出新功能想法、交互优化或视觉体验建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 使用场景与痛点
+      placeholder: "请描述你希望解决的实际桌面使用痛点"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方案
+      placeholder: "请描述你期望的交互方式、外观表现或配置选项"
+    validations:
+      required: true

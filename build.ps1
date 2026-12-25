@@ -47,17 +47,19 @@ $effectiveRoot = $root
 $buildDir = Join-Path $root "build\$Config"
 if ($root -match '[^\x00-\x7F]') {
     $driveRoot = [System.IO.Path]::GetPathRoot($root)
-    $cacheBase = if ($env:MACDOCK_BUILD_CACHE) { $env:MACDOCK_BUILD_CACHE } elseif ($driveRoot -and $driveRoot.ToUpperInvariant() -ne 'C:\') { Join-Path $driveRoot '.macdock_build_cache\macdock_ws' } else { Join-Path $env:TEMP 'macdock_ws' }
+    $hash = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($root))).Replace('-','').Substring(0,16)
+    } finally { $hash.Dispose() }
+    $cacheBase = if ($env:MACDOCK_BUILD_CACHE) { $env:MACDOCK_BUILD_CACHE } else { Join-Path $env:TEMP "MacDock-431-$key" }
     New-Item -ItemType Directory -Force $cacheBase | Out-Null
     $juncSrc = Join-Path $cacheBase 'src_link'
-    if (Test-Path $juncSrc) {
-        $existingTarget = (Get-Item $juncSrc -Force).Target
-        if ($existingTarget -ne $root) {
-            cmd /c "rmdir `"$juncSrc`"" | Out-Null
+    if (Test-Path -LiteralPath $juncSrc) {
+        if ((Get-Item -LiteralPath $juncSrc -Force).Target -ne $root) {
+            throw 'The build cache belongs to another checkout. Choose a fresh MACDOCK_BUILD_CACHE.'
         }
-    }
-    if (-not (Test-Path $juncSrc)) {
-        cmd /c "mklink /J `"$juncSrc`" `"$root`"" | Out-Null
+    } else {
+        New-Item -ItemType Junction -Path $juncSrc -Target $root | Out-Null
     }
     $effectiveRoot = $juncSrc
     $buildDir = Join-Path $cacheBase "out_$Config"

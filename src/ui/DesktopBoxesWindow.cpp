@@ -1,4 +1,7 @@
 #include "pch.h"
+#include "ui/QueryIme.h"
+#include <utility>
+#include "shell/ClipboardIO.h"
 
 #include <unordered_set>
 
@@ -11,11 +14,15 @@
 #include "render/GraphicsDevice.h"
 #include "render/LiquidGlass.h"
 #include "shell/Launcher.h"
+#include "shell/TrayWakeLogic.h"
 #include "ui/ContextMenuWindow.h"
 #include "ui/DesktopBoxesWindow.h"
+#include "ui/DesktopFileOps.h"
 #include "ui/DesktopZOrder.h"
 #include "ui/LaunchpadLogic.h"
 #include "ui/MacAppIcons.h"
+#include "ui/DesktopLabelContrast.h"
+#include "ui/WallpaperContrastHelper.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
 #define DWMWA_USE_HOSTBACKDROPBRUSH 17
@@ -26,13 +33,34 @@ namespace {
 std::unordered_map<HWND, bool> g_renameHadForeground;
 
 constexpr wchar_t kDesktopBoxClass[] = L"MacDockDesktopOrganizerBox";
-constexpr wchar_t kBoxMarkerFile[] = L".macdock_box";
+constexpr auto& kBoxMarkerFile = basket::kMarker;
+constexpr wchar_t kDissolveClass[] = L"MacDockBoxDissolveCompletion";
+constexpr UINT_PTR kTimerDissolve = 403;
+constexpr int kCancelledItemPress = -2; // Consume the pending mouse-up without retargeting.
+
+// Do not retire a window while a nested OLE/menu pump is still using its BoxInstance.
+struct BoxDispatch {
+    unsigned& depth;
+    explicit BoxDispatch(unsigned& value) : depth(value) { ++depth; }
+    ~BoxDispatch() { --depth; }
+};
+
+// Large imports use a native file worker. Keep the exclusion token valid across
+// window rebuilds without giving either worker access to the UI owner.
+struct BoxFileOp {
+    std::weak_ptr<std::atomic_uint> count;
+    explicit BoxFileOp(const std::shared_ptr<std::atomic_uint>& value) : count(value) { if (value) ++*value; }
+    ~BoxFileOp() { if (auto live = count.lock()) --*live; }
+    bool Stopping() const { return count.expired(); }
+};
 constexpr float kShadowPadDip = 12.0f;
 constexpr float kHeaderHeightDip = 40.0f;
 constexpr float kCellHeightDip = 88.0f;
 constexpr UINT_PTR kTimerBoxSync = 401;
 constexpr UINT_PTR kTimerBoxCaret = 402;
 constexpr UINT kMsgBoxRenameFailed = WM_APP + 191;
+constexpr UINT kMsgBoxDropCompleted = WM_APP + 192;
+constexpr UINT kMsgBoxReturnCompleted = WM_APP + 193;
 
 constexpr int kCmdItemOpen = 1;
 constexpr int kCmdItemReveal = 2;
@@ -53,9 +81,10 @@ constexpr int kCmdBoxAccentGraphite = 24;
 constexpr int kCmdBoxDissolve = 30;
 constexpr int kCmdBoxSettings = 31;
 constexpr int kCmdBoxDissolveAll = 32;
-constexpr int kCmdBoxSortName = 40;
-constexpr int kCmdBoxSortTime = 41;
-constexpr int kCmdBoxSortType = 42;
+constexpr int kCmdBoxSortSmart = 40;
+constexpr int kCmdBoxSortName = 41;
+constexpr int kCmdBoxSortTime = 42;
+constexpr int kCmdBoxSortType = 43;
 
 D2D1_COLOR_F AccentColorForName(const std::wstring& accent, float alpha = 0.95f) {
     if (accent == L"amber") return D2D1::ColorF(1.0f, 0.64f, 0.16f, alpha);
@@ -89,132 +118,60 @@ uint64_t FileTimeKey(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
-uint64_t ComputeDirectorySignature(const std::wstring& folderPath) {
-    if (folderPath.empty()) return 0;
+template <typename OnItem>
+std::optional<uint64_t> ScanBoxDirectory(const std::wstring& folderPath, const OnItem& onItem) {
+    if (folderPath.empty()) return std::nullopt;
+    const auto pattern = desktop_file_ops::ToExtendedWin32Path(desktop_file_ops::JoinPathSafe(folderPath, L"*"));
     WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW((folderPath + L"\\*").c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return 0;
-
+    const basket::detail::Find scan{FindFirstFileW(pattern.c_str(), &fd)};
     uint64_t hash = 14695981039346656037ull;
+    if (scan.value == INVALID_HANDLE_VALUE) {
+        // No matches is a complete, empty listing; other errors must be retried.
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? std::optional{hash} : std::nullopt;
+    }
     auto mix = [&](uint64_t v) {
         hash ^= v;
         hash *= 1099511628211ull;
     };
     do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0 || _wcsicmp(fd.cFileName, kBoxMarkerFile) == 0) continue;
-        for (const wchar_t* p = fd.cFileName; *p; ++p) mix(static_cast<uint64_t>(*p));
-        mix(FileTimeKey(fd.ftLastWriteTime));
+        if (desktop_file_ops::ShouldSkipBoxEntryName(fd.cFileName, fd.dwFileAttributes, kBoxMarkerFile)) continue;
+        const std::wstring_view name(fd.cFileName);
+        const uint64_t written = FileTimeKey(fd.ftLastWriteTime);
+        for (const wchar_t ch : name) mix(static_cast<uint64_t>(ch));
+        mix(written);
         mix(fd.dwFileAttributes);
-    } while (FindNextFileW(hFind, &fd));
-    FindClose(hFind);
+        onItem(name, written, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    } while (FindNextFileW(scan.value, &fd));
+    if (GetLastError() != ERROR_NO_MORE_FILES) return std::nullopt;
     return hash;
 }
 
-bool PathExistsAny(const std::wstring& p) {
-    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+using desktop_file_ops::IsSameOrSubPath;
+using desktop_file_ops::MovePathSafe;
+using desktop_file_ops::NormalizePathForCompare;
+using desktop_file_ops::PathExistsAny;
+
+// Explicit isolated test mode: require both an isolated instance and prepared fixture
+// directories. Missing/redirected fixture paths must never fall back to the real desktop.
+std::wstring TestBoxDirectory(const wchar_t* leaf) {
+    namespace fs = std::filesystem;
+    const auto base = Str::EnvVar(L"MACDOCK_DATA_DIR");
+    if (base.empty() || Str::EnvVar(L"MACDOCK_INSTANCE_TAG").empty()) return {};
+    const fs::path path = fs::path(base) / leaf;
+    if (!path.is_absolute() || path.lexically_normal() != path) return {};
+    for (auto dir = path; dir != dir.root_path(); dir = dir.parent_path()) {
+        if (!basket::detail::Directory(dir.wstring())) return {};
+    }
+    return path.wstring();
 }
 
-std::wstring NormalizePathForCompare(const std::wstring& p) {
-    if (p.empty()) return L"";
-    std::error_code ec;
-    std::filesystem::path fp = std::filesystem::weakly_canonical(std::filesystem::path(p), ec);
-    std::wstring s = ec ? p : fp.wstring();
-    for (auto& ch : s) {
-        if (ch == L'/') ch = L'\\';
+std::wstring NewBoxId() {
+    GUID id{};
+    wchar_t text[40]{};
+    if (SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, text, ARRAYSIZE(text))) {
+        return std::wstring(L"box_") + text;
     }
-    while (s.size() > 3 && s.back() == L'\\') {
-        s.pop_back();
-    }
-    return Str::ToLower(s);
-}
-
-bool IsSameOrSubPath(const std::wstring& ancestor, const std::wstring& candidate) {
-    const std::wstring a = NormalizePathForCompare(ancestor);
-    const std::wstring c = NormalizePathForCompare(candidate);
-    if (a.empty() || c.empty()) return false;
-    if (a == c) return true;
-    return c.size() > a.size() && c.compare(0, a.size(), a) == 0 && c[a.size()] == L'\\';
-}
-
-bool MovePathSafe(const std::wstring& src, const std::wstring& dst) {
-    if (src.empty() || dst.empty()) return false;
-    const DWORD srcAttr = GetFileAttributesW(src.c_str());
-    if (srcAttr == INVALID_FILE_ATTRIBUTES) return false;
-    // 防祖先目录向自身或子目录自递归移动，杜绝目录结构损毁
-    if (IsSameOrSubPath(src, dst)) return false;
-    // 目标已存在时直接拒绝，确保绝不误覆盖且跨卷复制失败回滚仅清理本次新建目标
-    if (PathExistsAny(dst)) return false;
-
-    const bool isDir = (srcAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const bool isReparsePoint = (srcAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-
-    // 符号链接/联接仅允许同卷原子重命名，严禁跨卷递归深拷贝外部目录
-    if (isReparsePoint) {
-        return MoveFileExW(src.c_str(), dst.c_str(), 0) != FALSE;
-    }
-
-    // 目录同卷原子瞬移（不走跨卷破坏性半移）；文件支持跨卷安全复制移动
-    const DWORD moveFlags = isDir ? 0u : (MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
-    if (MoveFileExW(src.c_str(), dst.c_str(), moveFlags)) {
-        return true;
-    }
-
-    const DWORD err = GetLastError();
-    if (!isDir || err != ERROR_NOT_SAME_DEVICE) {
-        return false;
-    }
-
-    // 跨卷普通目录：仅当 dst 确认尚不存在时执行只读递归复制；
-    // 100% 复制成功才删源目录；复制失败时源目录毫发无损，仅安全清理本次新建的半截 dst
-    if (PathExistsAny(dst)) return false;
-    std::error_code ec;
-    std::filesystem::copy(std::filesystem::path(src), std::filesystem::path(dst),
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::copy_symlinks,
-                          ec);
-    if (!ec && PathExistsAny(dst)) {
-        std::error_code rmEc;
-        std::filesystem::remove_all(std::filesystem::path(src), rmEc);
-        if (!rmEc && !PathExistsAny(src)) {
-            return true;
-        }
-        LOG(L"MovePathSafe: copied dir to dst but failed to remove src: %s", src.c_str());
-        return false;
-    }
-    if (PathExistsAny(dst)) {
-        std::error_code cleanEc;
-        std::filesystem::remove_all(std::filesystem::path(dst), cleanEc);
-    }
-    return false;
-}
-
-bool HasBoxMarkerFile(const std::wstring& dir) {
-    if (dir.empty()) return false;
-    return PathExistsAny(dir + L"\\" + kBoxMarkerFile);
-}
-
-void EnsureBoxMarkerFile(const std::wstring& dir) {
-    if (dir.empty()) return;
-    const std::wstring marker = dir + L"\\" + kBoxMarkerFile;
-    if (PathExistsAny(marker)) return;
-    HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        const char kTag[] = "MacDockBox\n";
-        DWORD written = 0;
-        WriteFile(h, kTag, static_cast<DWORD>(sizeof(kTag) - 1), &written, nullptr);
-        CloseHandle(h);
-    }
-}
-
-void RemoveBoxMarkerFile(const std::wstring& dir) {
-    if (dir.empty()) return;
-    const std::wstring marker = dir + L"\\" + kBoxMarkerFile;
-    if (PathExistsAny(marker)) {
-        SetFileAttributesW(marker.c_str(), FILE_ATTRIBUTE_NORMAL);
-        DeleteFileW(marker.c_str());
-    }
+    return L"box_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(GetCurrentProcessId());
 }
 
 void DrawMacFolderBadge(ID2D1DeviceContext* ctx, float x, float y, float sz, const D2D1_COLOR_F& col) {
@@ -347,12 +304,31 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL fEscapePressed, DWORD grfKeyState) override {
         if (fEscapePressed) return DRAGDROP_S_CANCEL;
-        if ((grfKeyState & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
-        return S_OK;
+        if (grfKeyState & MK_LBUTTON) return S_OK;
+        if (!(grfKeyState & MK_CONTROL) && GetCursorPos(&m_releasePoint))
+            m_desktop = DesktopUnder(m_releasePoint);
+        return DRAGDROP_S_DROP;
     }
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
 
+    bool StillOnDesktop() const {
+        return m_desktop && DesktopUnder(m_releasePoint) == m_desktop;
+    }
+
 private:
+    // A plain SysListView32 also exists in ordinary applications. Require a real
+    // desktop root at button release AND after the target's nested Drop callback.
+    static HWND DesktopUnder(POINT pt) {
+        HWND hit = WindowFromPoint(pt);
+        HWND root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+        if (!desktop_zorder::IsDesktopLayerWindow(hit) || !desktop_zorder::IsDesktopLayerWindow(root))
+            return nullptr;
+        wchar_t cls[64]{};
+        if (!GetClassNameW(root, cls, ARRAYSIZE(cls)) || !wcscmp(cls, L"SysListView32")) return nullptr;
+        return root;
+    }
+    HWND m_desktop = nullptr;
+    POINT m_releasePoint{};
     LONG m_ref = 1;
 };
 
@@ -376,6 +352,7 @@ winrt::com_ptr<IDataObject> CreateShellDataObjectForPath(HWND ownerHwnd, const s
 }  // namespace
 
 void DesktopBoxesWindow::EnsureAboveDesktopLayer() {
+    BoxDispatch dispatch(m_dispatchDepth);
     if (!m_enabled) return;
     for (auto& b : m_boxes) {
         if (b && b->hwnd && !b->renaming) {
@@ -385,30 +362,33 @@ void DesktopBoxesWindow::EnsureAboveDesktopLayer() {
 }
 
 void DesktopBoxesWindow::ReleaseSurfaces() {
+    BoxDispatch dispatch(m_dispatchDepth);
     for (auto& b : m_boxes) {
         if (b) b->glass.ReleaseSurfaces();
     }
 }
 
 DesktopBoxesWindow::~DesktopBoxesWindow() {
+    ShutdownDissolve();
     DestroyAllBoxes();
 }
 
 std::wstring DesktopBoxesWindow::DesktopRootDir() {
+    if (Str::EnvVar(L"MACDOCK_TEST_BOXES") == L"1") return TestBoxDirectory(L"boxes_desktop");
     PWSTR raw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw)) && raw) {
-        std::wstring res(raw);
-        CoTaskMemFree(raw);
-        return res;
-    }
+    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw);
+    const std::wstring known = SUCCEEDED(hr) && raw ? raw : L"";
+    if (raw) CoTaskMemFree(raw);
+    if (!known.empty()) return known;
     wchar_t buf[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, buf))) {
-        return buf;
-    }
-    return Str::ExpandEnv(L"%USERPROFILE%\\Desktop");
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, buf)) && *buf) return buf;
+    // LOCAL-096: the default profile path is not a fallback for a redirected
+    // desktop. A refused/unavailable destination must retain the source.
+    return {};
 }
 
 std::wstring DesktopBoxesWindow::BoxesStorageRootDir() {
+    if (Str::EnvVar(L"MACDOCK_TEST_BOXES") == L"1") return TestBoxDirectory(L"boxes_storage");
     if (const std::wstring overrideDir = Str::EnvVar(L"MACDOCK_DATA_DIR"); !overrideDir.empty()) {
         return overrideDir + L"\\boxes_storage";
     }
@@ -423,22 +403,40 @@ std::wstring DesktopBoxesWindow::BoxesStorageRootDir() {
 
 DesktopBoxesWindow::BoxInstance* DesktopBoxesWindow::FindBoxById(const std::wstring& boxId) {
     if (boxId.empty()) return nullptr;
+    BoxInstance* live = nullptr;
     for (auto& b : m_boxes) {
-        if (b && b->cfg.id == boxId) return b.get();
+        if (!b || b->cfg.id != boxId) continue;
+        if (live) return nullptr; // Never guess between ambiguous targets.
+        live = b.get();
     }
-    return nullptr;
+    return live;
 }
 
 std::wstring DesktopBoxesWindow::AllocateUniqueBoxFolderName(const std::wstring& rawTitle,
                                                              const std::wstring& excludeBoxId) const {
     const std::wstring baseName = desktop_box_logic::SanitizeBoxFolderName(rawTitle);
     const std::wstring storageRoot = BoxesStorageRootDir();
+    if (storageRoot.empty()) return {};
 
     auto isConflict = [&](const std::wstring& candName) -> bool {
-        const std::wstring candPath = NormalizePathForCompare(storageRoot + L"\\" + candName);
+        const std::wstring fullCand = desktop_file_ops::JoinPathSafe(storageRoot, candName);
+        const std::wstring candPath = NormalizePathForCompare(fullCand);
         for (const auto& b : m_boxes) {
             if (!b || b->cfg.id == excludeBoxId) continue;
+            if (m_dissolve.Contains(b->cfg.id) && !_wcsicmp(b->cfg.title.c_str(), candName.c_str())) return true;
             if (NormalizePathForCompare(b->folderPath) == candPath) return true;
+        }
+        if (PathExistsAny(fullCand)) {
+            // A new or renamed box must never merge with an unrelated existing directory.
+            if (excludeBoxId.empty()) return true;
+            for (const auto& b : m_boxes) {
+                if (b && b->cfg.id == excludeBoxId) return NormalizePathForCompare(b->folderPath) != candPath;
+            }
+            std::wstring owner;
+            // When loading an existing config, preserve the original title even if temporarily
+            // unreadable. Resolution will fail closed rather than silently point at a new directory.
+            if (!basket::ReadMarker(fullCand, owner)) return false;
+            return !owner.empty() && owner != excludeBoxId;
         }
         return false;
     };
@@ -451,22 +449,28 @@ std::wstring DesktopBoxesWindow::AllocateUniqueBoxFolderName(const std::wstring&
     return baseName + L"_" + std::to_wstring(GetTickCount64() & 0xFFFFu);
 }
 
-std::wstring DesktopBoxesWindow::ResolveAndMigrateBoxStorageFolder(const std::wstring& title) {
+std::wstring DesktopBoxesWindow::ResolveAndMigrateBoxStorageFolder(const std::wstring& title, const std::wstring& id) {
+    if (title.empty() || id.empty()) return {};
     const std::wstring cleanName = desktop_box_logic::SanitizeBoxFolderName(title);
     const std::wstring storageRoot = BoxesStorageRootDir();
+    if (storageRoot.empty()) return {};
     SHCreateDirectoryExW(nullptr, storageRoot.c_str(), nullptr);
+    if (!basket::detail::Directory(storageRoot)) return {};
 
     const std::wstring targetDir = storageRoot + L"\\" + cleanName;
     SHCreateDirectoryExW(nullptr, targetDir.c_str(), nullptr);
-    EnsureBoxMarkerFile(targetDir);
+    if (!basket::EnsureMarker(targetDir, id)) return {};
 
     // BUG-P0-10 安全红线：严禁劫持或隐藏用户桌面已有原生同名文件夹！
     // 仅当桌面同名目录内显式存在 MacDock 专属标记文件 (.macdock_box) 时，才视为旧版收纳框执行安全迁移。
     const std::wstring deskRoot = DesktopRootDir();
+    if (deskRoot.empty()) return targetDir;
+    std::wstring legacyOwner;
     const std::wstring legacyDeskDir = deskRoot + L"\\" + cleanName;
     const DWORD legacyAttr = GetFileAttributesW(legacyDeskDir.c_str());
     if (legacyAttr != INVALID_FILE_ATTRIBUTES && (legacyAttr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-        _wcsicmp(legacyDeskDir.c_str(), targetDir.c_str()) != 0 && HasBoxMarkerFile(legacyDeskDir)) {
+        _wcsicmp(legacyDeskDir.c_str(), targetDir.c_str()) != 0 &&
+        basket::ReadMarker(legacyDeskDir, legacyOwner) && (legacyOwner.empty() || legacyOwner == id)) {
         bool allMoved = true;
         WIN32_FIND_DATAW fd{};
         HANDLE hFind = FindFirstFileW((legacyDeskDir + L"\\*").c_str(), &fd);
@@ -481,13 +485,18 @@ std::wstring DesktopBoxesWindow::ResolveAndMigrateBoxStorageFolder(const std::ws
                     allMoved = false;
                 }
             } while (FindNextFileW(hFind, &fd));
+            if (GetLastError() != ERROR_NO_MORE_FILES) allMoved = false;
             FindClose(hFind);
+        } else {
+            allMoved = GetLastError() == ERROR_FILE_NOT_FOUND;
         }
         if (allMoved) {
-            RemoveBoxMarkerFile(legacyDeskDir);
+            if (!basket::RemoveMarker(legacyDeskDir, id)) return targetDir;
             if (RemoveDirectoryW(legacyDeskDir.c_str())) {
                 SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, legacyDeskDir.c_str(), nullptr);
                 SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, deskRoot.c_str(), nullptr);
+            } else {
+                basket::EnsureMarker(legacyDeskDir, id, basket::MarkerMode::RestoreVerified);
             }
         }
     }
@@ -537,21 +546,32 @@ void DesktopBoxesWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Grap
     RegisterClassExW(&wc);
 }
 
-void DesktopBoxesWindow::DestroyAllBoxes() {
-    for (auto& b : m_boxes) {
-        if (!b) continue;
-        if (b->dropTarget) {
-            if (b->hwnd) RevokeDragDrop(b->hwnd);
-            b->dropTarget->Release();
-            b->dropTarget = nullptr;
-        }
-        if (b->hwnd) {
-            KillTimer(b->hwnd, kTimerBoxSync);
-            DestroyWindow(b->hwnd);
-            b->hwnd = nullptr;
-        }
+void DesktopBoxesWindow::DetachBox(BoxInstance& box) {
+    const HWND hwnd = box.hwnd;
+    if (box.dropTarget) box.dropTarget->Detach();
+    box.owner = nullptr;
+    if (hwnd) {
+        g_renameHadForeground.erase(hwnd);
+        KillTimer(hwnd, kTimerBoxSync);
+        KillTimer(hwnd, kTimerBoxCaret);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
-    m_boxes.clear();
+}
+
+void DesktopBoxesWindow::DestroyBox(BoxInstance& box) {
+    if (box.owner) DetachBox(box);
+    const HWND hwnd = std::exchange(box.hwnd, nullptr);
+    if (box.dropTarget) {
+        if (hwnd) RevokeDragDrop(hwnd);
+        box.dropTarget->Release();
+        box.dropTarget = nullptr;
+    }
+    if (hwnd) DestroyWindow(hwnd);
+}
+
+void DesktopBoxesWindow::DestroyAllBoxes() {
+    auto retired = std::exchange(m_boxes, {});
+    for (auto& box : retired) if (box) DestroyBox(*box);
 }
 
 void DesktopBoxesWindow::SyncDockGlassStyle(const DockConfig& config, const Theme& sysTheme) {
@@ -587,11 +607,61 @@ void DesktopBoxesWindow::SyncDockGlassStyle(const DockConfig& config, const Them
                              m_resolvedTheme.transparency ? 0.16f : 0.24f, 0.72f);
 }
 
+namespace {
+
+HMONITOR ResolveMonitorByDeviceIdOrPointForBox(const std::wstring& monitorId, int probeX, int probeY,
+                                               HMONITOR fallbackMon) {
+    if (!monitorId.empty()) {
+        struct FindCtx {
+            std::wstring targetId;
+            HMONITOR found = nullptr;
+        } ctx{monitorId, nullptr};
+        EnumDisplayMonitors(
+            nullptr, nullptr,
+            [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<FindCtx*>(lp);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hMon, &mi) && _wcsicmp(mi.szDevice, c->targetId.c_str()) == 0) {
+                    c->found = hMon;
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.found) return ctx.found;
+    }
+    if (HMONITOR byPt = MonitorFromPoint(POINT{probeX, probeY}, MONITOR_DEFAULTTONULL)) {
+        return byPt;
+    }
+    return fallbackMon ? fallbackMon : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+std::wstring QueryMonitorDeviceIdForBox(HMONITOR mon) {
+    if (!mon) return L"";
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    return GetMonitorInfoW(mon, &mi) ? std::wstring(mi.szDevice) : L"";
+}
+
+float QueryMonitorDpiScaleForBox(HMONITOR mon, float fallbackScale) {
+    if (!mon) return std::max(1.0f, fallbackScale);
+    UINT dx = 96, dy = 96;
+    if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+        return static_cast<float>(dx) / 96.0f;
+    }
+    return std::max(1.0f, fallbackScale);
+}
+
+}  // namespace
+
 bool DesktopBoxesWindow::RefreshBoxAdaptiveContrast(BoxInstance& box, bool allowRedraw) {
     if (!box.hwnd || !IsWindow(box.hwnd)) return false;
 
-    // 统一跟随已解析的 Dock/小组件毛玻璃主题明暗，不再在浅色毛玻璃下被系统深色模式强行反转为暗灰底
-    const bool nextDark = m_resolvedTheme.dark;
+    // GlassSurfaceWindow uses the tint override even when blur is off.
+    const bool nextDark = wallpaper_contrast::ShouldUseLightTextOnDesktopCard(
+        box.hwnd, box.instMonitor ? box.instMonitor : m_monitor, m_resolvedTheme.tint, m_tintAlpha,
+        box.sampledLightText, m_resolvedTheme.dark, box.glass.ShadowPadPx());
     if (nextDark == box.effectiveDark) return false;
 
     box.effectiveDark = nextDark;
@@ -606,8 +676,20 @@ bool DesktopBoxesWindow::RefreshBoxAdaptiveContrast(BoxInstance& box, bool allow
 
 void DesktopBoxesWindow::Configure(bool enabled, DockConfig& config, HMONITOR monitor, float dpiScale,
                                    const Theme& sysTheme) {
+    if (m_stopping) return;
+    // A Shell provider or a modal callback may pump display/settings messages.
+    // Do not destroy a box still in use. The host supplies live values later.
+    if (m_dispatchDepth) {
+        m_configurationPending = true;
+        return;
+    }
+    m_configurationPending = false;
+    BoxDispatch dispatch(m_dispatchDepth);
+    if (enabled && Str::EnvVar(L"MACDOCK_TEST_BOXES") == L"1" &&
+        (BoxesStorageRootDir().empty() || DesktopRootDir().empty())) enabled = false;
     m_enabled = enabled;
     m_useAppleFont = config.useAppleFont;
+    m_useCounts = config.launchpadUseCounts;
     m_monitor = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     m_dpiScale = std::max(1.0f, dpiScale);
 
@@ -621,30 +703,55 @@ void DesktopBoxesWindow::Configure(bool enabled, DockConfig& config, HMONITOR mo
 
     SyncDockGlassStyle(config, sysTheme);
 
+    struct Binding {
+        std::wstring id, title;
+        StorageIdentity identity;
+        bool ownerVerified;
+    };
+    std::vector<Binding> previous;
+    if (enabled) {
+        for (const auto& box : m_boxes) {
+            if (box && box->storageIdentity) {
+                previous.push_back({box->cfg.id, box->cfg.title, *box->storageIdentity, box->storageOwnerVerified});
+            }
+        }
+    }
     DestroyAllBoxes();
     if (!m_enabled) return;
 
-    if (config.desktopBoxes.empty()) {
-        config.desktopBoxes = DefaultBoxes(m_monWidthDip);
-        config.Save();
-    }
-
+    bool changed = config.desktopBoxes.empty();
+    if (changed) config.desktopBoxes = DefaultBoxes(m_monWidthDip);
     for (auto& bc : config.desktopBoxes) {
         if (bc.title.empty()) bc.title = L"工作收纳框";
         bc.width = std::clamp(bc.width, 196.0f, 1120.0f);
         bc.height = std::clamp(bc.height, 132.0f, 920.0f);
-        CreateBoxInstance(bc);
+        const auto previousCount = m_boxes.size();
+        const auto sameBox = [&](const Binding& binding) {
+            return binding.id == bc.id && binding.title == bc.title;
+        };
+        const auto old = std::find_if(previous.begin(), previous.end(), sameBox);
+        const bool sameBinding = old != previous.end() && std::none_of(std::next(old), previous.end(), sameBox);
+        CreateBoxInstance(bc, sameBinding ? std::optional{old->identity} : std::nullopt,
+                          sameBinding && old->ownerVerified);
+        if (m_boxes.size() > previousCount && (bc.title != m_boxes.back()->cfg.title || !bc.pendingStorageRename.empty())) {
+            // 保存实际使用的名称，删除同名的另一个收纳筐后仍能重新定位原来的目录。
+            bc.title = m_boxes.back()->cfg.title;
+            bc.pendingStorageRename.clear();
+            changed = true;
+        }
     }
+    if (changed && m_callbacks.onBoxesChanged) m_callbacks.onBoxesChanged(config.desktopBoxes, {});
 }
 
 void DesktopBoxesWindow::RebuildBoxFonts(BoxInstance& box) {
     IDWriteFactory* dw = m_gfx ? m_gfx->DWriteFactory() : nullptr;
     if (!dw) return;
+    const float effDpi = (box.instDpiScale >= 0.5f) ? box.instDpiScale : m_dpiScale;
     auto makeFmt = [&](float dipSize, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT hAlign, bool wrap,
                        bool ellipsis) {
         winrt::com_ptr<IDWriteTextFormat> fmt =
-            m_useAppleFont ? FontManager::CreateAppleTextFormat(dw, dipSize * m_dpiScale, weight, hAlign, ellipsis)
-                           : FontManager::CreateTextFormat(dw, dipSize * m_dpiScale, weight);
+            m_useAppleFont ? FontManager::CreateAppleTextFormat(dw, dipSize * effDpi, weight, hAlign, ellipsis)
+                           : FontManager::CreateTextFormat(dw, dipSize * effDpi, weight);
         if (fmt) {
             fmt->SetTextAlignment(hAlign);
             fmt->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -671,28 +778,55 @@ void DesktopBoxesWindow::RebuildBoxFonts(BoxInstance& box) {
 }
 
 void DesktopBoxesWindow::ApplyTheme(const DockConfig& config, const Theme& sysTheme) {
+    BoxDispatch dispatch(m_dispatchDepth);
     m_useAppleFont = config.useAppleFont;
     SyncDockGlassStyle(config, sysTheme);
 
     for (auto& b : m_boxes) {
         if (!b || !b->hwnd) continue;
-        b->hasBgSample = false;
         RebuildBoxFonts(*b);
         ApplyBoxWindowGeometry(*b, true);
     }
 }
 
-void DesktopBoxesWindow::CreateBoxInstance(const DesktopBoxConfig& cfg) {
-    if (!m_hInst || !m_host || !m_gfx) return;
+void DesktopBoxesWindow::CreateBoxInstance(const DesktopBoxConfig& cfg,
+                                            std::optional<StorageIdentity> previousStorage,
+                                            bool previousOwnerVerified) {
+    BoxDispatch dispatch(m_dispatchDepth);
+    if (!m_hInst || !m_host || !m_gfx || m_stopping) return;
     // BUG-P0-10 修复：确保物理存储目录唯一不与其他收纳框冲突，并只迁移带 .macdock_box 标记的旧版目录
-    const std::wstring uniqueFolderName = AllocateUniqueBoxFolderName(cfg.title, cfg.id);
-    const std::wstring folderPath = ResolveAndMigrateBoxStorageFolder(uniqueFolderName);
+    // Reconfiguration while processing must not recreate a just-removed directory.
+    auto requested = cfg.title;
+    if (!cfg.pendingStorageRename.empty()) {
+        const auto recovered = basket::RecoverRename(BoxesStorageRootDir(), cfg.id, cfg.title, cfg.pendingStorageRename);
+        // No matching marker + volume/file identity: keep the original record
+        // untouched. Creating a default directory here would hide the real data.
+        if (!recovered || (previousStorage && *previousStorage != recovered->identity)) return;
+        requested = recovered->title;
+        previousStorage = recovered->identity;
+        previousOwnerVerified = true;
+    }
+    const bool reattach = m_dissolve.Contains(cfg.id) || previousStorage.has_value();
+    const auto uniqueFolderName = reattach ? requested : AllocateUniqueBoxFolderName(requested, cfg.id);
+    if (uniqueFolderName.empty()) return;
+    const auto folderPath = reattach ? L"" : ResolveAndMigrateBoxStorageFolder(uniqueFolderName, cfg.id);
 
     auto inst = std::make_unique<BoxInstance>();
+    inst->dropGeneration = ++m_nextDropGeneration;
     inst->owner = this;
     inst->cfg = cfg;
+    inst->cfg.title = uniqueFolderName;
+    inst->cfg.pendingStorageRename.clear();
+    inst->cfg.sortMode = std::clamp(cfg.sortMode, 0, 3);
+    inst->sortMode = inst->cfg.sortMode;
     inst->folderPath = folderPath;
+    inst->storageIdentity = previousStorage;
+    inst->storageOwnerVerified = previousOwnerVerified;
     inst->effectiveDark = m_resolvedTheme.dark;
+    const int probeX = m_monLeftPx + static_cast<int>(std::lround(cfg.x * m_dpiScale));
+    const int probeY = m_monTopPx + static_cast<int>(std::lround(cfg.y * m_dpiScale));
+    inst->instMonitor = ResolveMonitorByDeviceIdOrPointForBox(cfg.monitorId, probeX, probeY, m_monitor);
+    inst->instDpiScale = QueryMonitorDpiScaleForBox(inst->instMonitor, m_dpiScale);
 
     inst->hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kDesktopBoxClass,
@@ -707,32 +841,49 @@ void DesktopBoxesWindow::CreateBoxInstance(const DesktopBoxConfig& cfg) {
 
     // 注册 OLE 拖放接收器：按 boxId 安全查找实例，杜绝悬垂指针风险
     const std::wstring dropBoxId = cfg.id;
+    const auto generation = inst->dropGeneration;
     DropCallbacks dcbs;
-    dcbs.onDragOver = [this, dropBoxId](POINT, const std::vector<std::wstring>& paths) -> DWORD {
-        if (paths.empty()) return DROPEFFECT_NONE;
-        if (BoxInstance* b = FindBoxById(dropBoxId)) {
-            if (!b->dropHighlight) {
-                b->dropHighlight = true;
-                RedrawBox(*b);
-            }
-            return DROPEFFECT_MOVE;
+    dcbs.onDragOver = [this, dropBoxId, generation](POINT, const std::vector<std::wstring>& paths) -> DWORD {
+        BoxDispatch dispatch(m_dispatchDepth);
+        if (paths.empty() || m_stopping || m_configurationPending || m_dissolve.Contains(dropBoxId)) return DROPEFFECT_NONE;
+        BoxInstance* b = FindBoxById(dropBoxId);
+        if (!b || b->dropGeneration != generation || b->folderPath.empty() || b->renaming ||
+            !b->storageOwnerVerified || !b->storageIdentity) return DROPEFFECT_NONE;
+        if (!b->dropHighlight) {
+            b->dropStorageIdentity = b->storageIdentity;
+            b->dropTitle = b->cfg.title;
+            b->dropHighlight = true;
+            RedrawBox(*b);
         }
-        return DROPEFFECT_NONE;
+        if (b->dropStorageIdentity != b->storageIdentity || b->dropTitle != b->cfg.title ||
+            m_stopping || m_configurationPending) return DROPEFFECT_NONE;
+        return DROPEFFECT_MOVE | DROPEFFECT_COPY;
     };
-    dcbs.onDragLeave = [this, dropBoxId]() {
-        if (BoxInstance* b = FindBoxById(dropBoxId)) {
+    dcbs.onDragLeave = [this, dropBoxId, generation]() {
+        BoxDispatch dispatch(m_dispatchDepth);
+        if (BoxInstance* b = FindBoxById(dropBoxId); b && b->dropGeneration == generation) {
+            b->dropStorageIdentity.reset();
+            b->dropTitle.clear();
             if (b->dropHighlight) {
                 b->dropHighlight = false;
                 RedrawBox(*b);
             }
         }
     };
-    dcbs.onDrop = [this, dropBoxId](POINT, const std::vector<std::wstring>& paths) {
-        if (BoxInstance* b = FindBoxById(dropBoxId)) {
-            b->dropHighlight = false;
-            MoveFilesIntoBox(*b, paths);
-        }
+    const auto accept = [this, dropBoxId, generation](const std::vector<std::wstring>& paths, bool copy) {
+        BoxDispatch dispatch(m_dispatchDepth);
+        BoxInstance* b = FindBoxById(dropBoxId);
+        if (!b || b->dropGeneration != generation) return false;
+        const bool same = b->dropHighlight && b->storageOwnerVerified && b->storageIdentity &&
+                          b->dropStorageIdentity == b->storageIdentity && b->dropTitle == b->cfg.title;
+        b->dropHighlight = false;
+        b->dropStorageIdentity.reset();
+        b->dropTitle.clear();
+        if (!same || b->renaming || m_stopping || m_configurationPending || m_dissolve.Contains(dropBoxId)) return false;
+        return ImportFilesIntoBox(*b, paths, copy);
     };
+    dcbs.onCopy = [accept](POINT, const auto& paths) { return accept(paths, true); };
+    dcbs.onMove = [accept](POINT, const auto& paths) { return accept(paths, false); };
     inst->dropTarget = new DockDropTarget(std::move(dcbs));
     if (FAILED(RegisterDragDrop(inst->hwnd, inst->dropTarget))) {
         inst->dropTarget->Release();
@@ -749,19 +900,37 @@ void DesktopBoxesWindow::ApplyBoxWindowGeometry(BoxInstance& box, bool redraw) {
     if (!box.hwnd) return;
     const float effW = EffectiveWidthDip(box.cfg);
     const float effH = EffectiveHeightDip(box.cfg);
-    // UX-19：所有收纳盒几何同步均钳制在当前显示器有效可见区域内，拔掉副屏或改缩放绝不掉到屏外失踪！
-    const float safeMonW = std::max(640.0f, m_monWidthDip);
-    const float safeMonH = std::max(480.0f, m_monHeightDip);
-    box.cfg.x = std::clamp(box.cfg.x, 6.0f, std::max(6.0f, safeMonW - effW - 6.0f));
-    box.cfg.y = std::clamp(box.cfg.y, 28.0f, std::max(28.0f, safeMonH - effH - 12.0f));
+    if (!box.instMonitor) {
+        const int probeX = m_monLeftPx + static_cast<int>(std::lround(box.cfg.x * m_dpiScale));
+        const int probeY = m_monTopPx + static_cast<int>(std::lround(box.cfg.y * m_dpiScale));
+        box.instMonitor = ResolveMonitorByDeviceIdOrPointForBox(box.cfg.monitorId, probeX, probeY, m_monitor);
+    }
+    const float prevScale = box.instDpiScale;
+    box.instDpiScale = QueryMonitorDpiScaleForBox(box.instMonitor, m_dpiScale);
+    if (std::fabs(box.instDpiScale - prevScale) > 0.01f) {
+        RebuildBoxFonts(box);
+    }
+    const float s = box.instDpiScale;
+
+    MONITORINFO mi{sizeof(mi)};
+    if (!box.instMonitor || !GetMonitorInfoW(box.instMonitor, &mi)) {
+        box.instMonitor = m_monitor;
+        GetMonitorInfoW(m_monitor, &mi);
+    }
+    const float monL = static_cast<float>(mi.rcWork.left - m_monLeftPx) / s;
+    const float monT = static_cast<float>(mi.rcWork.top - m_monTopPx) / s;
+    const float monR = static_cast<float>(mi.rcWork.right - m_monLeftPx) / s;
+    const float monB = static_cast<float>(mi.rcWork.bottom - m_monTopPx) / s;
+    box.cfg.x = std::clamp(box.cfg.x, monL, std::max(monL, monR - effW));
+    box.cfg.y = std::clamp(box.cfg.y, monT, std::max(monT, monB - effH));
     const float cardRadius = box.cfg.collapsed ? 15.0f : m_cornerRadiusDip;
     Theme boxTheme = m_resolvedTheme;
     boxTheme.dark = box.effectiveDark;
-    box.glass.ConfigureCard(effW, effH, kShadowPadDip, cardRadius, m_dpiScale, boxTheme,
+    box.glass.ConfigureCard(effW, effH, kShadowPadDip, cardRadius, s, boxTheme,
                             m_blurSigmaDip, m_tintAlpha, true);
     const int padPx = static_cast<int>(box.glass.ShadowPadPx());
-    const int winX = m_monLeftPx + static_cast<int>(std::lround(box.cfg.x * m_dpiScale)) - padPx;
-    const int winY = m_monTopPx + static_cast<int>(std::lround(box.cfg.y * m_dpiScale)) - padPx;
+    const int winX = m_monLeftPx + static_cast<int>(std::lround(box.cfg.x * s)) - padPx;
+    const int winY = m_monTopPx + static_cast<int>(std::lround(box.cfg.y * s)) - padPx;
     SetWindowPos(box.hwnd, desktop_zorder::ComputeDesktopAnchorInsertAfter(box.hwnd), winX, winY,
                  box.glass.WindowWidthPx(), box.glass.WindowHeightPx(),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -774,7 +943,7 @@ void DesktopBoxesWindow::ApplyBoxWindowGeometry(BoxInstance& box, bool redraw) {
 }
 
 void DesktopBoxesWindow::BeginBoxRename(BoxInstance& box) {
-    if (!box.hwnd) return;
+    if (!box.hwnd || m_stopping || m_fileOps->load() || m_dissolve.Contains(box.cfg.id) || box.folderPath.empty()) return;
     const std::wstring targetId = box.cfg.id;
     // 先收集其他处于重命名态的收纳筐 ID，避免在遍历 m_boxes 期间发生重建导致悬空引用
     std::vector<std::wstring> otherRenamingIds;
@@ -820,9 +989,26 @@ void DesktopBoxesWindow::BeginBoxRename(BoxInstance& box) {
     HWND curFg = GetForegroundWindow();
     const DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
     const DWORD myTid = GetCurrentThreadId();
+    bool canAttach = false;
+    if (curFg && IsWindow(curFg) && !IsHungAppWindow(curFg) && fgTid != 0 && fgTid != myTid) {
+        wchar_t fgCls[96]{};
+        if (GetClassNameW(curFg, fgCls, ARRAYSIZE(fgCls)) > 0) {
+            canAttach = !tray_wake::IsUnsafeForCrossProcessAttachInputClass(fgCls);
+        }
+    }
     bool attached = false;
-    if (fgTid != 0 && fgTid != myTid) {
+    if (canAttach) {
         attached = (AttachThreadInput(fgTid, myTid, TRUE) != FALSE);
+    } else if (fgTid != 0 && fgTid != myTid) {
+        // BUG-2：使用未分配保留键码 0xE8 替代 VK_F24，严禁触发 Win+F24 系统全屏截图污染剪贴板
+        constexpr WORD kHarmlessUnassignedVk = 0xE8;
+        INPUT dummy[2]{};
+        dummy[0].type = INPUT_KEYBOARD;
+        dummy[0].ki.wVk = kHarmlessUnassignedVk;
+        dummy[1].type = INPUT_KEYBOARD;
+        dummy[1].ki.wVk = kHarmlessUnassignedVk;
+        dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, dummy, sizeof(INPUT));
     }
     AllowSetForegroundWindow(ASFW_ANY);
     SetForegroundWindow(target.hwnd);
@@ -841,6 +1027,7 @@ void DesktopBoxesWindow::BeginBoxRename(BoxInstance& box) {
 
 void DesktopBoxesWindow::CommitBoxRename(BoxInstance& box, bool apply) {
     if (!box.renaming) return;
+    BoxFileOp fileOp(m_fileOps);
     box.renaming = false;
     box.selectingRename = false;
     box.renameImeComp.clear();
@@ -848,87 +1035,39 @@ void DesktopBoxesWindow::CommitBoxRename(BoxInstance& box, bool apply) {
     if (box.hwnd) {
         if (GetCapture() == box.hwnd) ReleaseCapture();
         KillTimer(box.hwnd, kTimerBoxCaret);
+        // 退出重命名态时取消残留中文 IME 预编辑与候选框，防止候选窗卡留在屏幕上
+        if (HIMC himc = ImmGetContext(box.hwnd)) {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(box.hwnd, himc);
+        }
         LONG_PTR ex = GetWindowLongPtrW(box.hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(box.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
         SetWindowPos(box.hwnd, desktop_zorder::ComputeDesktopAnchorInsertAfter(box.hwnd), 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
-    if (apply) {
+    if (apply && !m_stopping && !m_dissolve.Contains(box.cfg.id) && !box.folderPath.empty()) {
         const std::wstring clean = desktop_box_logic::SanitizeBoxFolderName(box.renameDraft);
         if (!clean.empty() && clean != box.cfg.title) {
-            const std::wstring uniqueFolderName = AllocateUniqueBoxFolderName(clean, box.cfg.id);
-            const std::wstring newDir = BoxesStorageRootDir() + L"\\" + uniqueFolderName;
-            bool folderRelocatedOk = true;
-            if (NormalizePathForCompare(box.folderPath) != NormalizePathForCompare(newDir)) {
-                if (!PathExistsAny(newDir) && MovePathSafe(box.folderPath, newDir)) {
-                    EnsureBoxMarkerFile(newDir);
-                    box.folderPath = newDir;
-                } else {
-                    const bool newDirExistedBefore = PathExistsAny(newDir);
-                    SHCreateDirectoryExW(nullptr, newDir.c_str(), nullptr);
-                    EnsureBoxMarkerFile(newDir);
-                    size_t failedCount = 0;
-                    std::vector<std::pair<std::wstring, std::wstring>> movedEntries;
-                    // 遍历真实物理目录全量条目（含 .git / .env 等隐藏文件），杜绝遗漏
-                    WIN32_FIND_DATAW fd{};
-                    HANDLE hFind = FindFirstFileW((box.folderPath + L"\\*").c_str(), &fd);
-                    if (hFind != INVALID_HANDLE_VALUE) {
-                        do {
-                            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-                            if (_wcsicmp(fd.cFileName, kBoxMarkerFile) == 0) continue;
-                            const std::wstring src = box.folderPath + L"\\" + fd.cFileName;
-                            const std::wstring dst =
-                                desktop_box_logic::ResolveUniqueDestPath(newDir, fd.cFileName, PathExistsAny);
-                            if (MovePathSafe(src, dst)) {
-                                movedEntries.emplace_back(src, dst);
-                            } else {
-                                ++failedCount;
-                                LOG(L"CommitBoxRename: failed to move %s -> %s", src.c_str(), dst.c_str());
-                            }
-                        } while (FindNextFileW(hFind, &fd));
-                        FindClose(hFind);
-                    }
-                    if (failedCount == 0) {
-                        RemoveBoxMarkerFile(box.folderPath);
-                        RemoveDirectoryW(box.folderPath.c_str());
-                        box.folderPath = newDir;
-                    } else {
-                        folderRelocatedOk = false;
-                        // 原子性回滚：把本次已移入 newDir 的条目全部反向移回原目录，杜绝文件分裂失联
-                        for (auto it = movedEntries.rbegin(); it != movedEntries.rend(); ++it) {
-                            const std::wstring& origSrc = it->first;
-                            const std::wstring& movedDst = it->second;
-                            std::wstring restoreDst = origSrc;
-                            if (PathExistsAny(restoreDst)) {
-                                const std::wstring leaf = std::filesystem::path(origSrc).filename().wstring();
-                                restoreDst = desktop_box_logic::ResolveUniqueDestPath(
-                                    box.folderPath, leaf, PathExistsAny);
-                            }
-                            if (!MovePathSafe(movedDst, restoreDst)) {
-                                LOG(L"CommitBoxRename: rollback failed %s -> %s",
-                                    movedDst.c_str(), restoreDst.c_str());
-                            }
-                        }
-                        if (!newDirExistedBefore) {
-                            RemoveBoxMarkerFile(newDir);
-                            RemoveDirectoryW(newDir.c_str());
-                        }
-                        RefreshBoxDirectory(box, true);
-                        RedrawBox(box);
-                        // 非阻塞异步通知，杜绝在 CommitBoxRename 调用栈内重入模态消息泵导致外部 BoxInstance& 悬空
-                        if (box.hwnd && IsWindow(box.hwnd)) {
-                            PostMessageW(box.hwnd, kMsgBoxRenameFailed, 0, 0);
-                        }
-                        return;
-                    }
-                }
+            const auto storage = BoxesStorageRootDir();
+            const auto name = AllocateUniqueBoxFolderName(clean, box.cfg.id);
+            const auto current = desktop_file_ops::JoinPathSafe(storage, box.cfg.title);
+            auto outcome = basket::RenameOutcome::Kept;
+            if (!storage.empty() && !name.empty() && box.storageOwnerVerified && box.storageIdentity &&
+                NormalizePathForCompare(current) == NormalizePathForCompare(box.folderPath) &&
+                m_callbacks.onRenameBox && !m_configurationPending && !m_dissolve.Busy()) {
+                outcome = basket::RenameOwned(storage, box.cfg.title, name, box.cfg.id, *box.storageIdentity,
+                    [&](const auto& ticket) { return m_callbacks.onRenameBox(box.cfg, box.cfg.title, ticket); },
+                    [&] { return m_callbacks.onRenameBox(box.cfg, name, {}); });
             }
-            if (folderRelocatedOk) {
-                box.cfg.title = clean;
-                RefreshBoxDirectory(box, true);
+            if (outcome != basket::RenameOutcome::Kept) {
+                box.cfg.title = name;
+                box.folderPath = desktop_file_ops::JoinPathSafe(storage, name);
                 PersistAllBoxes();
             }
+            RefreshBoxDirectory(box, true);
+            if (outcome != basket::RenameOutcome::Saved)
+                PostMessageW(box.hwnd, kMsgBoxRenameFailed, outcome == basket::RenameOutcome::SavePending, 0);
         }
     }
     RedrawBox(box);
@@ -950,40 +1089,231 @@ void DesktopBoxesWindow::ToggleBoxCollapsed(BoxInstance& box) {
     PersistAllBoxes();
 }
 
-void DesktopBoxesWindow::SortBoxItems(BoxInstance& box) {
-    const int mode = box.sortMode;
-    std::sort(box.items.begin(), box.items.end(), [mode](const FileItem& a, const FileItem& b) {
-        if (a.isDirectory != b.isDirectory) return a.isDirectory > b.isDirectory;
-        if (mode == 1) {
-            if (a.writeTimeKey != b.writeTimeKey) return a.writeTimeKey > b.writeTimeKey;
-        } else if (mode == 2) {
-            const int extCmp = _wcsicmp(a.extLower.c_str(), b.extLower.c_str());
-            if (extCmp != 0) return extCmp < 0;
+std::optional<basket::StorageIdentity> DesktopBoxesWindow::ItemIdentityAt(const std::wstring& path) {
+    if (path.empty()) return std::nullopt;
+    const basket::detail::File file(CreateFileW(desktop_file_ops::ToExtendedWin32Path(path).c_str(),
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (file.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.value, &info)) return std::nullopt;
+    return basket::IdentityOf(info);
+}
+
+std::optional<DesktopBoxesWindow::ItemBinding> DesktopBoxesWindow::BindItem(BoxInstance& box, int slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= box.items.size() ||
+        !box.storageOwnerVerified || !box.storageIdentity || box.folderPath.empty() ||
+        m_stopping || m_configurationPending || m_dissolve.Contains(box.cfg.id)) return std::nullopt;
+    const auto& path = box.items[slot].fullPath;
+    const auto id = ItemIdentityAt(path);
+    if (!id) return std::nullopt;
+    return ItemBinding{slot, path, *id, *box.storageIdentity, box.dropGeneration, box.itemEpoch};
+}
+
+bool DesktopBoxesWindow::MatchesItem(BoxInstance& box, const ItemBinding& bound, int slot) {
+    if (m_stopping || m_configurationPending || m_dissolve.Contains(box.cfg.id) ||
+        !box.hwnd || box.cfg.collapsed || box.renaming || !box.storageOwnerVerified ||
+        !box.storageIdentity || *box.storageIdentity != bound.storage || box.folderPath.empty() ||
+        box.dropGeneration != bound.generation || box.itemEpoch != bound.epoch ||
+        FindBoxById(box.cfg.id) != &box) return false;
+    if (slot >= 0) {
+        if (slot != bound.slot || static_cast<size_t>(slot) >= box.items.size() ||
+            box.items[slot].fullPath != bound.path) return false;
+    } else if (std::none_of(box.items.begin(), box.items.end(),
+                            [&](const auto& item) { return item.fullPath == bound.path; })) {
+        return false;
+    }
+    return ItemIdentityAt(bound.path) == bound.item;
+}
+
+void DesktopBoxesWindow::ResortVisibleItems(BoxInstance& box) {
+    const auto pathAt = [&](int i) -> std::wstring {
+        return i >= 0 && static_cast<size_t>(i) < box.items.size() ? box.items[i].fullPath : L"";
+    };
+    const auto selected = pathAt(box.selectedItemIdx);
+    const auto hovered = pathAt(box.hoverItemIdx);
+    const auto pressed = pathAt(box.pressedItemIdx);
+    SortBoxItems(box);
+    if (hovered != pathAt(box.hoverItemIdx)) box.hoverItemIdx = -1;
+    if (pressed != pathAt(box.pressedItemIdx)) {
+        box.pressedItemIdx = kCancelledItemPress;
+        box.itemPress.reset();
+    }
+    if (box.itemClick && pathAt(box.itemClick->slot) != box.itemClick->path) box.itemClick.reset();
+    const auto it = std::find_if(box.items.begin(), box.items.end(),
+                                 [&](const auto& row) { return row.fullPath == selected; });
+    box.selectedItemIdx = it == box.items.end() ? -1 : static_cast<int>(it - box.items.begin());
+}
+
+int DesktopBoxesWindow::LookupItemUseCount(const FileItem& item) const {
+    int best = 0;
+    if (!item.resolvedTargetLower.empty()) {
+        if (auto it = m_useCounts.find(item.resolvedTargetLower); it != m_useCounts.end()) {
+            best = std::max(best, it->second);
         }
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    }
+    if (!item.usageKeyLower.empty()) {
+        if (auto it = m_useCounts.find(item.usageKeyLower); it != m_useCounts.end()) {
+            best = std::max(best, it->second);
+        }
+    }
+    return best;
+}
+
+void DesktopBoxesWindow::RecordItemLaunch(BoxInstance& box, size_t itemIdx) {
+    if (itemIdx >= box.items.size()) return;
+    const auto& it = box.items[itemIdx];
+    const std::wstring key = !it.resolvedTargetLower.empty() ? it.resolvedTargetLower : it.usageKeyLower;
+    if (key.empty()) return;
+    m_useCounts[key] += 1;
+    if (box.sortMode == static_cast<int>(desktop_box_logic::BoxSortMode::SmartFrequent)) {
+        ResortVisibleItems(box);
+        RedrawBox(box);
+    }
+    if (m_callbacks.onItemLaunched) m_callbacks.onItemLaunched(key);
+}
+
+void DesktopBoxesWindow::SortBoxItems(BoxInstance& box) {
+    const int mode = std::clamp(box.sortMode, 0, 3);
+    std::sort(box.items.begin(), box.items.end(), [this, mode](const FileItem& a, const FileItem& b) {
+        desktop_box_logic::BoxSortEntry ea{a.name, a.extLower, a.isDirectory, LookupItemUseCount(a),
+                                           a.writeTimeKey};
+        desktop_box_logic::BoxSortEntry eb{b.name, b.extLower, b.isDirectory, LookupItemUseCount(b),
+                                           b.writeTimeKey};
+        return desktop_box_logic::CompareBoxSortEntries(ea, eb, mode);
     });
 }
 
-void DesktopBoxesWindow::PersistAllBoxes() {
+void DesktopBoxesWindow::PersistAllBoxes(const std::wstring& addedId) {
     if (!m_callbacks.onBoxesChanged) return;
     std::vector<DesktopBoxConfig> list;
     list.reserve(m_boxes.size());
     for (const auto& b : m_boxes) {
         if (b) list.push_back(b->cfg);
     }
-    m_callbacks.onBoxesChanged(list);
+    m_callbacks.onBoxesChanged(list, addedId);
 }
 
 void DesktopBoxesWindow::RefreshBoxDirectory(BoxInstance& box, bool forceReloadIcons) {
-    if (box.folderPath.empty()) {
-        const std::wstring uniqueName = AllocateUniqueBoxFolderName(box.cfg.title, box.cfg.id);
-        box.folderPath = ResolveAndMigrateBoxStorageFolder(uniqueName);
+    if (m_stopping || m_dissolve.Contains(box.cfg.id)) return;
+    const auto unavailable = [&] {
+        box.folderPath.clear();
+        box.items.clear();
+        box.dirSignature = 0;
+        box.selectedItemIdx = box.hoverItemIdx = -1;
+        if (box.pressedItemIdx >= 0) box.pressedItemIdx = kCancelledItemPress;
+    };
+    // A periodic refresh only reopens the exact configured folder. It must not
+    // allocate a sibling, create/upgrade a marker, or run desktop migration.
+    const auto root = BoxesStorageRootDir();
+    if (box.cfg.id.empty() || box.cfg.title.empty() ||
+        desktop_box_logic::SanitizeBoxFolderName(box.cfg.title) != box.cfg.title ||
+        !basket::detail::Directory(root)) {
+        unavailable();
+        return;
     }
-    SHCreateDirectoryExW(nullptr, box.folderPath.c_str(), nullptr);
-    EnsureBoxMarkerFile(box.folderPath);
-    const uint64_t sig = ComputeDirectorySignature(box.folderPath);
-    if (!forceReloadIcons && sig == box.dirSignature) return;
-    box.dirSignature = sig;
+    const auto path = desktop_file_ops::JoinPathSafe(root, box.cfg.title);
+    const auto key = NormalizePathForCompare(path);
+    if (!box.folderPath.empty()) {
+        if (NormalizePathForCompare(box.folderPath) != key) {
+            unavailable();
+            return;
+        }
+    } else if (std::any_of(m_boxes.begin(), m_boxes.end(), [&](const auto& other) {
+        return other && other.get() != &box &&
+               (other->cfg.id == box.cfg.id || !_wcsicmp(other->cfg.title.c_str(), box.cfg.title.c_str()) ||
+                NormalizePathForCompare(other->folderPath) == key);
+    })) {
+        unavailable();
+        return;
+    }
+    const auto openDirectory = [](const std::wstring& path) {
+        return basket::detail::File(CreateFileW(desktop_file_ops::ToExtendedWin32Path(path).c_str(),
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    };
+    const auto realDirectory = [](HANDLE h, BY_HANDLE_FILE_INFORMATION& info) {
+        return h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info) &&
+               (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+               !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+    // Keep compact metadata in one name buffer: no per-item string or icon work
+    // unless the single complete enumeration reports a changed view.
+    struct Entry {
+        size_t offset, length;
+        uint64_t written;
+        bool directory;
+    };
+    std::vector<Entry> entries;
+    std::wstring names;
+    {
+        const auto parent = openDirectory(root);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!realDirectory(parent.value, info)) {
+            unavailable();
+            return;
+        }
+        const auto folder = openDirectory(path);
+        if (!realDirectory(folder.value, info)) {
+            unavailable();
+            return;
+        }
+        const auto identity = basket::IdentityOf(info);
+        if (box.storageIdentity && *box.storageIdentity != identity) {
+            unavailable();
+            return;
+        }
+        const basket::detail::File marker(CreateFileW(basket::detail::MarkerPath(path).c_str(),
+            GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        const DWORD markerError = marker.value == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        std::wstring owner;
+        if (!basket::detail::ReadOwner(marker.value, owner) || owner != box.cfg.id) {
+            if (!box.storageIdentity && (markerError == ERROR_SHARING_VIOLATION || markerError == ERROR_LOCK_VIOLATION)) {
+                // Remember the observed directory without treating its unreadable marker
+                // as a proof of ownership. A replacement must not win the next retry.
+                box.storageIdentity = identity;
+                box.storageOwnerVerified = false;
+            }
+            unavailable();
+            return;
+        }
+        const bool bound = box.storageOwnerVerified && !box.folderPath.empty();
+        box.storageIdentity = identity;
+        box.storageOwnerVerified = true;
+        entries.reserve(box.items.size());
+        const auto complete = ScanBoxDirectory(path, [&](std::wstring_view leaf, uint64_t written, bool directory) {
+            entries.push_back({names.size(), leaf.size(), written, directory});
+            names.append(leaf);
+        });
+        if (!complete) {
+            unavailable();
+            return;
+        }
+        if (box.folderPath.empty()) box.folderPath = path;
+        if (!forceReloadIcons && bound && *complete == box.dirSignature) return;
+        box.dirSignature = *complete;
+    } // Directory/marker verification and enumeration are complete; release all handles.
+
+    // Shell icon/shortcut providers may be slow or reenter the UI. Neither the scan
+    // nor any of its storage handles can overlap those callbacks.
+    const float boxScale = (box.instDpiScale >= 0.5f) ? box.instDpiScale : m_dpiScale;
+    const int iconPx = std::clamp(static_cast<int>(std::ceil(44.0f * boxScale)), 64, 128);
+
+    struct ItemKey {
+        std::wstring path;
+        uint64_t written;
+        bool directory;
+        bool Matches(const FileItem& item) const {
+            return path == item.fullPath && written == item.writeTimeKey && directory == item.isDirectory;
+        }
+    };
+    const auto oldItem = [&](int idx) -> std::optional<ItemKey> {
+        if (idx < 0 || static_cast<size_t>(idx) >= box.items.size()) return std::nullopt;
+        const auto& item = box.items[idx];
+        return ItemKey{item.fullPath, item.writeTimeKey, item.isDirectory};
+    };
+    const auto selected = oldItem(box.selectedItemIdx);
+    const auto hovered = oldItem(box.hoverItemIdx);
+    const auto pressed = oldItem(box.pressedItemIdx);
 
     std::unordered_map<std::wstring, FileItem> prevByPath;
     for (auto& old : box.items) {
@@ -991,50 +1321,59 @@ void DesktopBoxesWindow::RefreshBoxDirectory(BoxInstance& box, bool forceReloadI
     }
 
     std::vector<FileItem> fresh;
-    WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW((box.folderPath + L"\\*").c_str(), &fd);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        const int iconPx = std::clamp(static_cast<int>(std::ceil(44.0f * m_dpiScale)), 64, 128);
-        do {
-            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-            if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0 || _wcsicmp(fd.cFileName, L"thumbs.db") == 0 ||
-                _wcsicmp(fd.cFileName, kBoxMarkerFile) == 0)
-                continue;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0) continue;
+    fresh.reserve(entries.size());
+    const std::wstring_view allNames(names);
+    for (const auto& entry : entries) {
+        const auto leaf = allNames.substr(entry.offset, entry.length);
+        FileItem item;
+        item.name = leaf;
+        const auto dot = leaf.find_last_of(L'.');
+        if (dot != std::wstring_view::npos) item.extLower = Str::ToLower(std::wstring(leaf.substr(dot)));
+        // 隐藏 .lnk 后缀使展示如同真实桌面图标般清爽
+        if (item.name.size() > 4 && item.extLower == L".lnk") item.name.resize(item.name.size() - 4);
+        item.fullPath = box.folderPath + L"\\";
+        item.fullPath.append(leaf);
+        item.usageKeyLower = Str::ToLower(item.fullPath);
+        item.isDirectory = entry.directory;
+        item.writeTimeKey = entry.written;
 
-            FileItem item;
-            item.name = fd.cFileName;
-            const std::wstring rawLower = Str::ToLower(fd.cFileName);
-            const size_t dotPos = rawLower.find_last_of(L'.');
-            item.extLower = (dotPos != std::wstring::npos) ? rawLower.substr(dotPos) : L"";
-            // 隐藏 .lnk 后缀使展示如同真实桌面图标般清爽
-            if (item.name.size() > 4 && item.extLower == L".lnk") {
-                item.name.resize(item.name.size() - 4);
-            }
-            item.fullPath = box.folderPath + L"\\" + fd.cFileName;
-            item.isDirectory = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            item.writeTimeKey = FileTimeKey(fd.ftLastWriteTime);
-
-            auto itOld = prevByPath.find(Str::ToLower(item.fullPath));
-            if (!forceReloadIcons && itOld != prevByPath.end() &&
-                itOld->second.writeTimeKey == item.writeTimeKey && !itOld->second.icon.Empty()) {
-                item.icon = std::move(itOld->second.icon);
-                item.gpuBmp = std::move(itOld->second.gpuBmp);
-            } else {
-                if (item.isDirectory) {
-                    item.icon = MacAppIcons::TryRenderForTarget(item.fullPath, item.name, iconPx, true);
-                }
-                if (item.icon.Empty()) {
-                    item.icon = IconExtractor::Extract(item.fullPath, iconPx);
+        auto itOld = prevByPath.find(item.usageKeyLower);
+        if (!forceReloadIcons && itOld != prevByPath.end() &&
+            itOld->second.writeTimeKey == item.writeTimeKey && !itOld->second.icon.Empty()) {
+            item.resolvedTargetLower = std::move(itOld->second.resolvedTargetLower);
+            item.icon = std::move(itOld->second.icon);
+            item.gpuBmp = std::move(itOld->second.gpuBmp);
+        } else {
+            if (!item.isDirectory && item.extLower == L".lnk") {
+                const std::wstring resolved = Launcher::ResolveShortcutTarget(item.fullPath);
+                if (!resolved.empty()) {
+                    item.resolvedTargetLower = Str::ToLower(resolved);
                 }
             }
-            fresh.push_back(std::move(item));
-        } while (FindNextFileW(hFind, &fd));
-        FindClose(hFind);
+            if (item.isDirectory) {
+                item.icon = MacAppIcons::TryRenderForTarget(item.fullPath, item.name, iconPx, true);
+            }
+            if (item.icon.Empty()) {
+                item.icon = IconExtractor::Extract(item.fullPath, iconPx);
+            }
+        }
+        fresh.push_back(std::move(item));
     }
 
     box.items = std::move(fresh);
     SortBoxItems(box);
+    box.selectedItemIdx = -1;
+    if (selected) {
+        const auto it = std::find_if(box.items.begin(), box.items.end(),
+                                     [&](const auto& item) { return selected->Matches(item); });
+        if (it != box.items.end()) box.selectedItemIdx = static_cast<int>(it - box.items.begin());
+    }
+    const auto stillAt = [&](int idx, const std::optional<ItemKey>& key) {
+        return key && idx >= 0 && static_cast<size_t>(idx) < box.items.size() && key->Matches(box.items[idx]);
+    };
+    if (!stillAt(box.hoverItemIdx, hovered)) box.hoverItemIdx = -1;
+    if (box.pressedItemIdx >= 0 && !stillAt(box.pressedItemIdx, pressed))
+        box.pressedItemIdx = kCancelledItemPress;
 }
 
 int DesktopBoxesWindow::HitTestHeaderButton(const BoxInstance& box, float localX, float localY) const {
@@ -1074,7 +1413,7 @@ int DesktopBoxesWindow::HitTestFileItem(const BoxInstance& box, float localX, fl
 }
 
 void DesktopBoxesWindow::RedrawBox(BoxInstance& box) {
-    const float s = m_dpiScale;
+    const float s = (box.instDpiScale >= 0.5f) ? box.instDpiScale : m_dpiScale;
     const float wDip = EffectiveWidthDip(box.cfg);
     const float hDip = EffectiveHeightDip(box.cfg);
     const float wPx = box.glass.CardWidthPx();
@@ -1105,14 +1444,16 @@ void DesktopBoxesWindow::RedrawBox(BoxInstance& box) {
 
         winrt::com_ptr<ID2D1SolidColorBrush> textB, textShadowB, subB, sepB, accentB, accentSoftB, hoverB,
             btnHoverB, delHoverB, gripB;
-        const D2D1_COLOR_F fgCol = m_resolvedTheme.tooltipText.ToD2D();
+        IDWriteFactory* factory = m_gfx ? m_gfx->DWriteFactory() : nullptr;
+        const D2D1_COLOR_F fgCol = darkFg ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 0.98f)
+                                          : D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.96f);
         ctx->CreateSolidColorBrush(fgCol, textB.put());
         ctx->CreateSolidColorBrush(
-            darkFg ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.36f)
-                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.38f),
+            darkFg ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.54f)
+                   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f),
             textShadowB.put());
-        D2D1_COLOR_F subCol = fgCol;
-        subCol.a *= 0.68f;
+        const D2D1_COLOR_F subCol = darkFg ? D2D1::ColorF(0.90f, 0.93f, 0.98f, 0.82f)
+                                           : D2D1::ColorF(0.18f, 0.22f, 0.30f, 0.78f);
         ctx->CreateSolidColorBrush(subCol, subB.put());
         ctx->CreateSolidColorBrush(
             darkFg ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f), sepB.put());
@@ -1165,11 +1506,14 @@ void DesktopBoxesWindow::RedrawBox(BoxInstance& box) {
             }
         } else {
             const std::wstring countStr = std::to_wstring(box.items.size());
-            const std::wstring headerTitle = box.cfg.title + L" (" + countStr + L")";
+            const std::wstring headerTitle = m_dissolve.Contains(box.cfg.id)
+                ? L"正在移回桌面…"
+                : (box.folderPath.empty() ? L"请检查收纳目录" : box.cfg.title + L" (" + countStr + L")");
             if (box.titleFmt) {
                 const float rightLimitDip = std::max(96.0f, wDip - 64.0f);
                 D2D1_RECT_F tr = D2D1::RectF(39.0f * s, 6.0f * s, rightLimitDip * s, 35.0f * s);
-                drawCrispText(headerTitle, box.titleFmt.get(), tr, textB.get());
+                desktop_label::Draw(ctx, factory, headerTitle, box.titleFmt.get(), tr, textB.get(), darkFg, s,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP, false);
             }
         }
 
@@ -1276,8 +1620,8 @@ void DesktopBoxesWindow::RedrawBox(BoxInstance& box) {
                     const D2D1_RECT_F nameRc =
                         D2D1::RectF(std::round((cellX + 3.0f) * s), nameTop,
                                     std::round((cellX + cellW - 3.0f) * s), nameBot);
-                    drawCrispText(item.name, box.itemFmt.get(), nameRc, textB.get(),
-                                  D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    desktop_label::Draw(ctx, factory, item.name, box.itemFmt.get(), nameRc, textB.get(), darkFg, s,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, false);
                 }
             }
         }
@@ -1307,61 +1651,154 @@ void DesktopBoxesWindow::RedrawBox(BoxInstance& box) {
     });
 }
 
-size_t DesktopBoxesWindow::MoveFilesIntoBox(BoxInstance& box, const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return 0;
-    SHCreateDirectoryExW(nullptr, box.folderPath.c_str(), nullptr);
-    EnsureBoxMarkerFile(box.folderPath);
-    const std::wstring dstNorm = NormalizePathForCompare(box.folderPath);
-
-    size_t moved = 0;
-    for (const auto& src : paths) {
-        if (src.empty()) continue;
-        if (IsSameOrSubPath(src, box.folderPath)) continue;
-        if (NormalizePathForCompare(Str::ParentDirectory(src)) == dstNorm) continue;
-
-        const std::wstring fileName = std::filesystem::path(src).filename().wstring();
-        if (fileName.empty()) continue;
-
-        const std::wstring uniqueDst =
-            desktop_box_logic::ResolveUniqueDestPath(box.folderPath, fileName, PathExistsAny);
-        if (MovePathSafe(src, uniqueDst)) {
-            ++moved;
-        }
+bool DesktopBoxesWindow::CommitMoveTargets(const BoxInstance* selected) {
+    // A renamed/new destination must remain findable after restart, including
+    // when a previous asynchronous write failed. Never move on a failed save.
+    const auto ready = [this] { return !m_stopping && !m_configurationPending && !m_dissolve.Busy(); };
+    if (!ready() || !m_callbacks.onCommitMoveTargets) return false;
+    std::vector<DesktopBoxConfig> targets;
+    for (const auto& box : m_boxes) {
+        if (box && (!selected || box.get() == selected)) targets.push_back(box->cfg);
     }
-
-    if (moved > 0) {
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, DesktopRootDir().c_str(), nullptr);
-        RefreshBoxDirectory(box, true);
-        RedrawBox(box);
+    if (targets.empty() || !m_callbacks.onCommitMoveTargets(targets) || !ready()) return false;
+    size_t i = 0;
+    for (const auto& box : m_boxes) {
+        if (!box || (selected && box.get() != selected)) continue;
+        if (i >= targets.size() || box->cfg.id != targets[i].id || box->cfg.title != targets[i].title) return false;
+        ++i;
     }
-    return moved;
+    return i == targets.size();
 }
 
-void DesktopBoxesWindow::MoveItemBackToDesktopByPath(BoxInstance& box, const std::wstring& srcPath) {
-    if (srcPath.empty() || !PathExistsAny(srcPath)) return;
-    const std::wstring desk = DesktopRootDir();
-    const std::wstring fileName = std::filesystem::path(srcPath).filename().wstring();
-    if (fileName.empty()) return;
-    const std::wstring dst = desktop_box_logic::ResolveUniqueDestPath(desk, fileName, PathExistsAny);
-    if (MovePathSafe(srcPath, dst)) {
-        RefreshBoxDirectory(box, true);
-        RedrawBox(box);
+bool DesktopBoxesWindow::ImportFilesIntoBox(BoxInstance& box, const std::vector<std::wstring>& paths, bool copy) {
+    if (paths.empty() || box.folderPath.empty() || box.renaming || m_stopping || m_dissolve.Contains(box.cfg.id) ||
+        !box.storageOwnerVerified || !box.storageIdentity) return false;
+    if (!copy && !CommitMoveTargets(&box)) return false;
+
+    // Only a completed synchronous import may be acknowledged to the drag source.
+    // Keep directory walks, large copies, remote paths and long lists off the UI thread.
+    const auto& folder = box.folderPath;
+    bool async = paths.size() > 16 || folder.size() < 3 || folder[1] != L':';
+    ULONGLONG bytes = 0;
+    for (const auto& src : paths) {
+        if (async) break;
+        if (src.size() < 3 || src[1] != L':' || towupper(src[0]) != towupper(folder[0])) {
+            async = true;
+            break;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(desktop_file_ops::ToExtendedWin32Path(src).c_str(), GetFileExInfoStandard, &data))
+            continue;
+        if (copy) bytes += (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        if ((data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE |
+                                     FILE_ATTRIBUTE_REPARSE_POINT)) || bytes > 1024 * 1024) async = true;
+    }
+
+    const auto fileOp = std::make_shared<BoxFileOp>(m_fileOps);
+    const auto notify = [hwnd = box.hwnd, generation = box.dropGeneration, fileOp](size_t failed) {
+        if (!fileOp->Stopping() && hwnd && IsWindow(hwnd))
+            PostMessageW(hwnd, kMsgBoxDropCompleted, failed, static_cast<LPARAM>(generation));
+    };
+    auto runImport = [folder, id = box.cfg.id, storage = *box.storageIdentity, paths, copy, fileOp, notify]() {
+        size_t imported = 0;
+        const auto stopping = [&] { return fileOp->Stopping(); };
+        try {
+            // The pending destination may have been renamed. Only the normal setup path
+            // creates/claims a directory; a stale job must never recreate it.
+            imported = basket::Import(paths, folder, id, storage, copy, stopping);
+            if (imported && !copy && !stopping() && Str::EnvVar(L"MACDOCK_TEST_BOXES") != L"1") {
+                const auto desktop = DesktopRootDir();
+                if (!desktop.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desktop.c_str(), nullptr);
+            }
+        } catch (...) {
+            notify(paths.size());
+            return false;
+        }
+        notify(paths.size() - imported);
+        return imported == paths.size();
+    };
+    if (!async || !box.hwnd) return runImport();
+    using Job = decltype(runImport);
+    auto* job = new Job(std::move(runImport));
+    if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE instance, void* context) {
+            std::unique_ptr<Job> task(static_cast<Job*>(context));
+            CallbackMayRunLong(instance);
+            (*task)();
+        }, job, nullptr)) {
+        delete job;
+        notify(paths.size());
+    }
+    return false; // queued or failed, never ask the source to delete its originals
+}
+
+void DesktopBoxesWindow::MoveItemBackToDesktopByPath(BoxInstance& box, const std::wstring& srcPath,
+                                                      basket::StorageIdentity expectedItem) {
+    if (m_stopping || m_configurationPending || m_dissolve.Contains(box.cfg.id) || srcPath.empty() ||
+        !box.hwnd || box.renaming || !box.storageOwnerVerified || !box.storageIdentity || box.folderPath.empty())
+        return;
+    const auto notify = [hwnd = box.hwnd, generation = box.dropGeneration](WPARAM outcome) {
+        DWORD pid = 0;
+        return GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId() &&
+               PostMessageW(hwnd, kMsgBoxReturnCompleted, outcome, static_cast<LPARAM>(generation));
+    };
+    // Count imports and active OLE drags as well as returns. A busy desktop
+    // must not produce an unbounded queue of pending file operations.
+    if (m_fileOps->load() >= 4) {
+        if (!box.returnBusyNotified) box.returnBusyNotified = notify(2);
+        return;
+    }
+    box.returnBusyNotified = false;
+    const auto op = std::make_shared<BoxFileOp>(m_fileOps);
+    auto run = [op, notify, srcPath, folder = box.folderPath, id = box.cfg.id,
+                storage = *box.storageIdentity, expectedItem] {
+        if (op->Stopping()) return;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool done = false;
+        try {
+            const auto desk = DesktopRootDir();
+            const auto moved = basket::ReturnToDesktop(srcPath, folder, id, storage, expectedItem, desk,
+                                                        [&] { return op->Stopping(); });
+            done = !moved.empty();
+            if (done && !op->Stopping() && Str::EnvVar(L"MACDOCK_TEST_BOXES") != L"1") {
+                const DWORD attr = GetFileAttributesW(desktop_file_ops::ToExtendedWin32Path(moved).c_str());
+                const LONG event = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)
+                                       ? SHCNE_MKDIR : SHCNE_CREATE;
+                SHChangeNotify(event, SHCNF_PATHW, moved.c_str(), nullptr);
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desk.c_str(), nullptr);
+            }
+        } catch (...) {
+            LOG(L"Return item: operation or desktop refresh failed, moved=%d", done ? 1 : 0);
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+        if (!op->Stopping()) notify(done ? 0 : 1);
+    };
+    using Job = decltype(run);
+    auto* job = new Job(std::move(run));
+    if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE instance, void* context) {
+            std::unique_ptr<Job> task(static_cast<Job*>(context));
+            CallbackMayRunLong(instance);
+            (*task)();
+        }, job, nullptr)) {
+        delete job;
+        notify(1);
     }
 }
 
 void DesktopBoxesWindow::MoveItemBackToDesktop(BoxInstance& box, size_t itemIdx) {
     if (itemIdx >= box.items.size()) return;
     const std::wstring src = box.items[itemIdx].fullPath;
-    MoveItemBackToDesktopByPath(box, src);
+    if (const auto item = ItemIdentityAt(src)) MoveItemBackToDesktopByPath(box, src, *item);
 }
 
 void DesktopBoxesWindow::CreateNewBox(DockConfig& config) {
+    if (m_stopping || (Str::EnvVar(L"MACDOCK_TEST_BOXES") == L"1" &&
+        (DesktopRootDir().empty() || BoxesStorageRootDir().empty()))) return;
     const int nextNum = static_cast<int>(config.desktopBoxes.size()) + 1;
     std::wstring title = (nextNum == 3) ? L"图片与素材" : (L"桌面收纳框 " + std::to_wstring(nextNum));
     static const wchar_t* kAccents[] = {L"blue", L"amber", L"emerald", L"purple", L"graphite"};
 
     DesktopBoxConfig nb;
-    nb.id = L"box_" + std::to_wstring(GetTickCount64() & 0xFFFFFFu);
+    nb.id = NewBoxId();
     nb.title = title;
     nb.width = 280.0f;
     nb.height = 236.0f;
@@ -1370,17 +1807,21 @@ void DesktopBoxesWindow::CreateNewBox(DockConfig& config) {
     nb.accent = kAccents[(nextNum - 1) % ARRAYSIZE(kAccents)];
 
     config.desktopBoxesEnabled = true;
+    nb.title = AllocateUniqueBoxFolderName(nb.title, L"");
     config.desktopBoxes.push_back(nb);
-    config.Save();
 
     if (m_enabled) {
         CreateBoxInstance(nb);
     }
 }
 
-size_t DesktopBoxesWindow::AutoOrganizeDesktopFiles(DockConfig& config) {
+size_t DesktopBoxesWindow::AutoOrganizeDesktopFiles(DockConfig& config, size_t& failed) {
+    BoxDispatch dispatch(m_dispatchDepth);
+    failed = 0;
+    if (!CommitMoveTargets()) { ++failed; return 0; }
+    BoxFileOp fileOp(m_fileOps);
     const std::wstring desk = DesktopRootDir();
-    if (desk.empty()) return 0;
+    if (desk.empty()) { ++failed; return 0; }
 
     if (config.desktopBoxes.empty()) {
         config.desktopBoxes = DefaultBoxes(m_monWidthDip);
@@ -1402,7 +1843,7 @@ size_t DesktopBoxesWindow::AutoOrganizeDesktopFiles(DockConfig& config) {
         else if (!workBox) workBox = b.get();
     }
     if (!workBox && !m_boxes.empty()) workBox = m_boxes.front().get();
-    if (!workBox) return 0;
+    if (!workBox) { ++failed; return 0; }
 
     size_t totalMoved = 0;
     WIN32_FIND_DATAW fd{};
@@ -1427,16 +1868,21 @@ size_t DesktopBoxesWindow::AutoOrganizeDesktopFiles(DockConfig& config) {
             if (cat == L"docs" && docsBox) targetBox = docsBox;
             else if (cat == L"media" && mediaBox) targetBox = mediaBox;
 
-            SHCreateDirectoryExW(nullptr, targetBox->folderPath.c_str(), nullptr);
-            EnsureBoxMarkerFile(targetBox->folderPath);
+            // Organizing files is not an ownership-granting operation. Use the same
+            // pinned directory and exact marker as drag/drop; never create a marker here.
             const std::wstring src = desk + L"\\" + fname;
-            const std::wstring dst =
-                desktop_box_logic::ResolveUniqueDestPath(targetBox->folderPath, fname, PathExistsAny);
-            if (MovePathSafe(src, dst)) {
+            if (targetBox->storageOwnerVerified && targetBox->storageIdentity &&
+                basket::Import({src}, targetBox->folderPath, targetBox->cfg.id, *targetBox->storageIdentity,
+                               false, [&] { return fileOp.Stopping(); }) == 1) {
                 ++totalMoved;
+            } else {
+                ++failed;
             }
         } while (FindNextFileW(hFind, &fd));
+        if (GetLastError() != ERROR_NO_MORE_FILES) ++failed;
         FindClose(hFind);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        ++failed;
     }
 
     for (auto& b : m_boxes) {
@@ -1449,102 +1895,141 @@ size_t DesktopBoxesWindow::AutoOrganizeDesktopFiles(DockConfig& config) {
 }
 
 void DesktopBoxesWindow::DissolveBoxToDesktop(const std::wstring& boxId) {
-    const std::wstring desk = DesktopRootDir();
-    for (size_t i = 0; i < m_boxes.size(); ++i) {
-        auto& b = m_boxes[i];
-        if (!b || b->cfg.id != boxId) continue;
-
-        size_t failedCount = 0;
-        if (!b->folderPath.empty() && GetFileAttributesW(b->folderPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            WIN32_FIND_DATAW fd{};
-            HANDLE hFind = FindFirstFileW((b->folderPath + L"\\*").c_str(), &fd);
-            if (hFind != INVALID_HANDLE_VALUE) {
-                do {
-                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-                    const std::wstring srcPath = b->folderPath + L"\\" + fd.cFileName;
-                    if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0 ||
-                        _wcsicmp(fd.cFileName, L"thumbs.db") == 0 ||
-                        _wcsicmp(fd.cFileName, kBoxMarkerFile) == 0) {
-                        continue;
-                    }
-                    const std::wstring dst =
-                        desktop_box_logic::ResolveUniqueDestPath(desk, fd.cFileName, PathExistsAny);
-                    if (!MovePathSafe(srcPath, dst)) {
-                        ++failedCount;
-                        LOG(L"DissolveBoxToDesktop: failed to move %s -> %s", srcPath.c_str(), dst.c_str());
-                    }
-                } while (FindNextFileW(hFind, &fd));
-                FindClose(hFind);
-            }
-            if (failedCount == 0) {
-                const std::wstring ini = b->folderPath + L"\\desktop.ini";
-                const std::wstring thumbs = b->folderPath + L"\\thumbs.db";
-                if (PathExistsAny(ini)) {
-                    SetFileAttributesW(ini.c_str(), FILE_ATTRIBUTE_NORMAL);
-                    DeleteFileW(ini.c_str());
-                }
-                if (PathExistsAny(thumbs)) {
-                    SetFileAttributesW(thumbs.c_str(), FILE_ATTRIBUTE_NORMAL);
-                    DeleteFileW(thumbs.c_str());
-                }
-                RemoveBoxMarkerFile(b->folderPath);
-                RemoveDirectoryW(b->folderPath.c_str());
-            }
-        }
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desk.c_str(), nullptr);
-
-        // BUG-P0-09 铁律：若有文件/文件夹未能移回桌面（如跨卷失败或文件被占用），严禁删除收纳盒配置与窗口！
-        if (failedCount > 0) {
-            const HWND ownerHwnd = b->hwnd;
-            const std::wstring msg = L"有 " + std::to_wstring(failedCount) +
-                                     L" 个文件或文件夹正被占用或无法移回桌面，已中止解散此收纳筐以确保零文件丢失。\n"
-                                     L"请关闭占用程序后再试，或右键打开收纳筐目录手动处理。";
-            MessageBoxW(ownerHwnd, msg.c_str(), L"MacDock 桌面收纳筐", MB_OK | MB_ICONWARNING);
-            if (BoxInstance* live = FindBoxById(boxId)) {
-                RefreshBoxDirectory(*live, true);
-                RedrawBox(*live);
-            }
-            return;
-        }
-
-        if (b->dropTarget) {
-            if (b->hwnd) RevokeDragDrop(b->hwnd);
-            b->dropTarget->Release();
-            b->dropTarget = nullptr;
-        }
-        if (b->hwnd) {
-            KillTimer(b->hwnd, kTimerBoxSync);
-            DestroyWindow(b->hwnd);
-            b->hwnd = nullptr;
-        }
-        m_boxes.erase(m_boxes.begin() + static_cast<ptrdiff_t>(i));
-        PersistAllBoxes();
-        if (m_boxes.empty() && m_callbacks.onAllBoxesDeleted) {
-            m_enabled = false;
-            m_callbacks.onAllBoxesDeleted();
-        }
-        return;
-    }
+    if (const auto* box = FindBoxById(boxId)) StartDissolve({{box->cfg.id, box->cfg.title}});
 }
 
 void DesktopBoxesWindow::DissolveAllBoxesToDesktop() {
-    std::vector<std::wstring> allIds;
-    allIds.reserve(m_boxes.size());
-    for (const auto& b : m_boxes) {
-        if (b) allIds.push_back(b->cfg.id);
+    std::vector<basket::Request> targets;
+    for (const auto& box : m_boxes) if (box) targets.push_back({box->cfg.id, box->cfg.title});
+    StartDissolve(std::move(targets));
+}
+
+void DesktopBoxesWindow::DissolveAllBoxesToDesktop(const DockConfig& config) {
+    // Settings can dissolve while the module is disabled. Never temporarily create
+    // real windows or copy the whole live config to a background thread.
+    std::vector<basket::Request> targets;
+    for (const auto& box : config.desktopBoxes)
+        targets.push_back({box.id, box.title, std::nullopt, !box.pendingStorageRename.empty()});
+    StartDissolve(std::move(targets));
+}
+
+LRESULT CALLBACK DesktopBoxesWindow::DissolveWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
-    if (allIds.empty()) {
-        m_enabled = false;
-        if (m_callbacks.onAllBoxesDeleted) m_callbacks.onAllBoxesDeleted();
+    if (msg == WM_TIMER && wp == kTimerDissolve) {
+        auto* self = reinterpret_cast<DesktopBoxesWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && !self->m_dispatchDepth && !self->m_stopping) self->FinishDissolve();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void DesktopBoxesWindow::StartDissolve(std::vector<basket::Request> targets) {
+    if (m_stopping || m_dissolve.Busy() || targets.empty() || !m_callbacks.onBoxesDissolved) return;
+    BoxDispatch dispatch(m_dispatchDepth);
+    const auto count = targets.size();
+    const bool editing = std::any_of(targets.begin(), targets.end(), [&](const auto& request) {
+        if (std::count_if(m_boxes.begin(), m_boxes.end(), [&](const auto& item) {
+                return item && item->cfg.id == request.id;
+            }) > 1) return true; // ambiguous legacy ID: never act on the wrong window
+        const auto* box = FindBoxById(request.id);
+        return box && (box->renaming || box->resizing || box->draggingMove || box->draggingItem ||
+                       box->pressedItemIdx >= 0 || box->cfg.title != request.title);
+    });
+    if (editing || m_fileOps->load()) {
+        m_callbacks.onBoxesDissolved({}, count);
         return;
     }
-    for (const auto& id : allIds) {
-        DissolveBoxToDesktop(id);
+    for (auto& target : targets) {
+        if (const auto* box = FindBoxById(target.id)) {
+            if (box->storageOwnerVerified) target.expectedStorage = box->storageIdentity;
+            target.requireBoundMarker = true;
+        }
+    }
+    if (!m_dissolveWindow) {
+        WNDCLASSW wc{};
+        wc.hInstance = m_hInst;
+        wc.lpfnWndProc = &DesktopBoxesWindow::DissolveWndProc;
+        wc.lpszClassName = kDissolveClass;
+        RegisterClassW(&wc);
+        m_dissolveWindow = CreateWindowExW(0, kDissolveClass, L"", 0, 0, 0, 0, 0,
+                                           HWND_MESSAGE, nullptr, m_hInst, this);
+    }
+    if (!m_dissolveWindow || !SetTimer(m_dissolveWindow, kTimerDissolve, 100, nullptr)) {
+        m_callbacks.onBoxesDissolved({}, count);
+        return;
+    }
+
+    const auto resolve = [] { return basket::Roots{BoxesStorageRootDir(), DesktopRootDir()}; };
+    const auto notify = [](const std::wstring& desktop) {
+        if (Str::EnvVar(L"MACDOCK_TEST_BOXES") != L"1")
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desktop.c_str(), nullptr);
+    };
+    if (!m_dissolve.Start(std::move(targets), resolve, notify)) {
+        KillTimer(m_dissolveWindow, kTimerDissolve);
+        m_callbacks.onBoxesDissolved({}, count);
+        return;
+    }
+    std::vector<std::wstring> redraw;
+    for (const auto& box : m_boxes) if (box && m_dissolve.Contains(box->cfg.id)) redraw.push_back(box->cfg.id);
+    for (const auto& id : redraw) if (auto* box = FindBoxById(id)) RedrawBox(*box);
+}
+
+void DesktopBoxesWindow::FinishDissolve() {
+    const auto batch = m_dissolve.Take();
+    if (!batch) return;
+    BoxDispatch dispatch(m_dispatchDepth);
+    KillTimer(m_dissolveWindow, kTimerDissolve);
+    std::vector<basket::Request> removed;
+    std::vector<std::unique_ptr<BoxInstance>> retired;
+    std::vector<std::wstring> failed;
+    for (size_t i = 0; i < batch->targets.size(); ++i) {
+        const auto& request = batch->targets[i];
+        const auto& result = batch->results[i];
+        if (!result.removed) {
+            failed.push_back(request.id);
+            LOG(L"Dissolve: retained box index=%zu moved=%zu failed=%zu err=%lu",
+                i, result.moved, result.failed, result.error);
+            continue;
+        }
+        removed.push_back(request);
+        const auto it = std::find_if(m_boxes.begin(), m_boxes.end(), [&](const auto& box) {
+            return box && box->cfg.id == request.id && box->cfg.title == request.title;
+        });
+        if (it == m_boxes.end()) continue;
+        retired.push_back(std::move(*it));
+        m_boxes.erase(it);
+    }
+    if (m_boxes.empty() && failed.empty()) m_enabled = false;
+
+    // Never retain a reference/iterator into m_boxes over any reentrant call. The callback
+    // merges successful identities into the *current* config and queues one asynchronous save.
+    // A nested timer must not recreate a directory between config publication and destruction.
+    for (auto& box : retired) DetachBox(*box);
+    m_callbacks.onBoxesDissolved(removed, m_stopping ? 0 : failed.size());
+    for (auto& box : retired) DestroyBox(*box);
+    if (!m_stopping) {
+        // Leave enumeration and icon refresh to the existing change-detecting timer.
+        for (const auto& id : failed) if (auto* box = FindBoxById(id)) RedrawBox(*box);
+    }
+}
+
+void DesktopBoxesWindow::ShutdownDissolve() {
+    if (std::exchange(m_stopping, true)) return;
+    m_fileOps.reset(); // Stop detached imports between files; do not pump a blocking join on UI.
+    if (!m_dispatchDepth && m_dissolve.Ready()) FinishDissolve();
+    m_dissolve.Cancel();
+    if (m_dissolveWindow) {
+        KillTimer(m_dissolveWindow, kTimerDissolve);
+        SetWindowLongPtrW(m_dissolveWindow, GWLP_USERDATA, 0);
+        DestroyWindow(std::exchange(m_dissolveWindow, nullptr));
     }
 }
 
 void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int screenX, int screenY) {
-    if (!m_contextMenu) return;
+    if (!m_contextMenu || m_stopping || m_dissolve.Contains(box.cfg.id)) return;
 
     std::vector<ContextMenuItem> menu;
     if (itemIdx >= 0 && static_cast<size_t>(itemIdx) < box.items.size()) {
@@ -1567,9 +2052,10 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
             {kCmdBoxAutoOrganize, L"✦ 一键归类桌面散落文件", true, false, false, false},
             {kCmdBoxNewBox, L"➕ 新建桌面文件收纳筐", true, false, false, false},
             ContextMenuItem::Separator(),
-            {kCmdBoxSortName, L"⇅ 排序：按名称 (A → Z)", true, box.sortMode == 0, false, false},
-            {kCmdBoxSortTime, L"⇅ 排序：按修改时间 (最新优先)", true, box.sortMode == 1, false, false},
-            {kCmdBoxSortType, L"⇅ 排序：按文件类型归类", true, box.sortMode == 2, false, false},
+            {kCmdBoxSortSmart, L"✦ 排序：智能排序（常用软件优先）", true, box.sortMode == 0, false, false},
+            {kCmdBoxSortName, L"⇅ 排序：按名称（自然序）", true, box.sortMode == 1, false, false},
+            {kCmdBoxSortTime, L"⇅ 排序：按修改时间（最新优先）", true, box.sortMode == 2, false, false},
+            {kCmdBoxSortType, L"⇅ 排序：按文件类型归类", true, box.sortMode == 3, false, false},
             ContextMenuItem::Separator(),
             {kCmdBoxAccentBlue, L"配色：Sequoia 海湾蓝", true, box.cfg.accent == L"blue", false, false},
             {kCmdBoxAccentAmber, L"配色：Sonoma 琥珀金", true, box.cfg.accent == L"amber", false, false},
@@ -1590,16 +2076,41 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
     const std::wstring boxId = box.cfg.id;
     const std::wstring itemPath =
         (itemIdx >= 0 && static_cast<size_t>(itemIdx) < box.items.size()) ? box.items[itemIdx].fullPath : L"";
+    const auto itemIdentity = ItemIdentityAt(itemPath);
+    const auto generation = box.dropGeneration;
+    const auto menuTitle = box.cfg.title;
+    const auto menuStorage = box.storageIdentity;
     const Theme menuTheme = box.effectiveDark ? Theme::Dark(true) : Theme::Light(true);
-    m_contextMenu->Show(screenX, screenY, menu, menuTheme, m_dpiScale,
-                        [this, boxId, itemPath](int cmd) {
+    const float menuDpi = (box.instDpiScale >= 0.5f) ? box.instDpiScale : m_dpiScale;
+    m_contextMenu->Show(screenX, screenY, menu, menuTheme, menuDpi,
+                        [this, boxId, itemPath, itemIdentity, generation, menuTitle, menuStorage](int cmd) {
+                            BoxDispatch dispatch(m_dispatchDepth);
                             BoxInstance* boxPtr = FindBoxById(boxId);
-                            if (!boxPtr) return;
+                            if (!boxPtr || m_stopping || m_configurationPending || m_dissolve.Contains(boxId) ||
+                                boxPtr->dropGeneration != generation || boxPtr->cfg.title != menuTitle ||
+                                boxPtr->storageIdentity != menuStorage) return;
+                            if (cmd >= kCmdItemOpen && cmd <= kCmdItemTrash) {
+                                if (boxPtr->folderPath.empty() || !itemIdentity ||
+                                    std::none_of(boxPtr->items.begin(), boxPtr->items.end(),
+                                                 [&](const auto& item) { return item.fullPath == itemPath; }) ||
+                                    ItemIdentityAt(itemPath) != itemIdentity) return;
+                            }
 
                             switch (cmd) {
                                 case kCmdItemOpen:
                                     if (!itemPath.empty() && PathExistsAny(itemPath)) {
-                                        Launcher::Launch(itemPath);
+                                        for (size_t idx = 0; idx < boxPtr->items.size(); ++idx) {
+                                            if (_wcsicmp(boxPtr->items[idx].fullPath.c_str(), itemPath.c_str()) == 0) {
+                                                RecordItemLaunch(*boxPtr, idx);
+                                                break;
+                                            }
+                                        }
+                                        if (!m_stopping && !m_configurationPending && !m_dissolve.Contains(boxId) &&
+                                            FindBoxById(boxId) == boxPtr && boxPtr->dropGeneration == generation &&
+                                            boxPtr->storageIdentity == menuStorage && boxPtr->cfg.title == menuTitle &&
+                                            ItemIdentityAt(itemPath) == itemIdentity) {
+                                            Launcher::Launch(itemPath);
+                                        }
                                     }
                                     break;
                                 case kCmdItemReveal:
@@ -1609,13 +2120,12 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                     break;
                                 case kCmdItemMoveDesktop:
                                     if (!itemPath.empty()) {
-                                        MoveItemBackToDesktopByPath(*boxPtr, itemPath);
-                                        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, DesktopRootDir().c_str(),
-                                                       nullptr);
+                                        MoveItemBackToDesktopByPath(*boxPtr, itemPath, *itemIdentity);
                                     }
                                     break;
                                 case kCmdItemTrash:
                                     if (!itemPath.empty() && PathExistsAny(itemPath)) {
+                                        BoxFileOp fileOp(m_fileOps);
                                         const HWND ownerHwnd = boxPtr->hwnd;
                                         Launcher::MoveFilesToRecycleBin({itemPath}, ownerHwnd);
                                         // BUG-P0-13：SHFileOperationW 模态返回后必须重新按 boxId 校验存活，绝不解引用旧指针！
@@ -1626,9 +2136,10 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                     }
                                     break;
                                 case kCmdBoxOpenFolder:
-                                    Launcher::Launch(boxPtr->folderPath);
+                                    if (!boxPtr->folderPath.empty()) Launcher::Launch(boxPtr->folderPath);
                                     break;
                                 case kCmdBoxAddFiles: {
+                                    if (!boxPtr->storageOwnerVerified || !menuStorage || boxPtr->renaming) return;
                                     std::vector<wchar_t> buf(16384, L'\0');
                                     OPENFILENAMEW ofn{};
                                     ofn.lStructSize = sizeof(ofn);
@@ -1649,13 +2160,17 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                         } else {
                                             while (*p != L'\0') {
                                                 std::wstring leaf = p;
-                                                sel.push_back(first + L"\\" + leaf);
+                                                // 驱动器根目录（如 C:\）使用 JoinPathSafe 避免拼出 C:\\file 双反斜杠
+                                                sel.push_back(desktop_file_ops::JoinPathSafe(first, leaf));
                                                 p += leaf.size() + 1;
                                             }
                                         }
                                         // BUG-P0-13：GetOpenFileNameW 模态返回后必须重新按 boxId 查找存活实例！
-                                        if (BoxInstance* live = FindBoxById(boxId)) {
-                                            MoveFilesIntoBox(*live, sel);
+                                        if (BoxInstance* live = FindBoxById(boxId);
+                                            live && live->dropGeneration == generation && live->cfg.title == menuTitle &&
+                                            live->storageOwnerVerified && live->storageIdentity == menuStorage && !live->renaming &&
+                                            !m_stopping && !m_configurationPending && !m_dissolve.Contains(boxId)) {
+                                            ImportFilesIntoBox(*live, sel, false);
                                         }
                                     }
                                     break;
@@ -1665,14 +2180,19 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                     for (const auto& b : m_boxes) {
                                         if (b) dummy.desktopBoxes.push_back(b->cfg);
                                     }
-                                    AutoOrganizeDesktopFiles(dummy);
+                                    size_t failed = 0;
+                                    AutoOrganizeDesktopFiles(dummy, failed);
+                                    if (failed) {
+                                        MessageBoxW(nullptr, L"部分项目未能归类，请检查桌面和收纳筐中的文件。",
+                                                    L"MacDock 桌面收纳筐", MB_OK | MB_ICONWARNING);
+                                    }
                                     break;
                                 }
                                 case kCmdBoxNewBox: {
                                     const int nextNum = static_cast<int>(m_boxes.size()) + 1;
                                     static const wchar_t* kAccs[] = {L"blue", L"amber", L"emerald", L"purple", L"graphite"};
                                     DesktopBoxConfig nb;
-                                    nb.id = L"box_" + std::to_wstring(GetTickCount64() & 0xFFFFFFu);
+                                    nb.id = NewBoxId();
                                     nb.title = L"桌面收纳筐 " + std::to_wstring(nextNum);
                                     nb.width = 280.0f;
                                     nb.height = 236.0f;
@@ -1680,7 +2200,7 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                     nb.y = 64.0f + static_cast<float>((nextNum - 1) / 3) * 256.0f;
                                     nb.accent = kAccs[(nextNum - 1) % ARRAYSIZE(kAccs)];
                                     CreateBoxInstance(nb);
-                                    PersistAllBoxes();
+                                    PersistAllBoxes(nb.id);
                                     break;
                                 }
                                 case kCmdBoxRename:
@@ -1689,12 +2209,15 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                 case kCmdBoxToggleCollapse:
                                     ToggleBoxCollapsed(*boxPtr);
                                     break;
+                                case kCmdBoxSortSmart:
                                 case kCmdBoxSortName:
                                 case kCmdBoxSortTime:
                                 case kCmdBoxSortType:
-                                    boxPtr->sortMode = cmd - kCmdBoxSortName;
-                                    SortBoxItems(*boxPtr);
+                                    boxPtr->sortMode = cmd - kCmdBoxSortSmart;
+                                    boxPtr->cfg.sortMode = boxPtr->sortMode;
+                                    ResortVisibleItems(*boxPtr);
                                     RedrawBox(*boxPtr);
+                                    PersistAllBoxes();
                                     break;
                                 case kCmdBoxAccentBlue:
                                 case kCmdBoxAccentAmber:
@@ -1711,16 +2234,9 @@ void DesktopBoxesWindow::ShowBoxContextMenu(BoxInstance& box, int itemIdx, int s
                                 case kCmdBoxDissolve:
                                     DissolveBoxToDesktop(boxId);
                                     break;
-                                case kCmdBoxDissolveAll: {
-                                    std::vector<std::wstring> allIds;
-                                    for (const auto& b : m_boxes) {
-                                        if (b) allIds.push_back(b->cfg.id);
-                                    }
-                                    for (const auto& id : allIds) {
-                                        DissolveBoxToDesktop(id);
-                                    }
+                                case kCmdBoxDissolveAll:
+                                    DissolveAllBoxesToDesktop();
                                     break;
-                                }
                                 case kCmdBoxSettings:
                                     if (m_callbacks.onOpenBoxSettings) m_callbacks.onOpenBoxSettings();
                                     break;
@@ -1737,16 +2253,70 @@ LRESULT CALLBACK DesktopBoxesWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
     } else {
         self = reinterpret_cast<BoxInstance*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-    return (self && self->owner) ? self->owner->HandleMessage(hwnd, *self, msg, wParam, lParam)
-                                 : DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        g_renameHadForeground.erase(hwnd);
+        if (self) self->hwnd = nullptr;
+    }
+    if (!self || !self->owner) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    BoxDispatch dispatch(self->owner->m_dispatchDepth);
+    return self->owner->HandleMessage(hwnd, *self, msg, wParam, lParam);
 }
 
 LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg, WPARAM wParam, LPARAM lParam) {
-    const float padDip = box.glass.ShadowPadPx() / m_dpiScale;
+    if (m_stopping) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (m_dissolve.Contains(box.cfg.id) && (msg == WM_TIMER || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+        (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == kMsgBoxDropCompleted ||
+        msg == kMsgBoxReturnCompleted)) return 0;
+    const float instScale = (box.instDpiScale >= 0.5f) ? box.instDpiScale : m_dpiScale;
+    const float padDip = box.glass.ShadowPadPx() / instScale;
     switch (msg) {
+        case WM_DPICHANGED: {
+            box.itemClick.reset();
+            ++box.itemEpoch;
+            const float newScale = static_cast<float>(HIWORD(wParam)) / 96.0f;
+            if (newScale >= 0.5f && std::fabs(newScale - box.instDpiScale) > 0.01f) {
+                box.instDpiScale = newScale;
+                box.instMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                box.cfg.monitorId = QueryMonitorDeviceIdForBox(box.instMonitor);
+                if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                    const int padPx = static_cast<int>(std::lround(kShadowPadDip * newScale));
+                    box.cfg.x = static_cast<float>(suggested->left + padPx - m_monLeftPx) / newScale;
+                    box.cfg.y = static_cast<float>(suggested->top + padPx - m_monTopPx) / newScale;
+                }
+                RebuildBoxFonts(box);
+                ApplyBoxWindowGeometry(box, true);
+            }
+            return 0;
+        }
+        case kMsgBoxReturnCompleted:
+            if (static_cast<UINT_PTR>(lParam) != box.dropGeneration) return 0;
+            if (wParam != 2) {
+                RefreshBoxDirectory(box, true);
+                RedrawBox(box);
+            }
+            if (wParam && box.returnNotice.expired()) {
+                // Modal dispatch may retire/rebind the box. No reference is used after the call.
+                const auto notice = std::make_shared<int>(0);
+                box.returnNotice = notice;
+                MessageBoxW(hwnd, wParam == 2 ? L"正在处理其他文件，请稍后再试。"
+                                              : L"未能完整移回桌面。请核对收纳筐和桌面文件后再试。",
+                            L"MacDock 桌面收纳筐", MB_OK | MB_ICONWARNING);
+            }
+            return 0;
+        case kMsgBoxDropCompleted:
+            if (static_cast<UINT_PTR>(lParam) != box.dropGeneration) return 0;
+            RefreshBoxDirectory(box, true);
+            RedrawBox(box);
+            if (wParam) {
+                MessageBoxW(hwnd, L"部分项目未能完整导入。请检查原目录和收纳筐，确认文件位置后再重试。",
+                            L"MacDock 桌面收纳筐", MB_OK | MB_ICONWARNING);
+            }
+            return 0;
         case kMsgBoxRenameFailed:
             MessageBoxW(hwnd,
-                        L"部分文件或文件夹正在被占用，未能完成收纳筐目录迁移，已完整回滚并保留原目录确保零数据丢失。",
+                        wParam ? L"目录已改名，但配置尚未保存，原位置也已被占用。请保留两处目录并检查存储空间和写入权限。"
+                               : L"收纳筐未改名。请检查文件占用、目录归属和配置写入权限，稍后重试。",
                         L"MacDock 桌面收纳筐", MB_OK | MB_ICONWARNING);
             return 0;
 
@@ -1764,6 +2334,8 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             return box.renaming ? MA_ACTIVATE : MA_NOACTIVATE;
 
         case WM_KILLFOCUS:
+            box.itemClick.reset();
+            if (box.pressedItemIdx >= 0) ++box.itemEpoch;
             return 0;
 
         case WM_ACTIVATE:
@@ -1782,7 +2354,16 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             }
             return 0;
 
+        case WM_CANCELMODE:
+            ++box.itemEpoch;
+            box.itemPress.reset();
+            box.itemClick.reset();
+            if (box.pressedItemIdx >= 0) box.pressedItemIdx = kCancelledItemPress;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
         case WM_CAPTURECHANGED:
+            if (box.pressedItemIdx >= 0) ++box.itemEpoch;
+            box.itemPress.reset();
             box.selectingRename = false;
             box.draggingMove = false;
             box.movedDuringDrag = false;
@@ -1797,9 +2378,9 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             return 0;
 
         case WM_WINDOWPOSCHANGING: {
-            // UX-02：抗 Win+D 精确锚定在桌面层正上方、所有普通应用窗口下方（重命名焦点态除外）
+            // Item 2 & Item 19：仅在涉及 Z-Order 变更时精确钳制在桌面层正上方、所有普通应用窗口下方（重命名焦点态除外）
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (wp && !box.renaming) {
+            if (wp && !box.renaming && (wp->flags & SWP_NOZORDER) == 0) {
                 wp->hwndInsertAfter = desktop_zorder::ComputeDesktopAnchorInsertAfter(hwnd);
             }
             return 0;
@@ -1820,12 +2401,15 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             }
             return 0;
 
+        case WM_IME_SETCONTEXT:
+            return DefWindowProcW(hwnd,msg,wParam,query_ime::InlineContext(lParam));
+
         case WM_IME_STARTCOMPOSITION:
             if (box.renaming) {
                 if (HIMC himc = ImmGetContext(hwnd)) {
                     const float padPx = box.glass.ShadowPadPx();
-                    const LONG cx = static_cast<LONG>(std::lround(padPx + 44.0f * m_dpiScale + box.renameCaretRes.caretRelX));
-                    const LONG cy = static_cast<LONG>(std::lround(padPx + 34.0f * m_dpiScale));
+                    const LONG cx = static_cast<LONG>(std::lround(padPx + 44.0f * instScale + box.renameCaretRes.caretRelX));
+                    const LONG cy = static_cast<LONG>(std::lround(padPx + 34.0f * instScale));
                     COMPOSITIONFORM cf{};
                     cf.dwStyle = CFS_POINT;
                     cf.ptCurrentPos = {cx, cy};
@@ -1838,6 +2422,7 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                     ImmReleaseContext(hwnd, himc);
                 }
             }
+            if (box.renaming) return 0;
             break;
 
         case WM_IME_COMPOSITION:
@@ -1889,21 +2474,9 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                     RedrawBox(box);
                 } else if (ctrl && (wParam == 'C' || wParam == 'X') && box.renameEdit.HasSelection()) {
                     const std::wstring sel = text_edit::GetSelectedText(box.renameDraft, box.renameEdit);
-                    if (!sel.empty() && OpenClipboard(hwnd)) {
-                        EmptyClipboard();
-                        const size_t bytes = (sel.size() + 1) * sizeof(wchar_t);
-                        if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                            if (void* ptr = GlobalLock(hMem)) {
-                                std::memcpy(ptr, sel.c_str(), bytes);
-                                GlobalUnlock(hMem);
-                                if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-                                    GlobalFree(hMem);
-                                }
-                            } else {
-                                GlobalFree(hMem);
-                            }
-                        }
-                        CloseClipboard();
+                    if (sel.empty() || !clipboard_io::WriteText(hwnd, sel)) {
+                        MessageBeep(MB_ICONWARNING);
+                        return 0;
                     }
                     if (wParam == 'X' && text_edit::DeleteSelection(box.renameDraft, box.renameEdit)) {
                         resetBoxCaret();
@@ -1936,19 +2509,8 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                         RedrawBox(box);
                     }
                 } else if (wParam == 'V' && ctrl) {
-                    if (OpenClipboard(hwnd)) {
-                        std::wstring piece;
-                        if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                            if (const auto* wtxt = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                                for (size_t i = 0; wtxt[i] && piece.size() < 28; ++i) {
-                                    if (wtxt[i] >= 32 && wtxt[i] != L'\r' && wtxt[i] != L'\n') {
-                                        piece.push_back(wtxt[i]);
-                                    }
-                                }
-                                GlobalUnlock(hData);
-                            }
-                        }
-                        CloseClipboard();
+                    {
+                        const auto piece = clipboard_io::ReadText(hwnd, 28);
                         if (!piece.empty() && text_edit::InsertText(box.renameDraft, box.renameEdit, piece, 28)) {
                             resetBoxCaret();
                             RedrawBox(box);
@@ -1964,7 +2526,7 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                 const wchar_t ch = static_cast<wchar_t>(wParam);
                 if (ch >= 32 && ch != 127) {
                     box.renameImeComp.clear();
-                    if (text_edit::InsertText(box.renameDraft, box.renameEdit, std::wstring(1, ch), 28)) {
+                    if (text_edit::InsertChar(box.renameDraft, box.renameEdit, ch, 28)) {
                         box.renameCaretOn = true;
                         SetTimer(hwnd, kTimerBoxCaret, 520, nullptr);
                         RedrawBox(box);
@@ -1975,6 +2537,7 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             break;
 
         case WM_MOUSEWHEEL: {
+            box.itemClick.reset();
             if (!box.cfg.collapsed && box.maxScrollDip > 0.5f) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 box.scrollDip =
@@ -1985,18 +2548,19 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
         }
 
         case WM_MOUSEMOVE: {
+            if (box.pressedItemIdx == kCancelledItemPress) return 0;
             if (box.selectingRename && box.renaming) {
-                const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-                const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+                const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+                const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
                 const float effW = EffectiveWidthDip(box.cfg);
                 const float rightLimitDip = std::max(96.0f, effW - 64.0f);
                 IDWriteTextFormat* editFmt = box.titleEditFmt ? box.titleEditFmt.get() : box.titleFmt.get();
                 if (m_gfx && m_gfx->DWriteFactory() && editFmt) {
-                    const float relX = std::max(0.0f, (localX - 44.0f) * m_dpiScale + box.renameEdit.scrollX);
-                    const float relY = std::max(0.0f, (localY - 7.5f) * m_dpiScale);
-                    const float layW = std::max(32.0f, (rightLimitDip - 48.0f) * m_dpiScale);
+                    const float relX = std::max(0.0f, (localX - 44.0f) * instScale + box.renameEdit.scrollX);
+                    const float relY = std::max(0.0f, (localY - 7.5f) * instScale);
+                    const float layW = std::max(32.0f, (rightLimitDip - 48.0f) * instScale);
                     const size_t hitPos = text_edit::HitTestCaretIndex(
-                        m_gfx->DWriteFactory(), editFmt, box.renameDraft, layW, 25.0f * m_dpiScale, relX, relY, false);
+                        m_gfx->DWriteFactory(), editFmt, box.renameDraft, layW, 25.0f * instScale, relX, relY, false);
                     if (box.renameEdit.caret != hitPos) {
                         box.renameEdit.caret = hitPos;
                         box.renameCaretOn = true;
@@ -2010,16 +2574,26 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             if (box.resizing) {
                 POINT pt{};
                 GetCursorPos(&pt);
-                const float dxDip = static_cast<float>(pt.x - box.dragStartScreen.x) / m_dpiScale;
-                const float dyDip = static_cast<float>(pt.y - box.dragStartScreen.y) / m_dpiScale;
+                const float dxDip = static_cast<float>(pt.x - box.dragStartScreen.x) / instScale;
+                const float dyDip = static_cast<float>(pt.y - box.dragStartScreen.y) / instScale;
                 auto nextRc = desktop_box_logic::ApplyBoxResizeDelta(
                     box.resizeStartDip, dxDip, dyDip, box.resizeEdge);
-                const float safeMonW = std::max(320.0f, m_monWidthDip);
-                const float safeMonH = std::max(240.0f, m_monHeightDip);
-                nextRc.w = std::min(nextRc.w, std::max(200.0f, safeMonW - 12.0f));
-                nextRc.h = std::min(nextRc.h, std::max(140.0f, safeMonH - 40.0f));
-                nextRc.x = mathx::Clamp(nextRc.x, 6.0f, std::max(6.0f, safeMonW - nextRc.w - 6.0f));
-                nextRc.y = mathx::Clamp(nextRc.y, 28.0f, std::max(28.0f, safeMonH - nextRc.h - 12.0f));
+                // 模块6 #1：按收纳盒自身所在屏幕 rcWork + instScale 钳制，彻底根治负坐标/右侧副屏拉伸 1px 弹回主屏！
+                MONITORINFO rmi{sizeof(rmi)};
+                HMONITOR curMon = box.instMonitor ? box.instMonitor : m_monitor;
+                if (!GetMonitorInfoW(curMon, &rmi)) {
+                    GetMonitorInfoW(m_monitor, &rmi);
+                }
+                const float wkL = static_cast<float>(rmi.rcWork.left - m_monLeftPx) / instScale;
+                const float wkT = static_cast<float>(rmi.rcWork.top - m_monTopPx) / instScale;
+                const float wkR = static_cast<float>(rmi.rcWork.right - m_monLeftPx) / instScale;
+                const float wkB = static_cast<float>(rmi.rcWork.bottom - m_monTopPx) / instScale;
+                const float monWDip = std::max(320.0f, wkR - wkL);
+                const float monHDip = std::max(240.0f, wkB - wkT);
+                nextRc.w = std::min(nextRc.w, std::max(200.0f, monWDip - 12.0f));
+                nextRc.h = std::min(nextRc.h, std::max(140.0f, monHDip - 16.0f));
+                nextRc.x = mathx::Clamp(nextRc.x, wkL + 6.0f, std::max(wkL + 6.0f, wkR - nextRc.w - 6.0f));
+                nextRc.y = mathx::Clamp(nextRc.y, wkT + 8.0f, std::max(wkT + 8.0f, wkB - nextRc.h - 8.0f));
                 if (std::fabs(nextRc.w - box.cfg.width) > 0.5f ||
                     std::fabs(nextRc.h - box.cfg.height) > 0.5f ||
                     std::fabs(nextRc.x - box.cfg.x) > 0.5f ||
@@ -2036,47 +2610,41 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
 
             if (box.pressedItemIdx >= 0) {
                 POINT pt{};
-                GetCursorPos(&pt);
+                if (!(wParam & MK_LBUTTON) || GetCapture() != hwnd || !GetCursorPos(&pt)) {
+                    box.itemPress.reset();
+                    box.pressedItemIdx = kCancelledItemPress;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    return 0;
+                }
                 if (!box.draggingItem &&
                     (std::abs(pt.x - box.dragStartScreen.x) >= 7 ||
                      std::abs(pt.y - box.dragStartScreen.y) >= 7)) {
                     const int dragIdx = box.pressedItemIdx;
+                    const auto bound = std::exchange(box.itemPress, std::nullopt);
                     box.pressedItemIdx = -1;
                     box.draggingItem = false;
-                    if (GetCapture() == hwnd) ReleaseCapture();
-                    if (dragIdx >= 0 && static_cast<size_t>(dragIdx) < box.items.size()) {
-                        const std::wstring dragPath = box.items[dragIdx].fullPath;
+                    if (ReleaseCapture() && bound && MatchesItem(box, *bound, dragIdx)) {
+                        BoxFileOp fileOp(m_fileOps);
+                        const std::wstring dragPath = bound->path;
                         const std::wstring selfBoxId = box.cfg.id;
                         // UX-05：走标准 OLE DoDragDrop(CF_HDROP)，完整支持拖进微信/浏览器/资源管理器/另一收纳盒！
                         winrt::com_ptr<IDataObject> dataObj = CreateShellDataObjectForPath(hwnd, dragPath);
-                        if (dataObj) {
+                        if (dataObj && MatchesItem(box, *bound, dragIdx)) {
                             auto* dropSrc = new BoxOleDropSource();
                             DWORD effect = DROPEFFECT_NONE;
+                            const auto before = DockDropTarget::HandledSequence();
                             const HRESULT dragHr = DoDragDrop(dataObj.get(), dropSrc,
                                                               DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+                            // NONE is also the safe physical result of a target-managed move.
+                            // Do not re-move an accepted, pending, or declined internal drop.
+                            const bool backToDesktop = dragHr == DRAGDROP_S_DROP && effect == DROPEFFECT_NONE &&
+                                DockDropTarget::HandledSequence() == before && dropSrc->StillOnDesktop();
                             dropSrc->Release();
 
-                            // DoDragDrop 内部泵消息期间可能重建列表，按 selfBoxId 重查存活实例
-                            if (BoxInstance* liveSelf = FindBoxById(selfBoxId)) {
-                                if (dragHr == DRAGDROP_S_DROP && effect == DROPEFFECT_NONE) {
-                                    // 仅当未发生有效外部接收且松手明确落在 Windows 桌面层时，才移回桌面！
-                                    POINT dropPt{};
-                                    GetCursorPos(&dropPt);
-                                    RECT myRc{};
-                                    GetWindowRect(liveSelf->hwnd, &myRc);
-                                    const bool outsideSelf =
-                                        (dropPt.x < myRc.left || dropPt.x > myRc.right ||
-                                         dropPt.y < myRc.top || dropPt.y > myRc.bottom);
-                                    HWND hitWnd = WindowFromPoint(dropPt);
-                                    HWND hitRoot = hitWnd ? GetAncestor(hitWnd, GA_ROOT) : nullptr;
-                                    if (outsideSelf &&
-                                        (desktop_zorder::IsDesktopLayerWindow(hitWnd) ||
-                                         desktop_zorder::IsDesktopLayerWindow(hitRoot))) {
-                                        MoveItemBackToDesktopByPath(*liveSelf, dragPath);
-                                        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW,
-                                                       DesktopRootDir().c_str(), nullptr);
-                                    }
-                                }
+                            if (BoxInstance* liveSelf = FindBoxById(selfBoxId);
+                                liveSelf == &box && !m_stopping && !m_configurationPending) {
+                                if (backToDesktop && MatchesItem(*liveSelf, *bound, -1))
+                                    MoveItemBackToDesktopByPath(*liveSelf, dragPath, bound->item);
                                 RefreshBoxDirectory(*liveSelf, true);
                                 RedrawBox(*liveSelf);
                             }
@@ -2094,31 +2662,68 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                     box.movedDuringDrag = true;
                 }
                 if (box.movedDuringDrag) {
+                    HMONITOR targetMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                    const float newScale = QueryMonitorDpiScaleForBox(targetMon, box.instDpiScale);
+                    if (targetMon != box.instMonitor || std::fabs(newScale - box.instDpiScale) > 0.01f) {
+                        box.instMonitor = targetMon;
+                        box.instDpiScale = newScale;
+                        box.cfg.monitorId = QueryMonitorDeviceIdForBox(targetMon);
+                        RebuildBoxFonts(box);
+                        Theme boxTheme = m_resolvedTheme;
+                        boxTheme.dark = box.effectiveDark;
+                        box.glass.ConfigureCard(EffectiveWidthDip(box.cfg), EffectiveHeightDip(box.cfg),
+                                                kShadowPadDip, box.cfg.collapsed ? 15.0f : m_cornerRadiusDip,
+                                                box.instDpiScale, boxTheme, m_blurSigmaDip, m_tintAlpha, true);
+                        RefreshBoxDirectory(box, true);
+                        RedrawBox(box);
+                    }
+                    const float s = box.instDpiScale;
                     const int padPx = static_cast<int>(box.glass.ShadowPadPx());
                     int newWinX = pt.x - box.moveWindowOffset.x;
                     int newWinY = pt.y - box.moveWindowOffset.y;
-                    float candX = static_cast<float>(newWinX + padPx - m_monLeftPx) / m_dpiScale;
-                    float candY = static_cast<float>(newWinY + padPx - m_monTopPx) / m_dpiScale;
+                    MONITORINFO tmi{sizeof(tmi)};
+                    GetMonitorInfoW(box.instMonitor ? box.instMonitor : m_monitor, &tmi);
+                    const float effW = EffectiveWidthDip(box.cfg);
+                    const float effH = EffectiveHeightDip(box.cfg);
+                    const float wkL = static_cast<float>(tmi.rcWork.left - m_monLeftPx) / s;
+                    const float wkT = static_cast<float>(tmi.rcWork.top - m_monTopPx) / s;
+                    const float wkR = static_cast<float>(tmi.rcWork.right - m_monLeftPx) / s;
+                    const float wkB = static_cast<float>(tmi.rcWork.bottom - m_monTopPx) / s;
+                    float candX = static_cast<float>(newWinX + padPx - m_monLeftPx) / s;
+                    float candY = static_cast<float>(newWinY + padPx - m_monTopPx) / s;
 
-                    std::vector<desktop_box_logic::BoxRectDip> others;
-                    for (const auto& ob : m_boxes) {
-                        if (!ob || ob.get() == &box) continue;
-                        others.push_back({ob->cfg.x, ob->cfg.y, EffectiveWidthDip(ob->cfg),
-                                          EffectiveHeightDip(ob->cfg)});
+                    // BUG-3 修复：重新接入屏幕边缘（0px 紧贴 + 16 DIP 安全区）及相邻收纳筐磁吸对齐（按住 Alt 键可临时跳过磁吸自由微调）
+                    std::vector<desktop_box_logic::BoxRectDip> otherBoxes;
+                    otherBoxes.reserve(m_boxes.size());
+                    const HMONITOR curMon = box.instMonitor ? box.instMonitor : m_monitor;
+                    for (const auto& other : m_boxes) {
+                        if (!other || other.get() == &box || !other->hwnd || !IsWindowVisible(other->hwnd)) continue;
+                        const HMONITOR otherMon = other->instMonitor ? other->instMonitor : m_monitor;
+                        if (otherMon != curMon) continue;
+                        otherBoxes.push_back({other->cfg.x, other->cfg.y,
+                                              EffectiveWidthDip(other->cfg), EffectiveHeightDip(other->cfg)});
                     }
-                    const bool snapped = desktop_box_logic::SnapBoxMovePosition(
-                        candX, candY, EffectiveWidthDip(box.cfg), EffectiveHeightDip(box.cfg),
-                        m_monWidthDip, m_monHeightDip, others, 14.0f);
-                    box.cfg.x = candX;
-                    box.cfg.y = candY;
-                    newWinX = m_monLeftPx + static_cast<int>(std::lround(candX * m_dpiScale)) - padPx;
-                    newWinY = m_monTopPx + static_cast<int>(std::lround(candY * m_dpiScale)) - padPx;
-                    SetWindowPos(hwnd, desktop_zorder::ComputeDesktopAnchorInsertAfter(hwnd), newWinX, newWinY, 0, 0,
-                                 SWP_NOSIZE | SWP_NOACTIVATE);
-                    if (box.magnetSnapped != snapped) {
+
+                    bool snapped = false;
+                    if ((GetKeyState(VK_MENU) & 0x8000) == 0) {
+                        snapped = desktop_box_logic::SnapBoxMovePositionInWorkArea(
+                            candX, candY, effW, effH, wkL, wkT, wkR, wkB, otherBoxes, 16.0f);
+                    } else {
+                        candX = std::clamp(candX, wkL, std::max(wkL, wkR - effW));
+                        candY = std::clamp(candY, wkT, std::max(wkT, wkB - effH));
+                    }
+                    if (snapped != box.magnetSnapped) {
                         box.magnetSnapped = snapped;
                         RedrawBox(box);
                     }
+                    box.cfg.x = candX;
+                    box.cfg.y = candY;
+                    box.cfg.monitorId = QueryMonitorDeviceIdForBox(box.instMonitor);
+                    newWinX = m_monLeftPx + static_cast<int>(std::lround(candX * s)) - padPx;
+                    newWinY = m_monTopPx + static_cast<int>(std::lround(candY * s)) - padPx;
+                    // 拖动期传 SWP_NOZORDER | SWP_NOSENDCHANGING，杜绝 240Hz Z-Order 全桌面扫描风暴
+                    SetWindowPos(hwnd, nullptr, newWinX, newWinY, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
                 }
                 return 0;
             }
@@ -2126,8 +2731,8 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
 
-            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
 
             const float effW = EffectiveWidthDip(box.cfg);
             const float effH = EffectiveHeightDip(box.cfg);
@@ -2181,8 +2786,8 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             return 0;
 
         case WM_LBUTTONDBLCLK: {
-            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
             if (box.renaming) {
                 const float effW = EffectiveWidthDip(box.cfg);
                 const float rightLimitDip = std::max(96.0f, effW - 64.0f);
@@ -2205,16 +2810,24 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             }
             // UX-05：桌面直觉——单击选中高亮，双击打开文件（避免单击误触连开或拖放手抖）
             const int hitItem = HitTestFileItem(box, localX, localY);
-            if (hitItem >= 0 && static_cast<size_t>(hitItem) < box.items.size()) {
+            const auto first = std::exchange(box.itemClick, std::nullopt);
+            if (first && hitItem >= 0 && MatchesItem(box, *first, hitItem)) {
                 box.selectedItemIdx = hitItem;
-                Launcher::Launch(box.items[hitItem].fullPath);
+                RecordItemLaunch(box, static_cast<size_t>(hitItem));
+                // A use-count callback or smart sort can replace the item
+                // after hit testing. Permit a new slot, never a new file.
+                if (MatchesItem(box, *first, -1)) Launcher::Launch(first->path);
             }
             return 0;
         }
 
         case WM_LBUTTONDOWN: {
-            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            ++box.itemEpoch;
+            box.itemClick.reset();
+            box.itemPress.reset();
+            box.pressedItemIdx = -1;
+            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
             const float effW = EffectiveWidthDip(box.cfg);
             const float effH = EffectiveHeightDip(box.cfg);
 
@@ -2233,11 +2846,11 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                     }
                     IDWriteTextFormat* editFmt = box.titleEditFmt ? box.titleEditFmt.get() : box.titleFmt.get();
                     if (m_gfx && m_gfx->DWriteFactory() && editFmt) {
-                        const float relX = std::max(0.0f, (localX - 44.0f) * m_dpiScale + box.renameEdit.scrollX);
-                        const float relY = std::max(0.0f, (localY - 7.5f) * m_dpiScale);
-                        const float layW = std::max(32.0f, (rightLimitDip - 48.0f) * m_dpiScale);
+                        const float relX = std::max(0.0f, (localX - 44.0f) * instScale + box.renameEdit.scrollX);
+                        const float relY = std::max(0.0f, (localY - 7.5f) * instScale);
+                        const float layW = std::max(32.0f, (rightLimitDip - 48.0f) * instScale);
                         const size_t hitPos = text_edit::HitTestCaretIndex(
-                            m_gfx->DWriteFactory(), editFmt, box.renameDraft, layW, 25.0f * m_dpiScale, relX, relY,
+                            m_gfx->DWriteFactory(), editFmt, box.renameDraft, layW, 25.0f * instScale, relX, relY,
                             false);
                         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                         box.renameEdit.caret = hitPos;
@@ -2278,10 +2891,20 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             if (!box.cfg.collapsed) {
                 const int hitItem = HitTestFileItem(box, localX, localY);
                 if (hitItem >= 0 && static_cast<size_t>(hitItem) < box.items.size()) {
-                    box.pressedItemIdx = hitItem;
+                    box.itemPress = BindItem(box, hitItem);
                     box.draggingItem = false;
-                    GetCursorPos(&box.dragStartScreen);
+                    if (!box.itemPress || !GetCursorPos(&box.dragStartScreen)) {
+                        box.itemPress.reset();
+                        box.pressedItemIdx = kCancelledItemPress;
+                        return 0;
+                    }
+                    box.pressedItemIdx = hitItem;
+                    const auto epoch = box.itemEpoch;
                     SetCapture(hwnd);
+                    if (box.itemEpoch == epoch && GetCapture() != hwnd) {
+                        box.itemPress.reset();
+                        box.pressedItemIdx = kCancelledItemPress;
+                    }
                     return 0;
                 }
             }
@@ -2298,6 +2921,12 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
         }
 
         case WM_LBUTTONUP: {
+            if (box.pressedItemIdx == kCancelledItemPress) {
+                box.itemPress.reset();
+                box.pressedItemIdx = -1;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
             if (box.selectingRename) {
                 box.selectingRename = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
@@ -2313,10 +2942,14 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
             }
             if (box.pressedItemIdx >= 0) {
                 const int idx = box.pressedItemIdx;
+                auto bound = std::exchange(box.itemPress, std::nullopt);
                 box.pressedItemIdx = -1;
                 box.draggingItem = false;
-                if (GetCapture() == hwnd) ReleaseCapture();
-                if (idx >= 0 && static_cast<size_t>(idx) < box.items.size()) {
+                const bool released = GetCapture() == hwnd && ReleaseCapture();
+                const float x = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+                const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
+                if (released && bound && HitTestFileItem(box, x, y) == idx && MatchesItem(box, *bound, idx)) {
+                    box.itemClick = std::move(bound);
                     // UX-05：单击选中高亮（双击打开，拖动走标准 OLE DoDragDrop）
                     if (box.selectedItemIdx != idx) {
                         box.selectedItemIdx = idx;
@@ -2335,14 +2968,15 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
                 }
                 if (GetCapture() == hwnd) ReleaseCapture();
                 if (didMove) {
+                    desktop_zorder::EnsureWindowAnchoredAboveDesktop(hwnd);
                     RefreshBoxAdaptiveContrast(box, true);
                     PersistAllBoxes();
                 }
                 return 0;
             }
 
-            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
             const int hitHdr = HitTestHeaderButton(box, localX, localY);
             if (hitHdr == 7) {
                 CommitBoxRename(box, true);
@@ -2366,8 +3000,10 @@ LRESULT DesktopBoxesWindow::HandleMessage(HWND hwnd, BoxInstance& box, UINT msg,
         }
 
         case WM_RBUTTONUP: {
-            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
-            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            if (box.renaming) return 0;
+            box.itemClick.reset();
+            const float localX = static_cast<float>(GET_X_LPARAM(lParam)) / instScale - padDip;
+            const float localY = static_cast<float>(GET_Y_LPARAM(lParam)) / instScale - padDip;
             const int hitItem = HitTestFileItem(box, localX, localY);
             POINT spt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ClientToScreen(hwnd, &spt);

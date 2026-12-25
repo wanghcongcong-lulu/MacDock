@@ -7,8 +7,8 @@
 203 RCDATA "..\\res\\installer_glass_bg.jpg"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 4,0,2,0
- PRODUCTVERSION 4,0,2,0
+ FILEVERSION 4,3,1,0
+ PRODUCTVERSION 4,3,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -20,13 +20,13 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "爱运动的Cc"
-            VALUE "FileDescription", "MacDock v4.0.2 官方旗舰安装程序"
-            VALUE "FileVersion", "4.0.2.0"
+            VALUE "FileDescription", "MacDock v4.3.1 内部测试候选 安装程序"
+            VALUE "FileVersion", "4.3.1.0"
             VALUE "InternalName", "MacDock-Setup"
             VALUE "LegalCopyright", "Copyright (C) 2026 爱运动的Cc"
-            VALUE "OriginalFilename", "MacDock-Setup-4.0.2-x64.exe"
+            VALUE "OriginalFilename", "MacDock-Setup-4.3.1-x64.exe"
             VALUE "ProductName", "MacDock"
-            VALUE "ProductVersion", "4.0.2.0"
+            VALUE "ProductVersion", "4.3.1.0"
         END
     END
     BLOCK "VarFileInfo"

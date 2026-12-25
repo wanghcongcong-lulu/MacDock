@@ -13,10 +13,12 @@
 namespace {
 
 constexpr wchar_t kSwitcherClass[] = L"MacDockStageSwitcher";
+constexpr UINT_PTR kTimerSwitcherAltGuard = 812;
 constexpr float kShadowPad = 18.0f;
 constexpr float kCardW = 192.0f;
 constexpr float kCardH = 146.0f;
 constexpr float kGap = 14.0f;
+constexpr size_t kMaxSwitcherApps = 20;
 
 }  // namespace
 
@@ -92,12 +94,12 @@ void StageSwitcherOverlay::Step(const std::vector<TrackedApp>& apps, bool revers
         }
     }
 
-    // Item 6 / BUG-P2-26 修复：先在完整 apps 中定位前台应用并稳定置顶到 list[0]，
-    // 即使前台应用排在第 9+ 位也不丢失，杜绝无法切出或跳过 list[0]！
+    // Item 6 / 模块4 #2：先置顶前台应用，突破旧 8 应用硬截断（支持最多 20 个运行应用组），
+    // 并修正桌面在前台时（fgSrcIdx < 0）默认选中第 0 个而非跳过第 1 个应用！
     if (fgSrcIdx >= 0) {
         list.push_back(apps[static_cast<size_t>(fgSrcIdx)]);
     }
-    for (size_t i = 0; i < apps.size() && list.size() < 8; ++i) {
+    for (size_t i = 0; i < apps.size() && list.size() < kMaxSwitcherApps; ++i) {
         if (static_cast<int>(i) == fgSrcIdx) continue;
         if (apps[i].windows.empty()) continue;
         list.push_back(apps[i]);
@@ -107,10 +109,17 @@ void StageSwitcherOverlay::Step(const std::vector<TrackedApp>& apps, bool revers
     HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi) || mi.rcWork.right <= mi.rcWork.left ||
+        mi.rcWork.bottom <= mi.rcWork.top) return;
     const float monWDip = static_cast<float>(mi.rcWork.right - mi.rcWork.left) / m_dpiScale;
+    const float monHDip = static_cast<float>(mi.rcWork.bottom - mi.rcWork.top) / m_dpiScale;
 
     const int maxCols = std::clamp(static_cast<int>((monWDip - 96.0f) / (kCardW + kGap)), 2, 5);
+    const int maxRows = std::clamp(static_cast<int>((monHDip - 140.0f) / (kCardH + kGap)), 1, 4);
+    const int maxVisibleCards = std::max(2, maxCols * maxRows);
+    if (static_cast<int>(list.size()) > maxVisibleCards) {
+        list.resize(static_cast<size_t>(maxVisibleCards));
+    }
     const int count = static_cast<int>(list.size());
     const int cols = std::min(count, maxCols);
     const int rows = (count + cols - 1) / cols;
@@ -137,7 +146,7 @@ void StageSwitcherOverlay::Step(const std::vector<TrackedApp>& apps, bool revers
         slot.hDip = kCardH;
 
         HWND src = slot.app.PrimaryHwnd();
-        if (src && IsWindow(src)) {
+        if (src && slot.app.windows.front().IsCurrent()) {
             if (SUCCEEDED(DwmRegisterThumbnail(m_hwnd, src, &slot.thumb)) && slot.thumb) {
                 SIZE srcSize{};
                 DwmQueryThumbnailSourceSize(slot.thumb, &srcSize);
@@ -174,35 +183,70 @@ void StageSwitcherOverlay::Step(const std::vector<TrackedApp>& apps, bool revers
         m_cards.push_back(std::move(slot));
     }
 
-    // 默认选中下一个窗口（与原生 Alt+Tab 习惯一致）
-    m_selectedIndex = (m_cards.size() > 1) ? (reverse ? static_cast<int>(m_cards.size()) - 1 : 1) : 0;
+    // 有前台应用时默认选中下一个窗口（index 1）；桌面在前台时（fgSrcIdx < 0）直接选中第 1 个应用（index 0）不跳过！
+    if (m_cards.size() <= 1) {
+        m_selectedIndex = 0;
+    } else if (fgSrcIdx < 0) {
+        m_selectedIndex = reverse ? (static_cast<int>(m_cards.size()) - 1) : 0;
+    } else {
+        m_selectedIndex = reverse ? (static_cast<int>(m_cards.size()) - 1) : 1;
+    }
 
     const int left = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - m_glass.WindowWidthPx()) / 2;
     const int top = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - m_glass.WindowHeightPx()) / 2;
 
     Redraw();
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, m_glass.WindowWidthPx(), m_glass.WindowHeightPx(),
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
     m_visible = true;
+    if (!SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, m_glass.WindowWidthPx(), m_glass.WindowHeightPx(),
+                      SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        Cancel();
+        return;
+    }
+    if (!m_visible) return;
+    // 模块4 #2：120ms Alt 松开兜底守卫，防止前台切入高权管理员窗口因 UIPI 收不到 WH_KEYBOARD_LL Alt 抬起导致浮窗永久卡屏！
+    if (!ArmAltGuard()) Cancel();
+}
+
+bool StageSwitcherOverlay::ArmAltGuard() {
+    // Killing a timer does not retract a WM_TIMER already queued on this HWND.
+    // Assign a fresh timer identity for the new chooser, not a second guard.
+    UINT_PTR id = 0;
+    do {
+        id = kTimerSwitcherAltGuard + ++m_altGuardSerial;
+    } while (!id);
+    m_altGuardTimer = id;
+    if (SetTimer(m_hwnd, id, 120, nullptr)) return true;
+    m_altGuardTimer = 0;
+    return false;
 }
 
 void StageSwitcherOverlay::Commit() {
     if (!m_visible) return;
+    const auto cancelledGeneration = m_switcherGeneration + 1;
     TrackedApp chosen;
     bool hasChosen = false;
-    if (m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < m_cards.size()) {
+    if (m_pressedIndex < 0 && m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < m_cards.size()) {
         chosen = m_cards[m_selectedIndex].app;
         hasChosen = true;
     }
     Cancel();
-    if (hasChosen && m_onCommit) {
+    if (hasChosen && m_switcherGeneration == cancelledGeneration && !m_visible &&
+        m_onCommit && !chosen.windows.empty() && chosen.windows.front().IsCurrent() &&
+        m_switcherGeneration == cancelledGeneration && !m_visible) {
         m_onCommit(chosen);
     }
 }
 
 void StageSwitcherOverlay::Cancel() {
+    ++m_switcherGeneration;
     if (!m_visible) return;
     m_visible = false;
+    m_pressedIndex = -1;
+    m_pressedKey.clear();
+    const auto timer = m_altGuardTimer;
+    m_altGuardTimer = 0;
+    if (m_hwnd && timer) KillTimer(m_hwnd, timer);
+    if (m_hwnd && GetCapture() == m_hwnd) ReleaseCapture();
     UnregisterThumbnails();
     m_cards.clear();
     ShowWindow(m_hwnd, SW_HIDE);
@@ -240,7 +284,7 @@ void StageSwitcherOverlay::Redraw() {
         sc.a *= 0.62f;
         ctx->CreateSolidColorBrush(sc, subB.put());
 
-        LiquidGlass::DrawIos26LiquidGlassFrame(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s);
+        LiquidGlass::DrawWindowGlass(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s);
 
         if (m_headerFmt) {
             const wchar_t* hdr = L"台前调度 · 应用组任务切换器";
@@ -298,6 +342,29 @@ LRESULT StageSwitcherOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
+        case WM_TIMER:
+            if (m_altGuardTimer && wParam == m_altGuardTimer) {
+                if (!m_visible) {
+                    const auto timer = m_altGuardTimer;
+                    m_altGuardTimer = 0;
+                    KillTimer(hwnd, timer);
+                } else if ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+                    if (m_pressedIndex >= 0) Cancel();
+                    else Commit();
+                }
+                return 0;
+            }
+            break;
+
+        case WM_CANCELMODE:
+        case WM_DISPLAYCHANGE:
+            Cancel();
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (m_pressedIndex >= 0) Cancel();
+            return 0;
+
         case WM_MOUSEMOVE: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
@@ -310,13 +377,30 @@ LRESULT StageSwitcherOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             return 0;
         }
 
+        case WM_LBUTTONDOWN: {
+            if (!m_visible) return 0;
+            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
+            const int hit = HitTestCard(static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip,
+                                        static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip);
+            if (hit < 0) {
+                Cancel();
+                return 0;
+            }
+            m_pressedIndex = hit;
+            m_pressedKey = m_cards[hit].app.key;
+            SetCapture(hwnd);
+            if (GetCapture() != hwnd) Cancel();
+            return 0;
+        }
         case WM_LBUTTONUP: {
             const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
             const int hit = HitTestCard(lx, ly);
-            if (hit >= 0) {
+            if (m_visible && GetCapture() == hwnd && hit >= 0 && hit == m_pressedIndex &&
+                !m_pressedKey.empty() && m_pressedKey == m_cards[hit].app.key) {
                 m_selectedIndex = hit;
+                m_pressedIndex = -1;
                 Commit();
             } else {
                 Cancel();

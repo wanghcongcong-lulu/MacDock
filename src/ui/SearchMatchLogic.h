@@ -147,6 +147,29 @@ inline std::wstring ExtractPinyinFull(const std::wstring& text) {
     return out;
 }
 
+inline int ScoreAppMatchPrecomputed(const std::wstring& nameLower, const std::wstring& pyInit,
+                                    const std::wstring& pyFull, const std::wstring& stemLower,
+                                    const std::wstring& queryLower) {
+    if (queryLower.empty() || nameLower.empty()) return 0;
+
+    if (nameLower == queryLower || (!stemLower.empty() && stemLower == queryLower)) return 1000;
+    if (nameLower.rfind(queryLower, 0) == 0 ||
+        (!stemLower.empty() && stemLower.rfind(queryLower, 0) == 0)) {
+        return 820;
+    }
+    if ((!pyInit.empty() && (pyInit == queryLower || pyInit.rfind(queryLower, 0) == 0)) ||
+        (!pyFull.empty() && (pyFull == queryLower || pyFull.rfind(queryLower, 0) == 0))) {
+        return 740;
+    }
+    if (nameLower.find(queryLower) != std::wstring::npos) return 540;
+    if ((!pyInit.empty() && pyInit.find(queryLower) != std::wstring::npos) ||
+        (!pyFull.empty() && pyFull.find(queryLower) != std::wstring::npos)) {
+        return 460;
+    }
+    if (!stemLower.empty() && stemLower.find(queryLower) != std::wstring::npos) return 320;
+    return 0;
+}
+
 inline int ScoreAppMatch(const std::wstring& appName, const std::wstring& target,
                          const std::wstring& queryLower) {
     if (queryLower.empty() || appName.empty()) return 0;
@@ -163,19 +186,7 @@ inline int ScoreAppMatch(const std::wstring& appName, const std::wstring& target
         }
     }
 
-    if (nl == queryLower || (!stemLower.empty() && stemLower == queryLower)) return 1000;
-    if (nl.rfind(queryLower, 0) == 0 || (!stemLower.empty() && stemLower.rfind(queryLower, 0) == 0)) return 820;
-    if ((!pyInit.empty() && (pyInit == queryLower || pyInit.rfind(queryLower, 0) == 0)) ||
-        (!pyFull.empty() && (pyFull == queryLower || pyFull.rfind(queryLower, 0) == 0))) {
-        return 740;
-    }
-    if (nl.find(queryLower) != std::wstring::npos) return 540;
-    if ((!pyInit.empty() && pyInit.find(queryLower) != std::wstring::npos) ||
-        (!pyFull.empty() && pyFull.find(queryLower) != std::wstring::npos)) {
-        return 460;
-    }
-    if (!stemLower.empty() && stemLower.find(queryLower) != std::wstring::npos) return 320;
-    return 0;
+    return ScoreAppMatchPrecomputed(nl, pyInit, pyFull, stemLower, queryLower);
 }
 
 }  // namespace search_match

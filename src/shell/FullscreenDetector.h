@@ -19,4 +19,6 @@ OcclusionState Detect(HMONITOR monitor, const RECT& dockScreenRectPx, bool check
                       bool checkMaximized = false, int topBarHeightPx = 0);
 // 线程退出且 OleUninitialize/CoUninitialize 前显式释放线程级 COM 缓存（IVirtualDesktopManager），杜绝退出期崩溃
 void ReleaseThreadComCache();
+// Reuse the existing hover timer; no window enumeration or synchronous provider call.
+void RefreshRecentHint() noexcept;
 }  // namespace FullscreenDetector

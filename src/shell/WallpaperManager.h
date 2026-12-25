@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,7 @@ struct WallpaperEntry {
     bool builtIn = false;
     bool isCloud = false;
     bool isDynamic = false;
+    bool isNew = false;
     bool isDownloaded = false;
     bool isDownloading = false;
     int downloadProgress = 0;   // 0..100
@@ -36,8 +38,10 @@ public:
     // 绑定主窗口异步通知句柄（用于云端 4K 壁纸下载进度实时刷新设置面板与配置回写）
     void SetNotifyTarget(HWND notifyHwnd, UINT notifyMsg);
 
-    // 构建 44 款云端真 4K 官方/动态壁纸目录 + 扫描用户本地导入目录（%APPDATA%\MacDock\wallpapers 与自定义目录）
-    void RefreshCatalog(const std::wstring& customDir = L"");
+    // 构建 50 款云端真 4K 官方静态壁纸目录（新增壁纸自动置顶并标注「新」）+ 扫描用户本地导入目录（%APPDATA%\MacDock\wallpapers 与自定义目录）
+    bool RefreshCatalog(const std::wstring& customDir = L"");
+    bool RequestCatalog(const std::wstring& customDir, bool retry = false);
+    bool DrainCatalog();
 
     std::vector<WallpaperEntry> Entries();
     // 轻量元数据快照（不拷贝已解码缩略图像素，不重复磁盘 stat），供设置面板 120-240Hz 零卡顿渲染
@@ -77,7 +81,11 @@ public:
     static bool IsDynamicWallpaperPath(const std::filesystem::path& p);
 
     // 支持一键导入 wallpapers.zip 压缩包或单张/多张壁纸图片到 %APPDATA%\MacDock\wallpapers
-    static bool ImportArchiveOrImage(const std::wstring& filePath, int& outImportedCount);
+    static bool ImportArchiveOrImage(const std::wstring& filePath, int& outImportedCount,
+                                     std::wstring* firstImportedPath = nullptr);
+    // P2-11：解压前通过内置 miniz 预检条目数、解压后总字节数与路径穿越（防 ZIP 压缩炸弹）
+    static bool ValidateZipQuota(const std::wstring& zipPath, size_t maxEntries = 2000,
+                                 uint64_t maxTotalUncompressedBytes = 512ULL * 1024 * 1024);
     static std::wstring UserWallpaperDir();
     static std::wstring CloudCacheDir();
     static std::wstring BuiltInThumbsDir();
@@ -96,6 +104,9 @@ private:
         std::wstring customDir;
         std::wstring lastAppliedPath;
         std::wstring requestedApplyId;
+        std::wstring requestedApplyPath;
+        uint64_t requestedApplySeq = 0;
+        bool applying = false;
         std::wstring statusText;
         HWND notifyHwnd = nullptr;
         UINT notifyMsg = 0;
@@ -108,6 +119,7 @@ private:
         void NotifyUiChanged() const;
     };
 
+    bool RotationAllowsLocked(int index) const;
     int PickNextRotationIndexLocked(int fromIndex) const;
     static void SyncLiveDynamicOverlayState(bool active, const std::wstring& imagePath, const std::wstring& entryId,
                                             bool forceReload = false);
@@ -122,10 +134,34 @@ private:
     static bool DownloadUrlToFileWinHttp(const std::wstring& url, const std::wstring& dstPath,
                                          uint64_t minExpectedBytes,
                                          const std::function<void(int)>& onProgress);
-    static void ApplyDesktopWallpaperAsync(const std::wstring& imagePath, bool notifyLiveReattach = false);
-    static void RenderAndApplyDynamicFrameAsync(const std::wstring& baseImagePath, float phaseRad);
+    static void ApplyDesktopWallpaperAsync(const std::shared_ptr<SharedState>& state,
+                                           const std::wstring& imagePath, uint64_t seq, bool cloud);
+    static void FinishWallpaperApply(const std::shared_ptr<SharedState>& state,
+                                     uint64_t seq, const std::wstring& path, bool applied);
+    void RenderAndApplyDynamicFrameAsync(const std::wstring& baseImagePath, float phaseRad);
     static IconBitmap DecodeThumbWic(const std::wstring& imagePath, int dstW, int dstH);
     static std::wstring FriendlyWallpaperTitle(const std::filesystem::path& p, bool builtIn);
+
+    // Only the UI thread touches the requested intent. A worker gets a
+    // detached value job, never a window, a manager pointer or a settings callback.
+    struct CatalogScan {
+        std::wstring dir;
+        std::atomic<bool> cancelled{false}, done{false};
+        std::vector<WallpaperEntry> rows;
+    };
+    struct CatalogIntent {
+        std::wstring mode;
+        int index;
+        std::wstring path;
+        int minutes;
+        std::wstring dir;
+    };
+    std::shared_ptr<CatalogScan> m_scan;
+    std::optional<std::wstring> m_requestedDir, m_failedDir;
+    std::optional<CatalogIntent> m_catalogIntent;
+    static std::vector<WallpaperEntry> DiscoverCatalog(const std::wstring& customDir,
+                                                      const std::atomic<bool>* cancel);
+    void CommitCatalog(const std::wstring& customDir, std::vector<WallpaperEntry> rows);
 
     std::shared_ptr<SharedState> m_state = std::make_shared<SharedState>();
 };

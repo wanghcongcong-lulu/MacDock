@@ -1,15 +1,22 @@
 #include "pch.h"
+#include "core/FixtureBoundary.h"
 
 #include "app/App.h"
 #include "app/Config.h"
 #include "core/Log.h"
 #include "core/StringUtil.h"
 #include "shell/FullscreenDetector.h"
+#include "shell/SessionShutdown.h"
 #include "shell/SystemControl.h"
 #include "shell/TaskbarController.h"
 #include "shell/WatchdogGuard.h"
+#include "core/LogSession.h"
+#ifndef MACDOCK_INTERNAL_VERIFY
+#include "core/InstanceGate.h"
+#endif
 #include "shell/WindowTracker.h"
 #include "stage/StageManager.h"
+#include "ui/GenieMinimizeOverlay.h"
 
 namespace {
 
@@ -50,7 +57,7 @@ std::wstring WriteCrashMinidump(EXCEPTION_POINTERS* ep, const SYSTEMTIME& st) {
     const std::wstring crashDir = Str::LocalDataDir() + L"\\crashes";
     SHCreateDirectoryExW(nullptr, crashDir.c_str(), nullptr);
 
-    HMODULE hDbgHelp = LoadLibraryW(L"dbghelp.dll");
+    HMODULE hDbgHelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hDbgHelp) return {};
     auto pMiniDumpWriteDump =
         reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
@@ -98,7 +105,7 @@ void WriteCrashBreadcrumb(EXCEPTION_POINTERS* ep) {
                  L"%s\\crashes\\crash_%04u%02u%02u_%02u%02u%02u_tail.log",
                  Str::LocalDataDir().c_str(), st.wYear, st.wMonth, st.wDay,
                  st.wHour, st.wMinute, st.wSecond);
-    const std::wstring tailWritten = WatchdogGuard::SnapshotRecentLogTail(dir + L"\\macdock.log", tailSnapPath, 200);
+    const std::wstring tailWritten = WatchdogGuard::SnapshotRecentLogTail(dir + L"\\macdock.log", tailSnapPath, 200, log_session::Origin(GetCurrentProcess()));
 
     HANDLE hFile = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -115,25 +122,23 @@ void WriteCrashBreadcrumb(EXCEPTION_POINTERS* ep) {
     void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
 
     HMODULE hMod = nullptr;
-    wchar_t modPath[1024]{};
     uintptr_t rva = 0;
     if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    reinterpret_cast<LPCWSTR>(addr), &hMod) &&
         hMod) {
-        GetModuleFileNameW(hMod, modPath, ARRAYSIZE(modPath));
         rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
     }
 
+    // Keep the relative crash location and artifact availability; the
+    // diagnostic line must not duplicate local paths or absolute addresses.
     wchar_t wline[1024]{};
     _snwprintf_s(wline, ARRAYSIZE(wline), _TRUNCATE,
-                 L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] MacDock v%s CRASH code=0x%08lX tid=%lu "
-                 L"addr=%p base=%p rva=0x%llX module=%s dmp=%s logTail=%s\r\n",
+                 L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] MacDock v%s CRASH code=0x%08lX "
+                 L"rva=0x%llX moduleKnown=%d dmpWritten=%d logTailWritten=%d\r\n",
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                 kMacDockVersionW, static_cast<unsigned long>(code), static_cast<unsigned long>(GetCurrentThreadId()),
-                 addr, static_cast<void*>(hMod), static_cast<unsigned long long>(rva), modPath,
-                 dmpPath.empty() ? L"none" : dmpPath.c_str(),
-                 tailWritten.empty() ? L"none" : tailWritten.c_str());
+                 kMacDockVersionW, static_cast<unsigned long>(code), static_cast<unsigned long long>(rva),
+                 hMod != nullptr, !dmpPath.empty(), !tailWritten.empty());
     const std::string utf8 = Str::ToUtf8(wline);
     if (!utf8.empty()) {
         DWORD written = 0;
@@ -145,6 +150,7 @@ void WriteCrashBreadcrumb(EXCEPTION_POINTERS* ep) {
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     // 优先执行紧急恢复，防止写 minidump / 加载 dbghelp 时二次异常导致任务栏或窗口无法恢复
     SystemControl::RestoreGammaRamp();
+    GenieMinimizeOverlay::EmergencyRestoreDwmTransitions();
     StageManager::EmergencyRestoreWindows();
     TaskbarController::EmergencyRestoreTaskbar();
     WriteCrashBreadcrumb(ep);
@@ -153,9 +159,36 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 
 }  // namespace
 
+#ifdef MACDOCK_INTERNAL_VERIFY
+int MacDockVerifyOffline(HINSTANCE instance);
+#endif
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    // P0-13：进程入口立刻锁定 DLL 搜索路径至 System32，根治可写安装目录 CWE-427 DLL 侧载劫持风险
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // Fail closed before production IPC, shell, config or watchdog initialization.
+    if (cmdLine && wcsstr(cmdLine, L"--macdock-offline-verify") != nullptr) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (wcscmp(cmdLine, L"--macdock-offline-verify") == 0) {
+            fixture_boundary::Seal();
+            return MacDockVerifyOffline(hInst);
+        }
+#endif
+        return ERROR_INVALID_PARAMETER;
+    }
+#ifdef MACDOCK_INTERNAL_VERIFY
+    // An offline diagnostic binary is never an alternative entry point to
+    // the real desktop. Even a malformed or missing switch must fail closed.
+    return ERROR_INVALID_PARAMETER;
+#else
+
     // 极轻量防砖守护子模式：零窗口、零 GPU、阻塞监听主进程句柄并在崩溃/强杀时无条件还原系统任务栏与工作区
+    // A misplaced test command must fail closed, even without the verify switch.
+    if (GetEnvironmentVariableW(L"MACDOCK_ISOLATED_FIXTURE", nullptr, 0)) {
+        return ERROR_INVALID_PARAMETER;
+    }
     const WatchdogCommandArgs wdArgs = WatchdogGuard::ParseCommandLine(cmdLine);
+    session_shutdown::Configure(wdArgs.isWatchdogMode ? session_shutdown::kWatchdog : session_shutdown::kHost);
     if (wdArgs.isWatchdogMode) {
         return WatchdogGuard::RunWatchdogMain(wdArgs);
     }
@@ -165,33 +198,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         SetEnvironmentVariableW(L"MACDOCK_UPGRADE_NOTIFY", L"1");
     }
 
-    // 防止多开实例冲突（允许通过环境变量指定隔离测试实例，不干扰日常单实例保护）。
-    wchar_t mutexName[128] = L"Local\\MacDockSingleInstanceMutex";
-    wchar_t customMutex[64]{};
-    if (GetEnvironmentVariableW(L"MACDOCK_INSTANCE_TAG", customMutex, ARRAYSIZE(customMutex)) > 0) {
-        _snwprintf_s(mutexName, ARRAYSIZE(mutexName), _TRUNCATE, L"Local\\MacDockSingleInstanceMutex_%s",
-                     customMutex);
-    }
-
-    HANDLE singleMutex = CreateMutexW(nullptr, TRUE, mutexName);
-    DWORD mutexErr = GetLastError();
-    if (singleMutex && mutexErr == ERROR_ALREADY_EXISTS && isUpgradeNotify) {
-        // 跨权限热升级瞬间旧进程可能尚未释放互斥锁：最多退避重试 3 秒（30 × 100ms）
-        for (int attempt = 0; attempt < 30; ++attempt) {
-            CloseHandle(singleMutex);
-            singleMutex = nullptr;
-            Sleep(100);
-            singleMutex = CreateMutexW(nullptr, TRUE, mutexName);
-            mutexErr = GetLastError();
-            if (!singleMutex || mutexErr != ERROR_ALREADY_EXISTS) {
-                break;
-            }
-        }
-    }
-    if (singleMutex && mutexErr == ERROR_ALREADY_EXISTS) {
-        CloseHandle(singleMutex);
-        return 0;
-    }
+    HANDLE singleMutex = nullptr;
+    const DWORD entry=instance_gate::Enter(isUpgradeNotify,singleMutex);
+    if (!singleMutex) return static_cast<int>(entry);
 
     SetUnhandledExceptionFilter(&CrashFilter);
     WatchdogGuard::StartForCurrentProcess();
@@ -208,26 +217,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         App app;
         exitCode = app.Run(hInst);
     } catch (const winrt::hresult_error& e) {
-        LOG(L"Fatal WinRT error 0x%08X: %s", static_cast<unsigned>(e.code().value), e.message().c_str());
+        LOG(L"Fatal WinRT error 0x%08X", static_cast<unsigned>(e.code().value));
         MessageBoxW(nullptr, e.message().c_str(), L"MacDock 启动失败", MB_ICONERROR | MB_OK);
         exitCode = 1;
     } catch (const std::exception& e) {
         const std::wstring msg = Str::FromUtf8(e.what() ? e.what() : "");
-        LOG(L"Fatal exception: %s", msg.c_str());
+        LOG(L"Fatal standard exception (details shown to the user only).");
         MessageBoxW(nullptr, msg.empty() ? L"Unknown exception" : msg.c_str(), L"MacDock 启动失败",
                     MB_ICONERROR | MB_OK);
         exitCode = 1;
     }
 
-    WatchdogGuard::NotifyGracefulExit();
     SystemControl::RestoreGammaRamp();
+    GenieMinimizeOverlay::EmergencyRestoreDwmTransitions();
     StageManager::EmergencyRestoreWindows();
     TaskbarController::EmergencyRestoreTaskbar();
     // 在退出 COM/WinRT 套间前显式释放主线程 thread_local COM 缓存，防止 CRT 析构阶段崩溃
     WindowTracker::ReleaseThreadComCache();
+    WatchdogGuard::NotifyGracefulExit();
     FullscreenDetector::ReleaseThreadComCache();
     if (winrtInited) winrt::uninit_apartment();
     if (SUCCEEDED(oleHr)) OleUninitialize();
     if (singleMutex) CloseHandle(singleMutex);
     return exitCode;
+#endif
 }

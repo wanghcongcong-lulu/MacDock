@@ -30,12 +30,14 @@ void CompositionHost::Initialize(HWND hwnd, GraphicsDevice& gfx) {
     winrt::check_hresult(interop->CreateGraphicsDevice(
         gfx.D2DDevice(), reinterpret_cast<abi::ICompositionGraphicsDevice**>(winrt::put_abi(m_graphicsDevice))));
 
+    m_renderDevice=&gfx;
     LOG(L"CompositionHost initialized");
 }
 
 void CompositionHost::SetRenderingDevice(GraphicsDevice& gfx) {
     const auto interop = m_graphicsDevice.as<abi::ICompositionGraphicsDeviceInterop>();
     winrt::check_hresult(interop->SetRenderingDevice(gfx.D2DDevice()));
+    m_renderDevice=&gfx;
 }
 
 wuc::Desktop::DesktopWindowTarget CompositionHost::CreateWindowTarget(HWND hwnd, bool isTopMost) {
@@ -77,7 +79,9 @@ bool CompositionHost::Upload(const wuc::CompositionDrawingSurface& surface, int 
 
 void CompositionHost::NoteFailure(HRESULT hr) {
     LOG(L"Surface draw failed: 0x%08X", static_cast<unsigned>(hr));
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == D2DERR_RECREATE_TARGET) {
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR ||
+        hr == D2DERR_RECREATE_TARGET) {
         m_deviceLost = true;
     }
 }

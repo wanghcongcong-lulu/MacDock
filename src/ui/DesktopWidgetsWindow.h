@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,7 +37,8 @@ class GraphicsDevice;
 class DesktopWidgetsWindow {
 public:
     struct Callbacks {
-        std::function<void(const std::wstring& id, float xDip, float yDip)> onWidgetMoved;
+        std::function<void(const std::wstring& id, float xDip, float yDip, const std::wstring& monitorId)>
+            onWidgetMoved;
         std::function<void(const std::wstring& srcId, const std::wstring& dstId)> onWidgetsStacked;
         std::function<void(const std::wstring& id)> onUnstackWidget;
         std::function<void(const std::wstring& stackId)> onDissolveStack;
@@ -50,6 +52,7 @@ public:
         std::function<void()> onBatteryPowerSaverToggled;
         std::function<void(const std::wstring& newCity)> onWeatherCityChanged;
         std::function<void(const std::wstring& id, bool toggleGlobal)> onToggleTransparent;
+        std::function<void(const std::wstring& id, const std::wstring& newSize)> onWidgetSizeChanged;
     };
 
     DesktopWidgetsWindow() = default;
@@ -101,6 +104,7 @@ private:
         int activeMember = 0;
 
         HWND hwnd = nullptr;
+        std::optional<bool> sampledLightText;
         GlassSurfaceWindow glass;
         winrt::com_ptr<IDWriteTextFormat> bigFmt;
         winrt::com_ptr<IDWriteTextFormat> titleFmt;
@@ -116,6 +120,8 @@ private:
         winrt::com_ptr<IDWriteTextFormat> avCenterTinyFmt;
         float widthDip = 280.0f;
         float heightDip = 148.0f;
+        HMONITOR instMonitor = nullptr;
+        float instDpiScale = 1.0f;
         bool mouseDown = false;
         bool dragging = false;
         POINT pressScreenPt{};
@@ -130,10 +136,15 @@ private:
         bool enteringEditNote = false;
         bool caretVisible = true;
         bool selectingNote = false;
-        float noteScrollDip = 0.0f;
+        bool noteClearPressed = false;
+        std::wstring noteBeforeClear;  // 仅本次编辑可撤销，输入新内容或结束编辑即释放。
+        bool noteFollowCaret = true;
+        bool noteSavePending = false;
+        float noteMaxScrollPx = 0.0f;
         text_edit::TextEditState noteEdit;
         text_edit::DrawEditResult noteCaretRes{};
         winrt::com_ptr<IDWriteTextFormat> noteEditFmt;
+        winrt::com_ptr<IDWriteTextFormat> avSmallValFmt;
 
         // 天气小组件内联城市搜索状态
         bool editingWeatherCity = false;
@@ -176,6 +187,8 @@ private:
     void SwitchStackMember(WidgetInstance& w, int nextIdx);
     void BeginEditNote(WidgetInstance& w);
     void EndEditNote(WidgetInstance& w);
+    void ScheduleNoteSave(WidgetInstance& w);
+    void FlushPendingNoteSave(WidgetInstance& w);
     void BeginEditWeatherCity(WidgetInstance& w);
     void EndEditWeatherCity(WidgetInstance& w, bool commit);
     void RefreshDocsWidgetEntries(WidgetInstance& w, bool forceReload = false);
@@ -190,7 +203,8 @@ private:
     void PruneClipboardThumbCache(WidgetInstance& w);
     void DestroyAllInstances();
     void CreateInstance(const std::vector<WidgetConfig>& groupMembers);
-    void RedrawWidget(WidgetInstance& w);
+    void RebuildInstanceFonts(WidgetInstance& w);
+    void RedrawWidget(WidgetInstance& w, bool onlyIfContrastChanged = false);
     bool IsInstanceTransparent(const WidgetInstance& w) const;
     void ComputeCardBlurAndAlpha(const WidgetInstance& w, float& outBlurDip, float& outCardAlpha) const;
 
@@ -230,6 +244,7 @@ private:
     std::wstring m_quickNote;
     std::wstring m_docFolderPath;
     std::unordered_map<std::wstring, PomodoroState> m_pomoStates;
+    winrt::com_ptr<ID2D1StrokeStyle> m_roundCapStrokeStyle;
 
     std::vector<std::unique_ptr<WidgetInstance>> m_instances;
 };

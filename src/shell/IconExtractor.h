@@ -32,6 +32,10 @@ IconBitmap ExtractForWindow(HWND hwnd, const std::wstring& exePath, const std::w
 // 直接解码自定义图标图片（.png / .ico / .jpg / .bmp）。
 IconBitmap ExtractFileImage(const std::wstring& imagePath, int desiredSizePx = 256);
 
+// 将用户选择的自定义图标拷贝到受管持久化目录（%APPDATA%\MacDock\custom_icons\，尊重 MACDOCK_DATA_DIR），
+// 彻底防止原文件被删除/移动或位于临时目录导致自定义图标自动还原为默认图标！
+std::wstring PersistCustomIconCopy(const std::wstring& srcPath);
+
 // 解析并提取图标资源规范（如 "C:\...\Web Applications\_crx_...\Site.ico,0" 或 "app.dll,-101"），自动挑选 .ico 最高分辨率帧。
 IconBitmap ExtractFromIconResource(const std::wstring& iconSpec, int desiredSizePx = 256);
 

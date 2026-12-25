@@ -1,8 +1,12 @@
 #include "pch.h"
+#include "core/AtomicFile.h"
+#include "shell/ClipboardIO.h"
 
+#include <chrono>
 #include "core/Log.h"
 #include "core/StringUtil.h"
 #include "shell/ClipboardService.h"
+#include "shell/ClipboardHistory.h"
 
 namespace {
 
@@ -12,6 +16,8 @@ using winrt::Windows::Data::Json::JsonValue;
 using winrt::Windows::Data::Json::JsonValueType;
 
 constexpr wchar_t kClipboardListenerClass[] = L"MacDockClipboardListenerWnd";
+constexpr UINT kMsgClipboardWorkerNotify = WM_APP + 77;
+constexpr uint64_t kMaxClipboardImageDiskBytes = 20ULL * 1024ULL * 1024ULL;  // 剪贴板截图目录 20 MB 配额上限
 
 std::wstring ClipboardDir() {
     return Str::LocalDataDir() + L"\\clipboard";
@@ -19,6 +25,16 @@ std::wstring ClipboardDir() {
 
 std::wstring ClipboardHistoryPath() {
     return ClipboardDir() + L"\\history.json";
+}
+
+// 历史跨重启持久化，需使用 Unix 毫秒。相同系统时钟刻度下的多次操作也需独立 ID。
+uint64_t NextClipboardTimestamp() {
+    using namespace std::chrono;
+    static std::atomic<uint64_t> lastTimestamp{0};
+    const auto now = static_cast<uint64_t>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+    uint64_t prior = lastTimestamp.load(std::memory_order_relaxed);
+    while (!lastTimestamp.compare_exchange_weak(prior, std::max(now, prior + 1), std::memory_order_relaxed)) {}
+    return std::max(now, prior + 1);
 }
 
 std::wstring FormatBytesFriendly(uint64_t bytes) {
@@ -113,21 +129,17 @@ bool IsClipboardContentSensitiveLocked() {
 void CleanupEvictedClipboardItemsLocked(
     const std::vector<clipboard_logic::ClipboardItem>& liveItems,
     const std::vector<clipboard_logic::ClipboardItem>& evicted,
-    std::unordered_map<std::wstring, IconBitmap>& thumbCache) {
+    std::unordered_map<std::wstring, IconBitmap>& thumbCache,
+    std::unordered_set<std::wstring>& pruneAfterSave) {
     for (const auto& old : evicted) {
         thumbCache.erase(old.id);
         if (!old.imageCachePath.empty() && old.filePaths.empty()) {
-            bool stillReferenced = false;
-            for (const auto& cur : liveItems) {
-                if (!cur.imageCachePath.empty() &&
-                    _wcsicmp(cur.imageCachePath.c_str(), old.imageCachePath.c_str()) == 0) {
-                    stillReferenced = true;
-                    break;
-                }
-            }
-            if (!stillReferenced) {
-                DeleteFileW(old.imageCachePath.c_str());
-            }
+            const auto key = clipboard_history::ImageKey(old.imageCachePath);
+            const bool stillReferenced = std::any_of(liveItems.begin(), liveItems.end(),
+                [&](const auto& item) { return clipboard_history::References(item, key); });
+            if (!stillReferenced && old.category == clipboard_logic::ClipboardCategory::Image &&
+                clipboard_history::IndexedImage(old.imageCachePath, ClipboardDir()))
+                pruneAfterSave.insert(old.imageCachePath);
         }
     }
 }
@@ -141,8 +153,23 @@ ClipboardService::~ClipboardService() {
 void ClipboardService::Initialize(HINSTANCE hInst, ChangeCallback onChanged) {
     Shutdown();
     m_onChanged = std::move(onChanged);
-    LoadFromDisk();
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_items.clear();
+        m_thumbCache.clear();
+        m_pruneAfterSave.clear();
+        m_ignoreNextSeq = 0;
+    }
+    bool pruning = false;
+    if (LoadFromDisk()) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        EnforceDiskQuotaLocked();
+        pruning = !m_pruneAfterSave.empty();
+    } else if (!m_history.writable) {
+        LOG(L"ClipboardService: history unreadable or incompatible; existing disk contents protected.");
+    }
 
+#ifndef MACDOCK_TEST_SOURCE_ROOT
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.hInstance = hInst;
@@ -155,11 +182,211 @@ void ClipboardService::Initialize(HINSTANCE hInst, ChangeCallback onChanged) {
     if (m_hwnd) {
         AddClipboardFormatListener(m_hwnd);
     }
+#endif
+    {
+        std::lock_guard<std::mutex> lk(m_ioMutex);
+        StartWorkerLocked();
+    }
+    if (pruning) EnqueueDiskSave();
+}
+
+void ClipboardService::SetCaptureEnabled(bool enabled) {
+    m_captureEnabled.store(enabled, std::memory_order_release);
+}
+
+void ClipboardService::StartWorkerLocked() {
+    if (m_ioThread.joinable()) return;
+    m_ioStop = false;
+    m_ioThread = std::thread([this]() { WorkerLoop(); });
+}
+
+void ClipboardService::StopWorker() {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lk(m_ioMutex);
+        m_ioStop = true;
+        toJoin = std::move(m_ioThread);
+    }
+    m_ioCv.notify_all();
+    if (toJoin.joinable()) toJoin.join();
+}
+
+void ClipboardService::EnqueueDiskSave() {
+    {
+        std::lock_guard<std::mutex> lk(m_ioMutex);
+        if (!m_ioThread.joinable() && !m_ioStop) {
+            StartWorkerLocked();
+        }
+        m_pendingDiskSave = true;
+    }
+    m_ioCv.notify_one();
+}
+
+void ClipboardService::EnforceDiskQuotaLocked() {
+    if (!m_history.writable) return;
+    const std::wstring dir = ClipboardDir();
+    if (!clipboard_history::SafeDirectory(dir)) return;
+    struct CachedFile {
+        uint64_t mtime = 0;
+        uint64_t bytes = 0;
+        std::wstring path;
+        std::wstring lowerPath;
+    };
+    std::vector<CachedFile> files;
+    uint64_t totalBytes = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\clip_*.png").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !clipboard_history::IsCacheName(fd.cFileName)) continue;
+        const uint64_t bytes = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        const uint64_t mtime =
+            (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        const std::wstring full = dir + L"\\" + fd.cFileName;
+        std::wstring low = clipboard_history::ImageKey(full);
+        totalBytes += bytes;
+        files.push_back({mtime, bytes, full, std::move(low)});
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    std::unordered_set<std::wstring> referenced;
+    std::unordered_set<std::wstring> protectedNames;
+    for (const auto& it : m_items) {
+        if (!it.imageCachePath.empty()) {
+            const auto key = clipboard_history::ImageKey(it.imageCachePath);
+            referenced.insert(key);
+            if (it.pinned || !it.filePaths.empty()) protectedNames.insert(key);
+        }
+        // A dropped file list can reference the same image at any position.
+        // Cache quota must never remove an original file in a live selection.
+        for (const auto& path : it.filePaths) {
+            if (path.empty()) continue;
+            const auto key = clipboard_history::ImageKey(path);
+            referenced.insert(key);
+            protectedNames.insert(key);
+        }
+    }
+    for (auto it = files.begin(); it != files.end();) {
+        if (referenced.count(it->lowerPath) == 0) {
+            m_pruneAfterSave.insert(it->path);
+            totalBytes = (totalBytes > it->bytes) ? (totalBytes - it->bytes) : 0;
+            it = files.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (totalBytes <= kMaxClipboardImageDiskBytes) return;
+    std::sort(files.begin(), files.end(), [](const CachedFile& a, const CachedFile& b) { return a.mtime < b.mtime; });
+    for (const auto& f : files) {
+        if (totalBytes <= kMaxClipboardImageDiskBytes) break;
+        if (protectedNames.count(f.lowerPath)) continue;
+        {
+            m_pruneAfterSave.insert(f.path);
+            totalBytes = (totalBytes > f.bytes) ? (totalBytes - f.bytes) : 0;
+            for (auto it = m_items.begin(); it != m_items.end();) {
+                if (!it->imageCachePath.empty() && it->filePaths.empty() &&
+                    clipboard_history::ImageKey(it->imageCachePath) == f.lowerPath) {
+                    m_thumbCache.erase(it->id);
+                    it = m_items.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+}
+
+void ClipboardService::WorkerLoop() {
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (true) {
+        PendingBitmapJob job{};
+        bool hasJob = false;
+        bool doSave = false;
+        {
+            std::unique_lock<std::mutex> lk(m_ioMutex);
+            m_ioCv.wait(lk, [&]() { return m_ioStop || !m_pendingBitmaps.empty() || m_pendingDiskSave; });
+            // 停止接收后排空已接受的有界队列及最后一次保存，避免立即退出丢记录。
+            if (m_ioStop && m_pendingBitmaps.empty() && !m_pendingDiskSave) break;
+            if (!m_pendingBitmaps.empty()) {
+                job = m_pendingBitmaps.front();
+                m_pendingBitmaps.pop_front();
+                hasJob = true;
+            } else if (m_pendingDiskSave) {
+                m_pendingDiskSave = false;
+                doSave = true;
+            }
+        }
+
+        try {
+            if (hasJob && job.hbm) {
+                struct BitmapOwner {
+                    HBITMAP handle;
+                    ~BitmapOwner() { DeleteObject(handle); }
+                } bitmap{job.hbm};
+                std::wstring pngPath;
+                int iw = 0, ih = 0;
+                // Busy metadata must not turn sustained input into unindexed files.
+                // Retry the preceding image first, never stage an unbounded backlog.
+                if (m_history.uncommittedImage) SaveToDisk();
+                if (!m_history.MayStageImage(ClipboardHistoryPath())) continue;
+                const bool saved = SaveBitmapAsPngFile(job.hbm, job.timestampMs, pngPath, iw, ih);
+                DIBSECTION ds{};
+                uint64_t pixHash = job.timestampMs;
+                if (GetObjectW(job.hbm, sizeof(ds), &ds) > 0 && ds.dsBm.bmBits) {
+                    // 同尺寸截图常有相同的顶部或底部，不能只对首 64 KB 去重。
+                    const size_t bytes = static_cast<size_t>(ds.dsBm.bmWidthBytes) * std::abs(ds.dsBm.bmHeight);
+                    pixHash = HashBytesFnv64(ds.dsBm.bmBits, bytes) ^ (static_cast<uint64_t>(iw) << 32) ^ ih;
+                }
+
+                if (saved && !pngPath.empty()) {
+                    clipboard_logic::ClipboardItem item;
+                    item.id = L"cb_img_" + std::to_wstring(job.timestampMs);
+                    item.category = clipboard_logic::ClipboardCategory::Image;
+                    item.imageCachePath = pngPath;
+                    item.title = L"剪贴板截图 (" + std::to_wstring(iw) + L"×" + std::to_wstring(ih) + L")";
+                    item.subtitle = L"图片 · " + job.timeStr;
+                    item.signature = L"img:" + std::to_wstring(pixHash);
+                    item.timestampMs = job.timestampMs;
+
+                    {
+                        std::lock_guard<std::mutex> lk(m_mutex);
+                        if (job.generation != m_imageGeneration) {
+                            DeleteFileW(pngPath.c_str());
+                            continue;
+                        }
+                        m_history.uncommittedImage = true;
+                        const auto evicted = clipboard_logic::UpsertClipboardItem(m_items, std::move(item), 80);
+                        CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache, m_pruneAfterSave);
+                        EnforceDiskQuotaLocked();
+                        m_revision.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                    EnqueueDiskSave();
+                    if (m_hwnd && IsWindow(m_hwnd)) {
+                        PostMessageW(m_hwnd, kMsgClipboardWorkerNotify, 0, 0);
+                    }
+                }
+                continue;
+            }
+
+            if (doSave) {
+                SaveToDisk();
+            }
+        } catch (...) {
+            LOG(L"ClipboardService: could not process clipboard history update.");
+        }
+    }
+    if (SUCCEEDED(hrCo)) CoUninitialize();
 }
 
 void ClipboardService::Shutdown() {
     if (m_hwnd) {
+        KillTimer(m_hwnd, 1);
         RemoveClipboardFormatListener(m_hwnd);
+    }
+    StopWorker();  // 工作线程不再投递消息之后才能销毁窗口或改变 m_hwnd。
+    if (m_hwnd) {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
@@ -178,19 +405,36 @@ LRESULT CALLBACK ClipboardService::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 }
 
 LRESULT ClipboardService::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == kMsgClipboardWorkerNotify) {
+        NotifyChanged();
+        return 0;
+    }
     if (msg == WM_CLIPBOARDUPDATE) {
-        const DWORD seq = GetClipboardSequenceNumber();
-        if (m_ignoreNextSeq != 0 && seq == m_ignoreNextSeq) {
-            m_ignoreNextSeq = 0;
+        if (!m_captureEnabled.load(std::memory_order_acquire)) {
             return 0;
         }
-        CaptureCurrentClipboard();
+        const DWORD seq = GetClipboardSequenceNumber();
+        if (m_ignoreNextSeq != 0 && seq == m_ignoreNextSeq) {
+            KillTimer(hwnd, 1);
+            return 0;
+        }
+        m_ignoreNextSeq = 0;
+        // Item 15：延迟 160ms 防抖异步读取剪贴板，避免在 Word/Excel OLE 初始化或打印准备瞬间同步争抢全局 OpenClipboard 锁
+        SetTimer(hwnd, 1, 160, nullptr);
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == 1) {
+        KillTimer(hwnd, 1);
+        if (m_captureEnabled.load(std::memory_order_acquire) &&
+            (!m_ignoreNextSeq || m_ignoreNextSeq != GetClipboardSequenceNumber())) {
+            CaptureCurrentClipboard();
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool ClipboardService::SaveBitmapAsPngFile(HBITMAP hbm, std::wstring& outPath, int& outW, int& outH) {
+bool ClipboardService::SaveBitmapAsPngFile(HBITMAP hbm, uint64_t timestampMs, std::wstring& outPath, int& outW, int& outH) {
     if (!hbm) return false;
     winrt::com_ptr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.put())))) {
@@ -207,8 +451,12 @@ bool ClipboardService::SaveBitmapAsPngFile(HBITMAP hbm, std::wstring& outPath, i
 
     const std::wstring dir = ClipboardDir();
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    const uint64_t nowMs = GetTickCount64();
+    const uint64_t nowMs = timestampMs;
     outPath = dir + L"\\clip_" + std::to_wstring(nowMs) + L"_" + std::to_wstring(w) + L"x" + std::to_wstring(h) + L".png";
+    if (!clipboard_history::ReserveImage(outPath, dir)) {
+        outPath.clear();
+        return false;
+    }
 
     winrt::com_ptr<IWICStream> stream;
     winrt::com_ptr<IWICBitmapEncoder> enc;
@@ -233,8 +481,7 @@ bool ClipboardService::SaveBitmapAsPngFile(HBITMAP hbm, std::wstring& outPath, i
         return failAndCleanup();
     }
     WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
-    frame->SetPixelFormat(&pf);
-    if (FAILED(frame->WriteSource(wicBmp.get(), nullptr)) ||
+    if (FAILED(frame->SetPixelFormat(&pf)) || FAILED(frame->WriteSource(wicBmp.get(), nullptr)) ||
         FAILED(frame->Commit()) || FAILED(enc->Commit())) {
         return failAndCleanup();
     }
@@ -242,100 +489,66 @@ bool ClipboardService::SaveBitmapAsPngFile(HBITMAP hbm, std::wstring& outPath, i
 }
 
 void ClipboardService::CaptureCurrentClipboard() {
-    if (!OpenClipboard(m_hwnd)) return;
-
-    // 尊重 Windows 剪贴板隐私标记（密码管理器 / 隐私输入框），绝不将敏感凭据明文采集或落盘
-    if (IsClipboardContentSensitiveLocked()) {
-        CloseClipboard();
-        return;
-    }
-
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    return;
+#else
     std::vector<std::wstring> dropPaths;
+    UINT originalCount = 0;
     HBITMAP copiedBmp = nullptr;
     std::wstring clipText;
+    {
+        clipboard_io::Session session(m_hwnd);
+        if (!session) return;
 
-    if (IsClipboardFormatAvailable(CF_HDROP)) {
-        if (HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
-            const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
-            const UINT cap = std::min<UINT>(count, 32);
-            for (UINT i = 0; i < cap; ++i) {
-                const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-                if (len == 0 || len > 2048) continue;
-                std::wstring p(len + 1, L'\0');
-                if (DragQueryFileW(hDrop, i, p.data(), len + 1) > 0) {
-                    p.resize(wcslen(p.c_str()));
-                    if (!p.empty()) dropPaths.push_back(std::move(p));
-                }
+        // 尊重 Windows 剪贴板隐私标记（密码管理器 / 隐私输入框），绝不将敏感凭据明文采集或落盘
+        if (IsClipboardContentSensitiveLocked()) return;
+
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            if (HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+                dropPaths = clipboard_io::ReadDroppedFiles(hDrop, originalCount);
             }
         }
-    } else {
-        // UX-12：从 Excel / Word / 浏览器复制单元格或富文本时，系统剪贴板会同时放入 CF_UNICODETEXT 与 CF_BITMAP 预览图；
-        // 必须优先采集非空文本，仅在无文本时才作为纯截图/位图保存，防止文字复制被劫持成 PNG 图片！
-        if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-                const size_t maxChars = std::min<size_t>(65536, GlobalSize(h) / sizeof(wchar_t));
-                if (maxChars > 0) {
-                    if (const auto* txt = static_cast<const wchar_t*>(GlobalLock(h))) {
-                        const size_t n = wcsnlen(txt, maxChars);
-                        clipText.assign(txt, n);
-                        GlobalUnlock(h);
+        if (dropPaths.empty()) {
+            // UX-12：从 Excel / Word / 浏览器复制单元格或富文本时，系统剪贴板会同时放入 CF_UNICODETEXT 与 CF_BITMAP 预览图；
+            // 必须优先采集非空文本，仅在无文本时才作为纯截图/位图保存，防止文字复制被劫持成 PNG 图片！
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                clipText = clipboard_io::ReadTextLocked(65536, clipboard_io::TextMode::Raw);
+            }
+            const bool hasNonWhitespaceText = std::any_of(clipText.begin(), clipText.end(), [](wchar_t ch) {
+                return ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n';
+            });
+            if (!hasNonWhitespaceText) {
+                clipText.clear();
+                if (IsClipboardFormatAvailable(CF_BITMAP)) {
+                    if (HANDLE h = GetClipboardData(CF_BITMAP)) {
+                        copiedBmp = static_cast<HBITMAP>(CopyImage(h, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
                     }
                 }
             }
         }
-        const bool hasNonWhitespaceText = std::any_of(clipText.begin(), clipText.end(), [](wchar_t ch) {
-            return ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n';
-        });
-        if (!hasNonWhitespaceText) {
-            clipText.clear();
-            if (IsClipboardFormatAvailable(CF_BITMAP)) {
-                if (HANDLE h = GetClipboardData(CF_BITMAP)) {
-                    copiedBmp = static_cast<HBITMAP>(CopyImage(h, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
-                }
-            }
-        }
     }
-    CloseClipboard();
 
     if (!dropPaths.empty()) {
-        AddDroppedFiles(dropPaths);
+        AddDroppedFiles(dropPaths, originalCount);
         return;
     }
 
-    const uint64_t nowMs = GetTickCount64();
+    const uint64_t nowMs = NextClipboardTimestamp();
     const std::wstring timeStr = MakeTimeBadgeNow();
 
     if (copiedBmp) {
-        std::wstring pngPath;
-        int iw = 0, ih = 0;
-        const bool saved = SaveBitmapAsPngFile(copiedBmp, pngPath, iw, ih);
-        DIBSECTION ds{};
-        uint64_t pixHash = nowMs;
-        if (GetObjectW(copiedBmp, sizeof(ds), &ds) > 0 && ds.dsBm.bmBits) {
-            const size_t sampleBytes = std::min<size_t>(
-                static_cast<size_t>(std::abs(ds.dsBm.bmWidthBytes)) * std::abs(ds.dsBm.bmHeight), 65536);
-            pixHash = HashBytesFnv64(ds.dsBm.bmBits, sampleBytes) ^ (static_cast<uint64_t>(iw) << 32) ^ ih;
-        }
-        DeleteObject(copiedBmp);
-        if (!saved || pngPath.empty()) return;
-
-        clipboard_logic::ClipboardItem item;
-        item.id = L"cb_img_" + std::to_wstring(nowMs);
-        item.category = clipboard_logic::ClipboardCategory::Image;
-        item.imageCachePath = pngPath;
-        item.title = L"剪贴板截图 (" + std::to_wstring(iw) + L"×" + std::to_wstring(ih) + L")";
-        item.subtitle = L"图片 · " + timeStr;
-        item.signature = L"img:" + std::to_wstring(pixHash);
-        item.timestampMs = nowMs;
-
+        // 模块9 #4：将 4K 截图 WIC PNG 编码与落盘彻底移出 UI 主线程，杜绝复制截图时 Dock/主线程卡顿！
         {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            const auto evicted = clipboard_logic::UpsertClipboardItem(m_items, std::move(item), 80);
-            CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache);
-            ++m_revision;
+            std::lock_guard<std::mutex> lk(m_ioMutex);
+            if (!m_ioThread.joinable() && !m_ioStop) StartWorkerLocked();
+            while (m_pendingBitmaps.size() >= 4) {
+                if (m_pendingBitmaps.front().hbm) DeleteObject(m_pendingBitmaps.front().hbm);
+                m_pendingBitmaps.pop_front();
+            }
+            std::lock_guard<std::mutex> itemsLock(m_mutex);
+            m_pendingBitmaps.push_back(PendingBitmapJob{copiedBmp, nowMs, timeStr, m_imageGeneration});
         }
-        SaveToDisk();
-        NotifyChanged();
+        m_ioCv.notify_one();
         return;
     }
 
@@ -347,9 +560,11 @@ void ClipboardService::CaptureCurrentClipboard() {
     item.id = L"cb_txt_" + std::to_wstring(nowMs);
     item.category = cat;
     item.text = (clipText.size() > 16384) ? clipText.substr(0, 16384) : clipText;
+    if (!item.text.empty() && IS_HIGH_SURROGATE(item.text.back())) item.text.pop_back();
     item.title = CollapseSingleLine(trimmed, 72);
     item.subtitle = std::wstring(clipboard_logic::CategoryLabel(cat)) + L" · " +
-                    std::to_wstring(trimmed.size()) + L" 字 · " + timeStr;
+                    std::to_wstring(item.text.size()) + (item.text.size() < clipText.size() ? L" 字（已截取） · " : L" 字 · ") +
+                    timeStr;
     item.signature = clipboard_logic::CategoryKey(cat) + L":" +
                      std::to_wstring(HashBytesFnv64(trimmed.data(), trimmed.size() * sizeof(wchar_t)));
     item.timestampMs = nowMs;
@@ -357,17 +572,18 @@ void ClipboardService::CaptureCurrentClipboard() {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         const auto evicted = clipboard_logic::UpsertClipboardItem(m_items, std::move(item), 80);
-        CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache);
-        ++m_revision;
+        CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache, m_pruneAfterSave);
+        m_revision.fetch_add(1, std::memory_order_acq_rel);
     }
-    SaveToDisk();
+    EnqueueDiskSave();
     NotifyChanged();
+#endif
 }
 
-void ClipboardService::AddDroppedFiles(const std::vector<std::wstring>& paths) {
+void ClipboardService::AddDroppedFiles(const std::vector<std::wstring>& paths, size_t originalCount) {
     if (paths.empty()) return;
     const auto cat = clipboard_logic::ClassifyFilesCategory(paths);
-    const uint64_t nowMs = GetTickCount64();
+    const uint64_t nowMs = NextClipboardTimestamp();
 
     uint64_t totalBytes = 0;
     std::wstring sig = clipboard_logic::CategoryKey(cat) + L":";
@@ -375,7 +591,8 @@ void ClipboardService::AddDroppedFiles(const std::vector<std::wstring>& paths) {
         sig += clipboard_logic::ToLowerCopy(p) + L"|";
         std::error_code ec;
         if (std::filesystem::is_regular_file(std::filesystem::path(p), ec)) {
-            totalBytes += std::filesystem::file_size(std::filesystem::path(p), ec);
+            const auto size = std::filesystem::file_size(std::filesystem::path(p), ec);
+            if (!ec) totalBytes += size;
         }
     }
 
@@ -386,12 +603,12 @@ void ClipboardService::AddDroppedFiles(const std::vector<std::wstring>& paths) {
     item.id = L"cb_file_" + std::to_wstring(nowMs);
     item.category = cat;
     item.filePaths = paths;
+    item.originalFileCount = std::max(originalCount, paths.size());
     if (cat == clipboard_logic::ClipboardCategory::Image && !paths.empty()) {
         item.imageCachePath = paths[0];
     }
-    item.title = (paths.size() == 1)
-                     ? firstName
-                     : (firstName + L" 等 " + std::to_wstring(paths.size()) + L" 项");
+    item.title = clipboard_logic::FileSelectionTitle(firstName, paths.size(), originalCount);
+    if (originalCount > paths.size()) sig += L"partial:" + std::to_wstring(originalCount);
     item.subtitle = std::wstring(clipboard_logic::CategoryLabel(cat)) +
                     (totalBytes > 0 ? (L" · " + FormatBytesFriendly(totalBytes)) : L"") +
                     L" · " + MakeTimeBadgeNow();
@@ -401,10 +618,10 @@ void ClipboardService::AddDroppedFiles(const std::vector<std::wstring>& paths) {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         const auto evicted = clipboard_logic::UpsertClipboardItem(m_items, std::move(item), 80);
-        CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache);
-        ++m_revision;
+        CleanupEvictedClipboardItemsLocked(m_items, evicted, m_thumbCache, m_pruneAfterSave);
+        m_revision.fetch_add(1, std::memory_order_acq_rel);
     }
-    SaveToDisk();
+    EnqueueDiskSave();
     NotifyChanged();
 }
 
@@ -416,55 +633,6 @@ std::vector<clipboard_logic::ClipboardItem> ClipboardService::Items(clipboard_lo
 size_t ClipboardService::TotalCount() const {
     std::lock_guard<std::mutex> lk(m_mutex);
     return m_items.size();
-}
-
-bool ClipboardService::WriteTextToClipboard(const std::wstring& text) {
-    if (!OpenClipboard(m_hwnd)) return false;
-    EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    bool ok = false;
-    if (hMem) {
-        if (void* p = GlobalLock(hMem)) {
-            std::memcpy(p, text.c_str(), bytes);
-            GlobalUnlock(hMem);
-            ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
-        }
-        if (!ok) GlobalFree(hMem);
-    }
-    m_ignoreNextSeq = GetClipboardSequenceNumber();
-    CloseClipboard();
-    return ok;
-}
-
-bool ClipboardService::WriteFilesToClipboardDrop(const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return false;
-    size_t chars = 1;  // 末尾双 '\0'
-    for (const auto& p : paths) chars += p.size() + 1;
-    const size_t totalBytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
-
-    if (!OpenClipboard(m_hwnd)) return false;
-    EmptyClipboard();
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
-    bool ok = false;
-    if (hMem) {
-        if (auto* df = static_cast<DROPFILES*>(GlobalLock(hMem))) {
-            df->pFiles = sizeof(DROPFILES);
-            df->fWide = TRUE;
-            auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(df) + sizeof(DROPFILES));
-            for (const auto& p : paths) {
-                std::memcpy(dst, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
-                dst += p.size() + 1;
-            }
-            *dst = L'\0';
-            GlobalUnlock(hMem);
-            ok = (SetClipboardData(CF_HDROP, hMem) != nullptr);
-        }
-        if (!ok) GlobalFree(hMem);
-    }
-    m_ignoreNextSeq = GetClipboardSequenceNumber();
-    CloseClipboard();
-    return ok;
 }
 
 bool ClipboardService::WriteImageFileToClipboardDib(const std::wstring& imagePath) {
@@ -487,14 +655,10 @@ bool ClipboardService::WriteImageFileToClipboardDib(const std::wstring& imagePat
     UINT w = 0, h = 0;
     if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
 
-    const size_t stride = static_cast<size_t>(w) * 4;
-    std::vector<uint8_t> topDown(stride * h);
-    if (FAILED(conv->CopyPixels(nullptr, static_cast<UINT>(stride),
-                                static_cast<UINT>(topDown.size()), topDown.data()))) {
-        return false;
-    }
-
-    const size_t dibBytes = sizeof(BITMAPINFOHEADER) + topDown.size();
+    if (w > MAXDWORD / 4 || h > MAXDWORD / (w * 4)) return false;
+    const UINT stride = w * 4;
+    const UINT pixelBytes = stride * h;
+    const size_t dibBytes = sizeof(BITMAPINFOHEADER) + static_cast<size_t>(pixelBytes);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, dibBytes);
     if (!hMem) return false;
 
@@ -510,27 +674,24 @@ bool ClipboardService::WriteImageFileToClipboardDib(const std::wstring& imagePat
     hdr->biPlanes = 1;
     hdr->biBitCount = 32;
     hdr->biCompression = BI_RGB;
-    hdr->biSizeImage = static_cast<DWORD>(topDown.size());
+    hdr->biSizeImage = pixelBytes;
     auto* dst = reinterpret_cast<uint8_t*>(hdr + 1);
-    for (UINT y = 0; y < h; ++y) {
-        std::memcpy(dst + static_cast<size_t>(h - 1 - y) * stride,
-                    topDown.data() + static_cast<size_t>(y) * stride, stride);
-    }
-    GlobalUnlock(hMem);
-
-    if (!OpenClipboard(m_hwnd)) {
+    if (FAILED(conv->CopyPixels(nullptr, stride, pixelBytes, dst))) {
+        GlobalUnlock(hMem);
         GlobalFree(hMem);
         return false;
     }
-    EmptyClipboard();
-    const bool ok = (SetClipboardData(CF_DIB, hMem) != nullptr);
-    if (!ok) GlobalFree(hMem);
-    m_ignoreNextSeq = GetClipboardSequenceNumber();
-    CloseClipboard();
-    return ok;
+    // 就地翻转扫描行以保留正高度 DIB 兼容性，避免同时持有两份全尺寸像素。
+    for (UINT y = 0; y < h / 2; ++y) {
+        auto* row = dst + static_cast<size_t>(y) * stride;
+        std::swap_ranges(row, row + stride, dst + static_cast<size_t>(h - 1 - y) * stride);
+    }
+    GlobalUnlock(hMem);
+    return clipboard_io::Publish(m_hwnd, CF_DIB, hMem, &m_ignoreNextSeq);
 }
 
-bool ClipboardService::CopyItemToClipboard(const std::wstring& itemId) {
+bool ClipboardService::CopyItemToClipboard(const std::wstring& itemId, HWND owner, bool* cancelled) {
+    if (cancelled) *cancelled = false;
     clipboard_logic::ClipboardItem target;
     bool found = false;
     {
@@ -546,17 +707,27 @@ bool ClipboardService::CopyItemToClipboard(const std::wstring& itemId) {
     if (!found) return false;
 
     if (!target.filePaths.empty()) {
+        // 提示框可能派发其他消息。只使用锁外的快照，取消时不改动系统剪贴板。
+        if (target.originalFileCount > target.filePaths.size()) {
+            const auto prompt = L"原来有 " + std::to_wstring(target.originalFileCount) + L" 项，历史记录只保存了 " +
+                                std::to_wstring(target.filePaths.size()) + L" 项。是否仅复制已保存的文件？";
+            if (MessageBoxW(owner, prompt.c_str(), L"文件记录不完整",
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                if (cancelled) *cancelled = true;
+                return false;
+            }
+        }
         if (target.category == clipboard_logic::ClipboardCategory::Image && target.filePaths.size() == 1) {
             // 图片文件优先以 CF_DIB 回写，若失败回退 CF_HDROP
             if (WriteImageFileToClipboardDib(target.filePaths[0])) return true;
         }
-        return WriteFilesToClipboardDrop(target.filePaths);
+        return clipboard_io::WriteFiles(m_hwnd, target.filePaths, &m_ignoreNextSeq);
     }
     if (target.category == clipboard_logic::ClipboardCategory::Image && !target.imageCachePath.empty()) {
         return WriteImageFileToClipboardDib(target.imageCachePath);
     }
     if (!target.text.empty()) {
-        return WriteTextToClipboard(target.text);
+        return clipboard_io::WriteText(m_hwnd, target.text, &m_ignoreNextSeq);
     }
     return false;
 }
@@ -580,16 +751,16 @@ bool ClipboardService::OpenItem(const std::wstring& itemId) {
         std::wstring url = clipboard_logic::TrimCopy(target.text);
         const std::wstring low = clipboard_logic::ToLowerCopy(url);
         if (low.rfind(L"www.", 0) == 0) url = L"https://" + url;
-        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return true;
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(),
+                                                        nullptr, nullptr, SW_SHOWNORMAL)) > 32;
     }
     if (!target.filePaths.empty()) {
-        ShellExecuteW(nullptr, L"open", target.filePaths[0].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return true;
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", target.filePaths[0].c_str(),
+                                                        nullptr, nullptr, SW_SHOWNORMAL)) > 32;
     }
     if (!target.imageCachePath.empty()) {
-        ShellExecuteW(nullptr, L"open", target.imageCachePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return true;
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", target.imageCachePath.c_str(),
+                                                        nullptr, nullptr, SW_SHOWNORMAL)) > 32;
     }
     return CopyItemToClipboard(itemId);
 }
@@ -610,7 +781,7 @@ void ClipboardService::TogglePin(const std::wstring& itemId) {
                          });
         ++m_revision;
     }
-    SaveToDisk();
+    EnqueueDiskSave();
     NotifyChanged();
 }
 
@@ -619,38 +790,39 @@ void ClipboardService::RemoveItem(const std::wstring& itemId) {
         std::lock_guard<std::mutex> lk(m_mutex);
         for (auto it = m_items.begin(); it != m_items.end(); ++it) {
             if (it->id == itemId) {
-                if (!it->imageCachePath.empty() && it->filePaths.empty()) {
-                    DeleteFileW(it->imageCachePath.c_str());
-                }
-                m_thumbCache.erase(it->id);
+                std::vector<clipboard_logic::ClipboardItem> removed;
+                removed.push_back(std::move(*it));
                 m_items.erase(it);
+                CleanupEvictedClipboardItemsLocked(m_items, removed, m_thumbCache, m_pruneAfterSave);
                 ++m_revision;
                 break;
             }
         }
     }
-    SaveToDisk();
+    EnqueueDiskSave();
     NotifyChanged();
 }
 
 void ClipboardService::ClearCategory(clipboard_logic::ClipboardCategory cat) {
     {
         std::lock_guard<std::mutex> lk(m_mutex);
+        if (cat == clipboard_logic::ClipboardCategory::All || cat == clipboard_logic::ClipboardCategory::Image) {
+            ++m_imageGeneration;
+        }
+        std::vector<clipboard_logic::ClipboardItem> removed;
         for (auto it = m_items.begin(); it != m_items.end();) {
             const bool match = (cat == clipboard_logic::ClipboardCategory::All || it->category == cat);
             if (match && !it->pinned) {
-                if (!it->imageCachePath.empty() && it->filePaths.empty()) {
-                    DeleteFileW(it->imageCachePath.c_str());
-                }
-                m_thumbCache.erase(it->id);
+                removed.push_back(std::move(*it));
                 it = m_items.erase(it);
             } else {
                 ++it;
             }
         }
+        CleanupEvictedClipboardItemsLocked(m_items, removed, m_thumbCache, m_pruneAfterSave);
         ++m_revision;
     }
-    SaveToDisk();
+    EnqueueDiskSave();
     NotifyChanged();
 }
 
@@ -694,26 +866,33 @@ IconBitmap ClipboardService::GetThumbnailForItem(const clipboard_logic::Clipboar
         }
     }
 
-    if (!bmp.Empty()) {
+    {
         std::lock_guard<std::mutex> lk(m_mutex);
+        // 即使解码失败也写入空哨兵（负缓存），避免损坏/已删/不支持的图片在每次重绘中同步反复调用 WIC 解码！
         m_thumbCache[item.id] = bmp;
     }
     return bmp;
 }
 
-void ClipboardService::LoadFromDisk() {
-    std::ifstream ifs(std::filesystem::path(ClipboardHistoryPath()), std::ios::binary);
-    if (!ifs.is_open()) return;
-    std::string utf8((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (utf8.empty()) return;
-
+bool ClipboardService::LoadFromDisk() try {
+    m_history = {};
+    if (!clipboard_history::SafeDirectory(ClipboardDir())) return false;
+    const auto path = ClipboardHistoryPath();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return false;
     JsonObject root{nullptr};
-    if (!JsonObject::TryParse(Str::FromUtf8(utf8), root) || !root.HasKey(L"items")) return;
+    std::string utf8;
+    const auto result = config_file::Read(path, root, &utf8);
+    if (result == config_file::ReadResult::Missing) {
+        m_history.writable = m_history.missing = true;
+        return false;
+    }
+    if (result != config_file::ReadResult::Complete || !root.HasKey(L"items")) return false;
     const auto arrVal = root.Lookup(L"items");
-    if (arrVal.ValueType() != JsonValueType::Array) return;
+    if (arrVal.ValueType() != JsonValueType::Array) return false;
 
-    std::lock_guard<std::mutex> lk(m_mutex);
-    m_items.clear();
+    std::vector<clipboard_logic::ClipboardItem> restored;
     for (const auto& elem : arrVal.GetArray()) {
         if (elem.ValueType() != JsonValueType::Object) continue;
         const auto o = elem.GetObject();
@@ -729,7 +908,12 @@ void ClipboardService::LoadFromDisk() {
             it.pinned = o.Lookup(L"pinned").GetBoolean();
         }
         if (o.HasKey(L"timestampMs") && o.Lookup(L"timestampMs").ValueType() == JsonValueType::Number) {
-            it.timestampMs = static_cast<uint64_t>(o.Lookup(L"timestampMs").GetNumber());
+            const double ms = o.Lookup(L"timestampMs").GetNumber();
+            if (ms >= 0 && ms < 253402300800000.0) it.timestampMs = static_cast<uint64_t>(ms);
+        }
+        if (o.HasKey(L"originalFileCount") && o.Lookup(L"originalFileCount").ValueType() == JsonValueType::Number) {
+            const double count = o.Lookup(L"originalFileCount").GetNumber();
+            if (count > 0 && count <= UINT_MAX) it.originalFileCount = static_cast<size_t>(count);
         }
         if (o.HasKey(L"filePaths") && o.Lookup(L"filePaths").ValueType() == JsonValueType::Array) {
             for (const auto& fp : o.Lookup(L"filePaths").GetArray()) {
@@ -738,56 +922,81 @@ void ClipboardService::LoadFromDisk() {
                 }
             }
         }
-        if (!it.id.empty()) m_items.push_back(std::move(it));
+        if (!it.id.empty()) restored.push_back(std::move(it));
     }
-}
-
-void ClipboardService::SaveToDisk() const {
-    JsonArray arr;
+    const bool verified = clipboard_history::CanRoundTrip(root) &&
+                          clipboard_history::Fingerprint(utf8, m_history.expected);
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        for (const auto& it : m_items) {
-            JsonObject o;
-            o.Insert(L"id", JsonValue::CreateStringValue(it.id));
-            o.Insert(L"category", JsonValue::CreateStringValue(clipboard_logic::CategoryKey(it.category)));
-            o.Insert(L"text", JsonValue::CreateStringValue(it.text));
-            o.Insert(L"imageCachePath", JsonValue::CreateStringValue(it.imageCachePath));
-            o.Insert(L"title", JsonValue::CreateStringValue(it.title));
-            o.Insert(L"subtitle", JsonValue::CreateStringValue(it.subtitle));
-            o.Insert(L"signature", JsonValue::CreateStringValue(it.signature));
-            o.Insert(L"pinned", JsonValue::CreateBooleanValue(it.pinned));
-            o.Insert(L"timestampMs", JsonValue::CreateNumberValue(static_cast<double>(it.timestampMs)));
-            JsonArray fps;
-            for (const auto& p : it.filePaths) fps.Append(JsonValue::CreateStringValue(p));
-            o.Insert(L"filePaths", fps);
-            arr.Append(o);
+        m_items.swap(restored);
+        m_history.writable = verified;
+    }
+    return verified;
+} catch (...) {
+    LOG(L"ClipboardService: could not load clipboard history.");
+    return false;
+}
+
+void ClipboardService::SaveToDisk() {
+    if (!m_history.writable) return;
+    JsonArray arr;
+    std::unordered_set<std::wstring> prune;
+    std::vector<clipboard_logic::ClipboardItem> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        snapshot = m_items;
+        prune = m_pruneAfterSave;
+    }
+    for (const auto& it : snapshot) {
+        JsonObject o;
+        o.Insert(L"id", JsonValue::CreateStringValue(it.id));
+        o.Insert(L"category", JsonValue::CreateStringValue(clipboard_logic::CategoryKey(it.category)));
+        o.Insert(L"text", JsonValue::CreateStringValue(it.text));
+        o.Insert(L"imageCachePath", JsonValue::CreateStringValue(it.imageCachePath));
+        o.Insert(L"title", JsonValue::CreateStringValue(it.title));
+        o.Insert(L"subtitle", JsonValue::CreateStringValue(it.subtitle));
+        o.Insert(L"signature", JsonValue::CreateStringValue(it.signature));
+        o.Insert(L"pinned", JsonValue::CreateBooleanValue(it.pinned));
+        o.Insert(L"timestampMs", JsonValue::CreateNumberValue(static_cast<double>(it.timestampMs)));
+        JsonArray fps;
+        for (const auto& p : it.filePaths) fps.Append(JsonValue::CreateStringValue(p));
+        o.Insert(L"filePaths", fps);
+        if (it.originalFileCount > it.filePaths.size()) {
+            o.Insert(L"originalFileCount", JsonValue::CreateNumberValue(static_cast<double>(it.originalFileCount)));
         }
+        arr.Append(o);
     }
     JsonObject root;
     root.Insert(L"items", arr);
 
     const std::wstring dir = ClipboardDir();
+    if (!clipboard_history::SafeDirectory(dir) || !clipboard_history::CanRoundTrip(root)) return;
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     const std::string out = Str::ToUtf8(std::wstring(root.Stringify()));
-    const std::wstring targetPath = ClipboardHistoryPath();
-    const std::wstring tmpPath = targetPath + L".tmp." + std::to_wstring(GetCurrentThreadId());
-    bool writeOk = false;
-    {
-        std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
-        if (ofs.is_open()) {
-            ofs.write(out.data(), static_cast<std::streamsize>(out.size()));
-            ofs.flush();
-            writeOk = ofs.good();
-        }
+    const auto path = ClipboardHistoryPath();
+    if (!m_history.Commit(path, out)) {
+        LOG(L"ClipboardService: history changed or unavailable, commit skipped (err=%lu).", GetLastError());
+        return;
     }
-    if (writeOk) {
-        if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                DeleteFileW(tmpPath.c_str());
-            }
+
+    // Never delete an image still referenced by the last durable metadata.
+    // A failed write retains pending cleanup for the next successful save.
+    if (prune.empty() || !m_history.Current(path)) return;
+    for (const auto& candidate : prune) {
+        if (!clipboard_history::IndexedImage(candidate, dir)) continue;
+        const auto key = clipboard_history::ImageKey(candidate);
+        const auto usesPath = [&](const auto& item) { return clipboard_history::References(item, key); };
+        if (std::any_of(snapshot.begin(), snapshot.end(), usesPath)) continue;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (std::any_of(m_items.begin(), m_items.end(), usesPath)) continue;
         }
-    } else {
-        DeleteFileW(tmpPath.c_str());
+        const DWORD attr = GetFileAttributesW(candidate.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            ((attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+             !DeleteFileW(candidate.c_str()))) continue;
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_pruneAfterSave.erase(candidate);
     }
 }
 

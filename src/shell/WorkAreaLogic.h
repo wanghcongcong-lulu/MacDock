@@ -116,7 +116,98 @@ inline bool IsScreenshotProcessName(const wchar_t* exeNameLower) {
            _wcsicmp(base, L"sharex.exe") == 0 ||
            _wcsicmp(base, L"fscapture.exe") == 0 ||
            _wcsicmp(base, L"picpick.exe") == 0 ||
-           _wcsicmp(base, L"flameshot.exe") == 0;
+           _wcsicmp(base, L"flameshot.exe") == 0 ||
+           _wcsicmp(base, L"greenshot.exe") == 0 ||
+           _wcsicmp(base, L"lightshot.exe") == 0 ||
+           _wcsicmp(base, L"snipdo.exe") == 0;
+}
+
+// 内置全屏框选截图遮罩的主流 IM/办公软件进程（单屏/多屏截图时创建的无标题栏置顶全屏遮罩窗需予以避让）
+inline bool IsImWithBuiltinScreenshotProcessName(const wchar_t* exeNameLower) {
+    if (!exeNameLower || !exeNameLower[0]) return false;
+    const wchar_t* base = exeNameLower;
+    for (const wchar_t* p = exeNameLower; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    }
+    return _wcsicmp(base, L"weixin.exe") == 0 ||
+           _wcsicmp(base, L"wechat.exe") == 0 ||
+           _wcsicmp(base, L"qq.exe") == 0 ||
+           _wcsicmp(base, L"tim.exe") == 0 ||
+           _wcsicmp(base, L"dingtalk.exe") == 0 ||
+           _wcsicmp(base, L"feishu.exe") == 0 ||
+           _wcsicmp(base, L"lark.exe") == 0 ||
+           _wcsicmp(base, L"wxwork.exe") == 0 ||
+           _wcsicmp(base, L"aliim.exe") == 0 ||
+           _wcsicmp(base, L"qianniu.exe") == 0 ||
+           _wcsicmp(base, L"aliworkbench.exe") == 0 ||
+           _wcsicmp(base, L"telegram.exe") == 0;
+}
+
+// 精确区分「贴合工作区的普通最大化窗口」与「保留了 WS_MAXIMIZE 样式位但实际已进入 F11 / HTML5 视频全屏的真全屏窗口」：
+// Chromium (Edge / Chrome) 与 Firefox 在最大化态按 F11 或点击网页视频全屏时，会剥离 WS_CAPTION 并将窗口铺满物理屏 monRc，
+// 但故意保留 GWL_STYLE 中的 WS_MAXIMIZE 位（IsZoomed == TRUE），导致旧逻辑将其误判为普通桌面最大化而漏隐藏 Dock 与 Finder 栏。
+inline bool IsMaximizedWindowActuallyFullscreen(bool zoomed, bool isBrowserLikeClass, LONG_PTR style,
+                                                const RECT& visualRc, const RECT& rawWinRc,
+                                                const RECT& monRc, const RECT& workRc) {
+    const bool coversMonitor = (visualRc.left <= monRc.left + 2 && visualRc.top <= monRc.top + 2 &&
+                                visualRc.right >= monRc.right - 2 && visualRc.bottom >= monRc.bottom - 2);
+    if (!coversMonitor) return false;
+    if (!zoomed) return true;
+
+    // 情形 A：当前屏幕存在工作区预留（顶栏/Dock/原生任务栏任一边缘缩进 >= 6px）。
+    // 普通最大化窗口（含无边框最大化应用与播放视频触发 MPO 的最大化浏览器）受限于 workRc，绝不会跨过预留区铺满整个 monRc；
+    // 一旦视觉边界完整铺满物理屏 monRc，100% 已进入真全屏状态！
+    const bool hasWorkAreaInset = (workRc.top - monRc.top >= 6) || (monRc.bottom - workRc.bottom >= 6) ||
+                                  (workRc.left - monRc.left >= 6) || (monRc.right - workRc.right >= 6);
+    if (hasWorkAreaInset) {
+        return true;
+    }
+
+    // 情形 B：当前屏幕无任何工作区预留（workRc == monRc）。
+    // 普通最大化浏览器保留 WS_CAPTION 且系统最大化会将 rawWinRc 向屏幕外扩缩放边框（通常 6~11px）；
+    // 进入 F11 / 网页视频全屏时则会剥离 WS_CAPTION 且 rawWinRc 零外扩精确贴齐 monRc。
+    if (isBrowserLikeClass) {
+        const bool captionStripped = ((style & WS_CAPTION) != WS_CAPTION);
+        const bool exactRawMonitorFit =
+            (std::abs(rawWinRc.left - monRc.left) <= 2 && std::abs(rawWinRc.top - monRc.top) <= 2 &&
+             std::abs(rawWinRc.right - monRc.right) <= 2 && std::abs(rawWinRc.bottom - monRc.bottom) <= 2);
+        if (captionStripped && exactRawMonitorFit) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 裁剪程序坞输入窗矩形以避让「临时显示原生任务栏」的重叠区域，返回裁剪后是否仍有有效非空可交互区。
+inline bool ClipDockInputRectAgainstNativeTaskbar(RECT& inOutDockInputRc, const RECT& nativeTrayRc) {
+    RECT inter{};
+    if (!IntersectRect(&inter, &inOutDockInputRc, &nativeTrayRc)) {
+        return (inOutDockInputRc.right > inOutDockInputRc.left) &&
+               (inOutDockInputRc.bottom > inOutDockInputRc.top);
+    }
+    const LONG trayW = nativeTrayRc.right - nativeTrayRc.left;
+    const LONG trayH = nativeTrayRc.bottom - nativeTrayRc.top;
+    if (trayW >= trayH) {
+        // 水平原生任务栏（底部或顶部）
+        const LONG dockMidY = (inOutDockInputRc.top + inOutDockInputRc.bottom) / 2;
+        const LONG trayMidY = (nativeTrayRc.top + nativeTrayRc.bottom) / 2;
+        if (trayMidY >= dockMidY) {
+            inOutDockInputRc.bottom = std::min(inOutDockInputRc.bottom, nativeTrayRc.top);
+        } else {
+            inOutDockInputRc.top = std::max(inOutDockInputRc.top, nativeTrayRc.bottom);
+        }
+    } else {
+        // 垂直原生任务栏（左侧或右侧）
+        const LONG dockMidX = (inOutDockInputRc.left + inOutDockInputRc.right) / 2;
+        const LONG trayMidX = (nativeTrayRc.left + nativeTrayRc.right) / 2;
+        if (trayMidX >= dockMidX) {
+            inOutDockInputRc.right = std::min(inOutDockInputRc.right, nativeTrayRc.left);
+        } else {
+            inOutDockInputRc.left = std::max(inOutDockInputRc.left, nativeTrayRc.right);
+        }
+    }
+    return (inOutDockInputRc.right > inOutDockInputRc.left) &&
+           (inOutDockInputRc.bottom > inOutDockInputRc.top);
 }
 
 inline bool IsScreenshotWindowClass(const wchar_t* cls) {
@@ -153,67 +244,167 @@ inline std::wstring QueryProcessImagePathSafe(DWORD pid);
 inline std::wstring QueryProcessExeNameSafe(DWORD pid);
 inline bool IsKnownGameExecutable(const wchar_t* exePathOrName);
 
-// 实时检测指定窗口是否为截图选区遮罩层（供 FullscreenDetector / StageManager / MultiMonitorFollow 统一豁免）
-inline bool IsLiveScreenshotOverlayWindow(HWND hwnd) {
+// 纯规则判定指定窗口特征是否构成全屏截图选区遮罩层（供真实 HWND 检测与单元测试共享，严禁误伤 Snipaste 贴图、透明隐藏缓存窗或第三方置顶浮层！）
+inline bool ShouldTreatAsLiveScreenshotOverlay(bool isScreenshotClass, bool isScreenshotHostProc,
+                                             bool isScreenshotToolProc, bool isImScreenshotProc,
+                                             bool zoomed, LONG_PTR style, LONG_PTR exStyle,
+                                             bool hasZeroAlpha, bool hasEmptyRegion,
+                                             const RECT& wr, const RECT& monRc) {
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) return false;
+    if (hasZeroAlpha || hasEmptyRegion) return false;
+    if (wr.right <= wr.left || wr.bottom <= wr.top) return false;
+
+    const LONG monW = std::max<LONG>(1, monRc.right - monRc.left);
+    const LONG monH = std::max<LONG>(1, monRc.bottom - monRc.top);
+    const bool frameless = ((style & WS_CAPTION) != WS_CAPTION);
+    const bool coversMon = (wr.left <= monRc.left + 2 && wr.top <= monRc.top + 2 &&
+                            wr.right >= monRc.right - 2 && wr.bottom >= monRc.bottom - 2);
+    const bool spansMulti = IsSpanningMultipleMonitors(wr, monRc);
+    const bool largeCover = ((wr.right - wr.left) >= monW * 9 / 10) && ((wr.bottom - wr.top) >= monH * 85 / 100);
+    const bool topmost = ((exStyle & WS_EX_TOPMOST) != 0);
+
+    if (isScreenshotClass) return true;
+    if (isScreenshotHostProc) {
+        return coversMon || spansMulti || largeCover;
+    }
+    if (isScreenshotToolProc) {
+        return !zoomed && topmost && (coversMon || spansMulti);
+    }
+    if (isImScreenshotProc) {
+        return frameless && !zoomed && topmost && (coversMon || spansMulti);
+    }
+    return false;
+}
+
+// 实时检测指定窗口是否为截图选区遮罩层（供 FullscreenDetector / StageManager / MultiMonitorFollow / Z-Order 避让统一调用）
+inline bool IsLiveScreenshotOverlayWindow(HWND hwnd, HMONITOR targetMonitor = nullptr) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
 
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    // 纯鼠标穿透的 OSD / 屏幕水印层不拦截鼠标框选，绝不能误判为截图选区遮罩
+    if ((exStyle & WS_EX_TRANSPARENT) != 0) return false;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr) || wr.right <= wr.left || wr.bottom <= wr.top) return false;
+
+    bool hasZeroAlpha = false;
+    if ((exStyle & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD lwaFlags = 0;
+        if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &lwaFlags) &&
+            (lwaFlags & LWA_ALPHA) != 0 && alpha <= 8) {
+            hasZeroAlpha = true;
+        }
+    }
+    bool hasEmptyRegion = false;
+    {
+        RECT rgnRc{};
+        const int rgnType = GetWindowRgnBox(hwnd, &rgnRc);
+        if (rgnType == NULLREGION ||
+            (rgnType != ERROR && (rgnRc.right <= rgnRc.left || rgnRc.bottom <= rgnRc.top))) {
+            hasEmptyRegion = true;
+        }
+    }
+    if (hasZeroAlpha || hasEmptyRegion) return false;
+
+    bool isScreenshotClass = false;
     wchar_t cls[128]{};
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
-        if (IsScreenshotWindowClass(cls)) return true;
+        isScreenshotClass = IsScreenshotWindowClass(cls);
         // 明确豁免远程桌面 (mstsc.exe)、英雄联盟对局窗口 (RiotWindowClass) 及主流游戏/非截图无边框客户端，
         // 防止无边框/全屏游戏或远程桌面被误判成截图遮罩导致 Dock/WindowTracker 遗漏或隐藏失效！
         if (_wcsicmp(cls, L"TscShellContainerClass") == 0 ||
             _wcsicmp(cls, L"TscShellAxHostClassName") == 0 ||
+            wcsncmp(cls, L"MacDock", 7) == 0 ||
+            wcscmp(cls, L"Progman") == 0 ||
+            wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
             game_logic::IsKnownGameWindowClass(cls)) {
             return false;
         }
     }
 
-    // 使用免句柄内核回退查询进程名，穿透反作弊（ACE / Vanguard）权限剥离，优先识别并豁免已知游戏进程；
-    // 仅对纯截图覆盖宿主进程直接判定，Snipaste/ShareX/SnippingTool 正常编辑器主窗结合选区特征判断。
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    bool isScreenshotHostProc = false;
     bool isScreenshotToolProc = false;
-    if (pid != 0) {
+    bool isImScreenshotProc = false;
+    {
         const std::wstring exeName = QueryProcessExeNameSafe(pid);
         if (!exeName.empty()) {
             if (IsKnownGameExecutable(exeName.c_str())) {
                 return false;
             }
-            if (IsScreenshotOverlayHostProcessName(exeName.c_str())) {
-                return true;
-            }
+            isScreenshotHostProc = IsScreenshotOverlayHostProcessName(exeName.c_str());
             isScreenshotToolProc = IsScreenshotProcessName(exeName.c_str());
+            isImScreenshotProc = IsImWithBuiltinScreenshotProcessName(exeName.c_str());
         }
     }
 
-    // 微信 4.0 Qt / QQ NT / 截图工具跨双屏或全屏选区遮罩：无标准标题栏、置顶且覆盖整屏或跨多屏大面积区域
-    RECT wr{};
-    if (!GetWindowRect(hwnd, &wr)) return false;
+    if (!isScreenshotClass && !isScreenshotHostProc && !isScreenshotToolProc && !isImScreenshotProc) {
+        return false;
+    }
+
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
+    const bool spansMulti = IsSpanningMultipleMonitors(wr, mi.rcMonitor);
+    if (targetMonitor && targetMonitor != mon) {
+        // A capture spanning two screens is not necessarily on a third.
+        MONITORINFO target{sizeof(target)};
+        RECT overlap{};
+        if (!spansMulti || !GetMonitorInfoW(targetMonitor, &target) ||
+            !IntersectRect(&overlap, &wr, &target.rcMonitor)) return false;
+    }
+
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    const bool framelessPopup = ((style & WS_POPUP) != 0) && ((style & WS_CAPTION) != WS_CAPTION);
-    const bool coversMon = (wr.left <= mi.rcMonitor.left + 2 && wr.top <= mi.rcMonitor.top + 2 &&
-                            wr.right >= mi.rcMonitor.right - 2 && wr.bottom >= mi.rcMonitor.bottom - 2);
-    if (isScreenshotToolProc && (framelessPopup || coversMon)) {
-        return true;
+    return ShouldTreatAsLiveScreenshotOverlay(isScreenshotClass, isScreenshotHostProc, isScreenshotToolProc,
+                                              isImScreenshotProc, IsZoomed(hwnd) != FALSE, style, exStyle,
+                                              hasZeroAlpha, hasEmptyRegion, wr, mi.rcMonitor);
+}
+
+// 扫描当前桌面是否存在活跃的全屏截图选区遮罩窗（兼容带 WS_EX_NOACTIVATE 不抢 GetForegroundWindow 的 Snipaste/PixPin/微信/QQ 遮罩）：
+// 注意：GetTopWindow(nullptr) 顶部常驻大量隐藏的非置顶 IME / COM 消息窗，必须先跳过不可见窗口，直到遇到首个【可见且非置顶】窗口才终止！
+inline HWND FindActiveScreenshotOverlayWindow(HMONITOR targetMonitor = nullptr) {
+    const HWND fg = GetForegroundWindow();
+    if (fg && IsLiveScreenshotOverlayWindow(fg, targetMonitor)) {
+        return fg;
     }
-    const LONG monW = std::max<LONG>(1, mi.rcMonitor.right - mi.rcMonitor.left);
-    const LONG monH = std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top);
-    const bool largeSpan = ((wr.right - wr.left) >= monW * 9 / 10) && ((wr.bottom - wr.top) >= monH * 8 / 10);
-    if (IsSpanningMultipleMonitors(wr, mi.rcMonitor) && framelessPopup &&
-        (largeSpan || (exStyle & WS_EX_TOPMOST) != 0)) {
-        return true;
+    HWND cur = GetTopWindow(nullptr);
+    int steps = 0;
+    while (cur && steps < 512) {
+        ++steps;
+        if (!IsWindowVisible(cur)) {
+            cur = GetWindow(cur, GW_HWNDNEXT);
+            continue;
+        }
+        const LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if ((ex & WS_EX_TOPMOST) == 0) {
+            break;
+        }
+        if (cur != fg && IsLiveScreenshotOverlayWindow(cur, targetMonitor)) {
+            return cur;
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
     }
-    if (framelessPopup && (exStyle & WS_EX_TOPMOST) != 0 && (exStyle & WS_EX_TOOLWINDOW) != 0 && coversMon) {
-        return true;
-    }
-    return false;
+    return nullptr;
+}
+
+// One global probe covers the common no-overlay case. When multiple tools
+// are active a different overlay may own the other monitor.
+inline HWND ScreenshotOverlayForMonitor(HWND candidate, HMONITOR monitor) {
+    if (!candidate || !monitor) return nullptr;
+    if (IsLiveScreenshotOverlayWindow(candidate, monitor)) return candidate;
+    return FindActiveScreenshotOverlayWindow(monitor);
 }
 
 // 常见大型 PC / 竞技游戏进程识别（支持 LOL 等无边框全屏或独占游戏，进入游戏模式防切回桌面）
@@ -367,6 +558,16 @@ inline std::wstring NtDevicePathToWin32(const std::wstring& ntPath) {
 // 3) 遭反作弊拒绝时，回退至 ntdll!NtQuerySystemInformation(SystemProcessIdInformation=88) 并支持缓冲区扩容重试 + 设备路径转换；
 // 4) 最终兜底 CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) 返回进程文件名。
 inline std::wstring QueryProcessImagePathSafe(DWORD pid) {
+#ifdef MACDOCK_TEST_SOURCE_ROOT
+    // Only this test image is a valid source. Never fall back to snapshotting
+    // other processes, even if retrieving our own module path fails.
+    if (pid <= 4 || pid != GetCurrentProcessId()) return {};
+    std::wstring own(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, own.data(), static_cast<DWORD>(own.size()));
+    if (!n || n >= own.size()) return {};
+    own.resize(n);
+    return own;
+#else
     if (pid <= 4) return {};
 
     auto& st = detail::GetProcessPathCacheState();
@@ -468,6 +669,7 @@ inline std::wstring QueryProcessImagePathSafe(DWORD pid) {
         st.pidToPath[pid] = detail::ProcessPathCacheEntry{resolved, nowMs};
     }
     return resolved;
+#endif
 }
 
 inline std::wstring QueryProcessExeNameSafe(DWORD pid) {
@@ -475,6 +677,26 @@ inline std::wstring QueryProcessExeNameSafe(DWORD pid) {
     if (full.empty()) return {};
     const size_t pos = full.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+}
+
+enum class TaskbarToggleAction {
+    SwitchToHideMode,
+    ResumeHidden,
+    ShowTemporarily,
+};
+
+// 统一「隐藏/临时显示 Windows 原生任务栏 (Ctrl+Alt+T)」动作决策：
+// 1) 若当前配置并非 hide 模式（keep / appbar），点击「隐藏原生任务栏」时直接切换为 hide 模式并立即生效，彻底根治点击无效；
+// 2) 若处于 hide 模式且当前已被我们隐藏（!tempVisible），则临时显示原生任务栏；
+// 3) 若处于 hide 模式且当前临时显示中（或尚未隐藏），则立即恢复隐藏并重新开启守护。
+inline TaskbarToggleAction DecideTaskbarToggleAction(bool isHideMode, bool hiddenByUs, bool tempVisible) {
+    if (!isHideMode) {
+        return TaskbarToggleAction::SwitchToHideMode;
+    }
+    if (hiddenByUs && !tempVisible) {
+        return TaskbarToggleAction::ShowTemporarily;
+    }
+    return TaskbarToggleAction::ResumeHidden;
 }
 
 }  // namespace workarea_logic

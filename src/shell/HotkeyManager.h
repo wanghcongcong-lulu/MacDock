@@ -1,13 +1,16 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cwctype>
 #include <functional>
-#include <future>
 #include <memory>
 #include <string>
 #include <thread>
-#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct DockConfig;
 
 enum class HotkeyAction {
     Launchpad = 1,
@@ -340,56 +343,89 @@ public:
     void ConfigureStageSwitcher(bool enabled, const std::wstring& shortcut);
     void ConfigureQuickSearchHotkey(bool enabled, const std::wstring& shortcut);
 
-    int RegisteredHotkeyCount() const { return m_registeredHotkeyCount; }
+    // Startup/restoration is best-effort. Settings edits use the checked path below.
+    void ConfigureBindings(const DockConfig& config);
+    std::wstring CommitSettings(DockConfig& live, const DockConfig& proposed,
+                                const std::function<bool(const DockConfig&)>& persist);
+    std::wstring RegistrationWarning() const {
+        if (!m_pendingRelease.empty()) return L"部分快捷键未能注销，已禁止响应残留键。若仍被占用，请重启 MacDock。";
+        return m_registrationWarning;
+    }
+    int RegisteredHotkeyCount() const { return static_cast<int>(m_registered.size() + m_pendingRelease.size()); }
     bool HasActiveLowLevelHooks() const {
-        return m_wantKbHook.load(std::memory_order_acquire) || m_wantMouseHook.load(std::memory_order_acquire);
+        return !m_hookThreadExited.load(std::memory_order_acquire) &&
+               (m_wantKbHook.load(std::memory_order_acquire) || m_wantMouseHook.load(std::memory_order_acquire));
     }
 
-    bool HandleHotkeyMessage(WPARAM wParam);
+    bool IsCurrentRegistration(WPARAM wParam, LPARAM lParam) const;
+    bool HandleHotkeyMessage(WPARAM wParam, LPARAM lParam = 0);
     bool HandleStageSwitchMessage(WPARAM wParam, LPARAM lParam);
     void PollHotCorners(HMONITOR monitor, float dtSec);
 
     static UINT StageSwitchMessage() { return WM_APP + 41; }
     static UINT WinDigitSwitchMessage() { return WM_APP + 42; }
+    void CancelQueuedWinDigitRequests() noexcept {
+        m_winDigitGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+    bool DecodeWinDigitRequest(WPARAM generation, LPARAM payload, int& ordinal, bool& shift) const;
 
 private:
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
 
-    void RebindStandardHotkeys();
+    struct Bindings {
+        std::array<std::wstring, 7> classic{L"ctrl+alt+l", L"ctrl+alt+f", L"ctrl+alt+up", L"ctrl+alt+s",
+                                            L"ctrl+alt+c", L"ctrl+alt+n", L"ctrl+alt+t"};
+        std::wstring quick = L"double_ctrl";
+        std::wstring stage = L"alt+tab";
+        bool global = false, snap = false, search = false, switcher = false;
+        static Bindings Read(const DockConfig& config);
+        bool operator==(const Bindings&) const = default;
+    };
+    struct Registration {
+        HotkeyAction action{};
+        UINT mods = 0, vk = 0;
+        int id = 0;
+        bool Matches(const Registration& other) const {
+            return action == other.action && mods == other.mods && vk == other.vk;
+        }
+    };
+    static std::vector<Registration> Requested(const Bindings& keys);
+    std::wstring ApplyBindings(Bindings next, bool checked, const std::function<bool()>& persist = {},
+                               bool retryUnavailable = false);
+    int NextRegistrationId(const std::vector<int>& staged);
+    void Release(int id);
+    void RetryReleases();
     void UnregisterAll();
     void UpdateLowLevelHooks();
     void UninstallAllHooks();
-    void HookThreadMain(std::shared_ptr<std::promise<DWORD>> readyPromise);
+    void HookThreadMain();
 
     static HotkeyManager* s_instance;
 
     HWND m_hwnd = nullptr;
     ActionCallback m_onAction;
-    bool m_hotkeysEnabled = false;
-    bool m_snapHotkeysEnabled = false;
     bool m_hotCornersEnabled = false;
-    int m_registeredHotkeyCount = 0;
+    Bindings m_bindings;
+    std::vector<Registration> m_registered;
+    std::unordered_set<int> m_pendingRelease;
+    std::wstring m_registrationWarning;
+    int m_nextRegistrationId = 9200;
     // 默认彻底关闭底层键盘与鼠标钩子：绝不擅自拦截 Win+1..9 或鼠标侧键，仅在用户显式勾选后开启！
+    static constexpr LPARAM kWinDigitTagged = 0x20;
+    static constexpr LPARAM kWinDigitShift = 0x10;
+    std::atomic<WPARAM> m_winDigitGeneration{1};
     std::atomic<bool> m_winDigitSwitchEnabled{false};
     std::atomic<bool> m_mouseSideSnapEnabled{false};
     std::atomic<bool> m_gameModeSuspended{false};
-    std::wstring m_launchpadShortcut = L"ctrl+alt+l";
-    std::wstring m_spotlightShortcut = L"ctrl+alt+f";
-    std::wstring m_missionControlShortcut = L"ctrl+alt+up";
-    std::wstring m_stageManagerShortcut = L"ctrl+alt+s";
-    std::wstring m_controlCenterShortcut = L"ctrl+alt+c";
-    std::wstring m_notificationCenterShortcut = L"ctrl+alt+n";
-    std::wstring m_toggleTaskbarShortcut = L"ctrl+alt+t";
-    bool m_quickSearchHotkeyEnabled = false;
-    std::wstring m_quickSearchShortcut = L"double_ctrl";
-
     std::atomic<bool> m_stageSwitchEnabled{false};
     std::atomic<bool> m_stageUseAltTab{true};
-    std::wstring m_stageShortcut = L"alt+tab";
     HHOOK m_kbHook = nullptr;
     HHOOK m_mouseHook = nullptr;
     std::thread m_hookThread;
+    // Owned by the UI thread; never closed until the worker has joined.
+    HANDLE m_hookWake = nullptr;
+    std::atomic<bool> m_hookThreadExited{true};
     std::atomic<DWORD> m_hookThreadId{0};
     std::atomic<bool> m_hookThreadStop{false};
     std::atomic<bool> m_wantKbHook{false};

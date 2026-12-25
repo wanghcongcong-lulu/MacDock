@@ -127,7 +127,7 @@ void GlassPlate::Rebuild(const PlateMetrics& metrics, const Theme& theme) {
 }
 
 void GlassPlate::RebuildBackdropBrush() {
-    if (!m_backdropSupported || !m_hostBackdrop) return;
+    if (!m_backdropSupported || !m_hostBackdrop || !m_host || !m_host->CanSampleBackdrop()) return;
     const auto& c = m_host->GetCompositor();
     const bool pureLiquid = (m_metrics.stylePreset == L"lume_liquid");
     // 纯液态玻璃（Lumedesktop 风格）采用清透水滴低雾折射（避免重度磨砂把壁纸糊成白雾）+ 鲜活色散饱和度增强
@@ -240,50 +240,7 @@ void GlassPlate::RenderBorder() {
             return;
         }
 
-        // iOS 26 / macOS Tahoe 液态玻璃折射表面：顶部弧面光带 + 底部柔光回弹 + 纯净菲涅耳高光边（无黑线外框！）
-        const D2D1_ROUNDED_RECT fullRR = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), radius, radius);
-        {
-            const D2D1_GRADIENT_STOP sheenStops[3] = {
-                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, theme.dark ? 0.22f : 0.44f)},
-                {0.38f, D2D1::ColorF(0.92f, 0.96f, 1.0f, theme.dark ? 0.04f : 0.10f)},
-                {1.0f, D2D1::ColorF(0.86f, 0.93f, 1.0f, theme.dark ? 0.07f : 0.16f)},
-            };
-            winrt::com_ptr<ID2D1GradientStopCollection> sheenCol;
-            if (SUCCEEDED(ctx->CreateGradientStopCollection(sheenStops, 3, sheenCol.put())) && sheenCol) {
-                winrt::com_ptr<ID2D1LinearGradientBrush> sheenGrad;
-                if (SUCCEEDED(ctx->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(
-                            D2D1::Point2F(0, 0),
-                            m_metrics.vertical ? D2D1::Point2F(w, 0) : D2D1::Point2F(0, h)),
-                        sheenCol.get(), sheenGrad.put())) &&
-                    sheenGrad) {
-                    ctx->FillRoundedRectangle(fullRR, sheenGrad.get());
-                }
-            }
-        }
-
-        const D2D1_GRADIENT_STOP stops[3] = {
-            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, theme.dark ? 0.64f : 0.92f)},
-            {0.48f, D2D1::ColorF(0.88f, 0.94f, 1.0f, theme.dark ? 0.18f : 0.42f)},
-            {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, theme.dark ? 0.40f : 0.74f)},
-        };
-        winrt::com_ptr<ID2D1GradientStopCollection> collection;
-        if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 3, collection.put())) && collection) {
-            winrt::com_ptr<ID2D1LinearGradientBrush> gradient;
-            if (SUCCEEDED(ctx->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(
-                        D2D1::Point2F(0, 0),
-                        m_metrics.vertical ? D2D1::Point2F(w, 0) : D2D1::Point2F(0, h)),
-                    collection.get(), gradient.put())) &&
-                gradient) {
-                const float rimW = std::max(1.15f, line * 1.25f);
-                const float o = rimW * 0.5f;
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(o, o, w - o, h - o),
-                                                            std::max(1.0f, radius - o),
-                                                            std::max(1.0f, radius - o)),
-                                          gradient.get(), rimW);
-            }
-        }
+        LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0, 0, w, h), radius, theme.dark, std::max(1.0f, line));
     });
 }
 
@@ -309,7 +266,11 @@ void GlassPlate::ApplyColors() {
     const Theme eff = EffectivePresetTheme();
     // 关键修复：当 Windows 开启节能模式或系统关闭透明效果时，DWM HostBackdropBrush 会返回纯黑 (0,0,0,255)！
     // 必须同时检查 m_theme.transparency：不支持 HostBackdrop 时隐藏 m_backdrop，改用清透液态玻璃半透明着底（永不发黑）！
-    const bool hostGlass = m_backdropSupported && m_metrics.glassEnabled && m_theme.transparency &&
+    const bool canSample=m_host && m_host->CanSampleBackdrop();
+    if (canSample && m_backdropSupported && m_metrics.glassEnabled && m_theme.transparency && !m_backdrop.Brush()) {
+        RebuildBackdropBrush();
+    }
+    const bool hostGlass = canSample && m_backdropSupported && m_metrics.glassEnabled && m_theme.transparency &&
                            (m_backdrop.Brush() != nullptr);
     m_backdrop.IsVisible(hostGlass);
     if (!m_metrics.glassEnabled) {
@@ -318,8 +279,17 @@ void GlassPlate::ApplyColors() {
         m_tintBrush.Color(eff.tint.ToWinRT());
     } else {
         RgbaColor fallbackGlass = eff.tint;
-        const int minFallbackA = (m_metrics.stylePreset == L"lume_liquid") ? 18 : 46;
-        fallbackGlass.a = static_cast<uint8_t>(std::clamp<int>(eff.tint.a, minFallbackA, 205));
+        // Keep zero-opacity and floating presets clear. Without blur, give
+        // icon labels a quiet material instead of magnifying wallpaper detail.
+        if (eff.tint.a && m_metrics.stylePreset!=L"none") {
+            if (!m_theme.transparency) {
+                fallbackGlass=eff.solidTint;
+                fallbackGlass.a=255;
+            } else {
+                const int minimum=eff.dark ? 154 : 112;
+                fallbackGlass.a=static_cast<uint8_t>(std::clamp(minimum+eff.tint.a/2,minimum,235));
+            }
+        }
         m_tintBrush.Color(fallbackGlass.ToWinRT());
     }
     m_noise.Opacity((m_metrics.stylePreset == L"lume_liquid")

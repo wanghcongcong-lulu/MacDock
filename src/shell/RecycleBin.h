@@ -7,16 +7,15 @@ public:
     RecycleBin& operator=(const RecycleBin&) = delete;
     ~RecycleBin();
 
-    static bool QueryHasItems();
-
-    void Register(HWND hwnd, UINT notifyMsg);
+    // One primary Dock per process. The render window must unregister before destruction.
+    void Register(HWND hwnd, UINT notifyMsg, UINT readyMsg);
     void Unregister();
-
-    // 在窗口收到 notifyMsg 时调用，必要时解锁 Shell 通知并返回状态是否改变。
-    bool HandleNotify(WPARAM wParam, LPARAM lParam, bool& outHasItems);
+    void RetryUnavailable();
+    void HandleNotify(WPARAM wParam, LPARAM lParam);
+    bool ConsumeResult(WPARAM generation, bool& outHasItems);
     bool HasItems() const { return m_hasItems; }
 
 private:
-    ULONG m_notifyId = 0;
+    ULONG_PTR m_generation = 0;
     bool m_hasItems = false;
 };

@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "app/DesignTokens.h"
 #include "core/Log.h"
 #include "core/MathUtil.h"
 #include "render/BackdropEffects.h"
@@ -16,15 +17,16 @@
 namespace {
 
 constexpr wchar_t kMenuClass[] = L"MacDockContextMenu";
-constexpr float kCornerRadiusDip = 14.0f;
-constexpr float kPadYDip = 5.0f;
-constexpr float kPadXDip = 5.0f;
-constexpr float kRowHeightDip = 27.0f;
-constexpr float kSepHeightDip = 9.0f;
-constexpr float kCheckColDip = 18.0f;
-constexpr float kMaxMenuHeightDip = 415.0f;
+constexpr float kCornerRadiusDip = mac_hig::menu::cornerRadius;
+constexpr float kPadYDip = mac_hig::menu::padY;
+constexpr float kPadXDip = mac_hig::menu::padX;
+constexpr float kRowHeightDip = mac_hig::menu::rowHeight;
+constexpr float kSepHeightDip = mac_hig::menu::sepHeight;
+constexpr float kCheckColDip = mac_hig::menu::checkCol;
+constexpr float kMaxMenuHeightDip = mac_hig::menu::maxHeight;
 constexpr int kNavBackItemId = -999999;
 constexpr UINT_PTR kTimerOutsideClickGuard = 301;
+constexpr UINT kOutsideGuardIntervalMs = 25;
 
 void EnableMenuHwndHostBackdrop(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
@@ -135,7 +137,7 @@ void ContextMenuWindow::Initialize(HINSTANCE hInst, CompositionHost& host, Graph
 
 void ContextMenuWindow::RebuildBackdropBrush() {
     if (!m_host || !m_backdrop) return;
-    const bool glass = m_backdropSupported && m_theme.transparency && m_hostBackdrop;
+    bool glass = m_host->CanSampleBackdrop() && m_backdropSupported && m_theme.transparency && m_hostBackdrop;
     m_backdrop.IsVisible(glass);
     if (glass) {
         try {
@@ -143,12 +145,13 @@ void ContextMenuWindow::RebuildBackdropBrush() {
                 m_host->GetCompositor(), m_hostBackdrop, 28.0f * m_dpiScale, 1.94f));
         } catch (const winrt::hresult_error&) {
             m_backdrop.IsVisible(false);
+            glass=false;
         }
     }
 
     const RgbaColor tint = m_theme.dark
-                               ? (glass ? RgbaColor{20, 24, 34, 118} : RgbaColor{34, 36, 44, 242})
-                               : (glass ? RgbaColor{246, 250, 255, 142} : RgbaColor{246, 248, 252, 246});
+                               ? (glass ? RgbaColor{26, 28, 34, 184} : RgbaColor{34, 36, 42, 253})
+                               : (glass ? RgbaColor{248, 250, 255, 200} : RgbaColor{248, 249, 252, 253});
     m_tintBrush.Color(tint.ToWinRT());
 }
 
@@ -161,6 +164,12 @@ void ContextMenuWindow::Show(int anchorScreenX, int anchorScreenY,
     m_items = items;
     m_theme = theme;
     m_dpiScale = std::max(1.0f, dpiScale);
+    if (HMONITOR anchorMon = MonitorFromPoint(POINT{anchorScreenX, anchorScreenY}, MONITOR_DEFAULTTONEAREST)) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(GetDpiForMonitor(anchorMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+            m_dpiScale = static_cast<float>(dx) / 96.0f;
+        }
+    }
     m_anchorScreenX = anchorScreenX;
     m_anchorScreenY = anchorScreenY;
     m_onSelect = std::move(onSelect);
@@ -168,8 +177,8 @@ void ContextMenuWindow::Show(int anchorScreenX, int anchorScreenY,
     m_hoverIndex = -1;
     m_scrollYDip = 0.0f;
 
-    // 创建与当前 DPI 匹配的文字排版格式（支持超长标题省略号裁剪）
-    m_textFormat = FontManager::CreateTextFormat(m_gfx->DWriteFactory(), 12.5f * m_dpiScale,
+    // 创建与当前 DPI 匹配的文字排版格式（对齐 macOS HIG 13 DIP 正文，支持超长标题省略号裁剪）
+    m_textFormat = FontManager::CreateTextFormat(m_gfx->DWriteFactory(), mac_hig::menu::textSize * m_dpiScale,
                                                  DWRITE_FONT_WEIGHT_NORMAL);
     if (m_textFormat) {
         m_textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -185,13 +194,17 @@ void ContextMenuWindow::Show(int anchorScreenX, int anchorScreenY,
 
     m_visible = true;
     RebuildLayoutAndPosition(true);
-    AllowSetForegroundWindow(ASFW_ANY);
-    SetForegroundWindow(m_hwnd);
-    SetFocus(m_hwnd);
+    // P2-7：遵循 macOS 上下文菜单不夺焦惯例——仅当当前前台窗口已属于本线程时才切焦点支持键鼠，
+    // 否则保持 SWP_NOACTIVATE 不抢占用户当前正在工作的应用焦点，避免任务栏闪烁与输入法抖动！
+    const HWND fgHwnd = GetForegroundWindow();
+    const bool ownThreadFg = fgHwnd && (GetWindowThreadProcessId(fgHwnd, nullptr) == GetCurrentThreadId());
+    if (ownThreadFg) {
+        SetFocus(m_hwnd);
+    }
     m_outsideGuardPrevDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
                              ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
     if (m_visible) {
-        SetTimer(m_hwnd, kTimerOutsideClickGuard, 80, nullptr);
+        SetTimer(m_hwnd, kTimerOutsideClickGuard, kOutsideGuardIntervalMs, nullptr);
     }
     if (m_visible && m_onVisibilityChanged) {
         m_onVisibilityChanged(true, m_hwnd, m_source);
@@ -243,13 +256,14 @@ void ContextMenuWindow::RebuildLayoutAndPosition(bool /*resetAnchor*/) {
 
     const float rightExtraDip = hasSubmenu ? 36.0f : 22.0f;
     m_menuWidthDip = mathx::Clamp(std::ceil(maxTextDip + kPadXDip * 2.0f + kCheckColDip + rightExtraDip),
-                                  168.0f, 325.0f);
+                                  mac_hig::menu::minWidth, mac_hig::menu::maxWidth);
     m_contentTotalHeightDip = std::ceil(yDip + kPadYDip);
     m_menuHeightDip = std::min(m_contentTotalHeightDip, monAvailHeightDip);
     m_maxScrollYDip = std::max(0.0f, m_contentTotalHeightDip - m_menuHeightDip);
 
-    // 若列表可滚动且存在已选中的当前节点，自动滚动定位到该项居中附近
-    if (m_maxScrollYDip > 0.0f && firstCheckedIdx >= 0 &&
+    // 模块9 #5：根级右键菜单（如 Dock 空白处右键）严禁因下方勾选开关而自动把第 1 项「偏好设置…」滚出顶部！
+    // 仅在展开子菜单长选择器列表（!m_navStack.empty()）时才自动滚至当前已选中项居中附近。
+    if (!m_navStack.empty() && m_maxScrollYDip > 0.0f && firstCheckedIdx >= 0 &&
         static_cast<size_t>(firstCheckedIdx) < m_itemRects.size()) {
         const float targetCenter =
             (m_itemRects[firstCheckedIdx].topDip + m_itemRects[firstCheckedIdx].bottomDip) * 0.5f;
@@ -300,8 +314,7 @@ void ContextMenuWindow::RebuildLayoutAndPosition(bool /*resetAnchor*/) {
         ShowWindow(m_hwnd, SW_RESTORE);
     }
     EnableMenuHwndHostBackdrop(m_hwnd);
-    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
-    BringWindowToTop(m_hwnd);
+    SetWindowPos(m_hwnd, HWND_TOPMOST, left, top, winW, winH, SWP_SHOWWINDOW | SWP_NOACTIVATE);
 }
 
 void ContextMenuWindow::Hide() {
@@ -593,17 +606,49 @@ LRESULT ContextMenuWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             return 0;
 
+        case WM_DPICHANGED: {
+            const float newDpi = static_cast<float>(HIWORD(wParam)) / 96.0f;
+            if (newDpi >= 0.75f && std::fabs(newDpi - m_dpiScale) > 0.01f) {
+                m_dpiScale = newDpi;
+                if (m_gfx) {
+                    m_textFormat = FontManager::CreateTextFormat(m_gfx->DWriteFactory(),
+                                                                 mac_hig::menu::textSize * m_dpiScale,
+                                                                 DWRITE_FONT_WEIGHT_NORMAL);
+                    if (m_textFormat) {
+                        m_textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        m_textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        m_textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        winrt::com_ptr<IDWriteInlineObject> ellipsis;
+                        if (SUCCEEDED(m_gfx->DWriteFactory()->CreateEllipsisTrimmingSign(m_textFormat.get(),
+                                                                                         ellipsis.put()))) {
+                            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                            m_textFormat->SetTrimming(&trim, ellipsis.get());
+                        }
+                    }
+                }
+                if (m_visible) {
+                    RebuildLayoutAndPosition(false);
+                }
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wParam == kTimerOutsideClickGuard) {
                 if (!m_visible) {
                     KillTimer(hwnd, kTimerOutsideClickGuard);
                     return 0;
                 }
+                // 不夺焦模式下同步支持 Esc 即时关闭菜单（仅在菜单可见期间检测，零全局钩子）
+                if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                    Hide();
+                    return 0;
+                }
                 const bool anyBtnDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
                                         ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
                 const bool newlyPressed = anyBtnDown && !m_outsideGuardPrevDown;
                 m_outsideGuardPrevDown = anyBtnDown;
-                if (newlyPressed && GetForegroundWindow() != m_hwnd) {
+                if (newlyPressed) {
                     POINT pt{};
                     RECT wr{};
                     if (GetCursorPos(&pt) && GetWindowRect(m_hwnd, &wr) && !PtInRect(&wr, pt)) {

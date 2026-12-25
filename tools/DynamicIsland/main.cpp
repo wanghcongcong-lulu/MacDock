@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include "core/FixtureBoundary.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -32,7 +33,13 @@
 #include <endpointvolume.h>
 #include <audiopolicy.h>
 #include <tlhelp32.h>
+#include <UIAutomation.h>
 #include <winhttp.h>
+#ifdef MACDOCK_INTERNAL_VERIFY
+#include <psapi.h>
+#include <cstdarg>
+#pragma comment(lib, "psapi.lib")
+#endif
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -40,8 +47,30 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
+#ifdef MACDOCK_INTERNAL_VERIFY
+#include "../../tests/OfflineClientApis.h"
+#include "../../tests/OfflineFixture.h"
+#endif
 
+#include "app/ConfigLock.h"
+#include "app/ConfigFile.h"
+#include "core/AtomicFile.h"
+#include "render/GlassLens.h"
+#include "shell/IslandIpc.h"
+#include "core/FocusTimer.h"
+#include "core/IslandState.h"
+#include "core/FileShelf.h"
+#include "shell/IslandPipeWriter.h"
+#include "shell/MediaStop.h"
+#include "shell/SessionShutdown.h"
+#include "shell/VisibleMessageCard.h"
+#include "shell/IslandInbox.h"
+#include "shell/NotificationActivation.h"
+#include "ui/NotificationLayout.h"
+#include "shell/MusicFavoriteController.h"
+#include "shell/TrayWakeLogic.h"
 #include "shell/UniversalLyricsEngine.h"
+#include "shell/WorkAreaLogic.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +78,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -84,8 +114,6 @@ using winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionP
 namespace {
 
 constexpr wchar_t kIslandWndClass[] = L"MacDockStandaloneIslandWindow";
-constexpr wchar_t kMutexName[] = L"Local\\MacDockStandaloneIslandMutex";
-constexpr wchar_t kStopEventName[] = L"Local\\MacDockStandaloneIslandStopEvent";
 
 constexpr UINT kMsgToggleExpand = WM_APP + 100;
 constexpr UINT kMsgSwitchAnchor = WM_APP + 101;
@@ -93,7 +121,36 @@ constexpr UINT kMsgReloadConfig = WM_APP + 107;
 constexpr UINT kMsgLyricUpdated = WM_APP + 104;
 constexpr UINT kMsgExternalLiveEvent = WM_APP + 105;
 constexpr UINT kMsgExternalClearApp = WM_APP + 106;
+constexpr UINT kMsgHostPipeEvent = WM_APP + 108;
 constexpr UINT_PTR kTimerLowFreqPoll = 2;
+
+std::wstring ResolveIslandFontFamily(IDWriteFactory* dw, bool useAppleFont) {
+    winrt::com_ptr<IDWriteFontCollection> coll;
+    if (dw) dw->GetSystemFontCollection(coll.put(), FALSE);
+    auto hasFamily = [&](const wchar_t* name) -> bool {
+        if (!coll || !name || !*name) return false;
+        UINT32 idx = 0;
+        BOOL exists = FALSE;
+        return SUCCEEDED(coll->FindFamilyName(name, &idx, &exists)) && exists != FALSE;
+    };
+    if (useAppleFont) {
+        static constexpr const wchar_t* kApplePrefs[] = {
+            L"PingFang SC", L"SF Pro Display", L"SF Pro Text", L"Segoe UI Variable Display",
+            L"Microsoft YaHei UI", L"Segoe UI",
+        };
+        for (const wchar_t* f : kApplePrefs) {
+            if (hasFamily(f)) return f;
+        }
+    } else {
+        static constexpr const wchar_t* kWinPrefs[] = {
+            L"Segoe UI Variable Display", L"Microsoft YaHei UI", L"Segoe UI",
+        };
+        for (const wchar_t* f : kWinPrefs) {
+            if (hasFamily(f)) return f;
+        }
+    }
+    return L"Microsoft YaHei UI";
+}
 
 // 固定预分配画布尺寸 (DIP)：彻底消除 240Hz 弹簧缩放动画期间的 GDI HBITMAP / D2D RenderTarget 重复分配开销！
 constexpr float kCanvasWidthDip = 468.0f;
@@ -156,7 +213,7 @@ void PlayIslandPomodoroChime() {
     }();
     using FnPlaySoundW = BOOL(WINAPI*)(LPCWSTR, HMODULE, DWORD);
     static FnPlaySoundW pPlaySound = []() -> FnPlaySoundW {
-        HMODULE h = LoadLibraryW(L"winmm.dll");
+        HMODULE h = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return h ? reinterpret_cast<FnPlaySoundW>(GetProcAddress(h, "PlaySoundW")) : nullptr;
     }();
     constexpr DWORD kSndMemory = 0x0004;
@@ -181,7 +238,7 @@ enum class CompactMode : int {
     MinimalClock = 3,
 };
 
-enum class HudKind : int {
+    enum class HudKind : int {
     None = 0,
     Volume = 1,
     Mute = 2,
@@ -190,6 +247,7 @@ enum class HudKind : int {
     ShelfAdded = 5,
     NewEmail = 6,
     PomodoroDone = 7,
+    MusicFavorite = 8,
 };
 
 struct Spring1D {
@@ -262,7 +320,62 @@ struct SharedLyricBridge {
     std::wstring fetchedLyricTrackKey;
     std::wstring lastFastRenderedLyric;
     universal_lyrics::AdaptiveTimelineTracker islandTimeline;
+    double fallbackLyricsDurationSec = 0.0;
     bool coverBitmapDirty = false;
+
+    std::mutex favMutex;
+    struct PendingFavoriteResult {
+        bool updateLiked = false;
+        std::wstring title;
+        std::wstring artist;
+        bool nowLiked = false;
+        std::wstring tip;
+        uint64_t durationMs = 2400;
+    };
+    std::vector<PendingFavoriteResult> pendingFavorites;
+
+    // Host ordering, track identity and artwork are a single mutex-protected
+    // snapshot. Epochs also distinguish A -> B -> A while an operation is pending.
+    uint64_t trackRevision{};
+    uint64_t hostSequence{};
+    bool hostLyricsVisible{};
+    struct PollState {
+        std::wstring appId, title, artist;
+        uint64_t lastQuery{}, lastScan{};
+        double lastDuration{}, lastRawPosition{};
+        bool lastPlaying{};
+        universal_lyrics::WindowTrackFallback window{};
+    } poll; // media thread only, never shared between island instances
+
+    static std::wstring TrackKey(bool has, const std::wstring& title, const std::wstring& artist,
+                                 const std::wstring& source) {
+        if (!has || title.empty()) return {};
+        return std::to_wstring(title.size())+L":"+title+std::to_wstring(artist.size())+L":"+artist+source;
+    }
+    bool Matches(bool has, const std::wstring& title, const std::wstring& artist,
+                 const std::wstring& source) const {
+        return media.hasSession==has && media.title==title && media.artist==artist && media.sourceApp==source;
+    }
+    void ResetTrack(const std::wstring& key) {
+        ++trackRevision;
+        lyricTrackKey=key;
+        fetchedLyricTrackKey.clear();
+        lyricLines.clear();
+        lastFastRenderedLyric.clear();
+        fallbackLyricsDurationSec=0.0;
+        hostLyricsVisible=false;
+        coverBitmapDirty=true;
+        media={};
+    }
+    static void TransferCover(MediaSnapshot& dst, MediaSnapshot& src) {
+        dst.coverBgra=std::move(src.coverBgra);
+        dst.coverHash=src.coverHash;
+        dst.coverW=src.coverW;
+        dst.coverH=src.coverH;
+        dst.dominantR=src.dominantR;
+        dst.dominantG=src.dominantG;
+        dst.dominantB=src.dominantB;
+    }
 };
 
 // BUG-P2-19: RAII 封装 WinRT apartment 初始化/反初始化，保证异常路径严格配对 uninit_apartment
@@ -452,7 +565,7 @@ struct IslandWinSqliteApi {
 
     bool Load() {
         if (mod) return true;
-        mod = LoadLibraryW(L"winsqlite3.dll");
+        mod = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mod) return false;
         open_v2 = reinterpret_cast<FnOpenV2>(GetProcAddress(mod, "sqlite3_open_v2"));
         close = reinterpret_cast<FnClose>(GetProcAddress(mod, "sqlite3_close"));
@@ -477,30 +590,50 @@ std::wstring UnescapeIslandXml(std::wstring s) {
             p += tl;
         }
     };
-    rep(L"&amp;", L"&");
     rep(L"&lt;", L"<");
     rep(L"&gt;", L">");
     rep(L"&quot;", L"\"");
     rep(L"&apos;", L"'");
+    rep(L"&amp;", L"&");
     return s;
 }
 
 void ExtractIslandToastText(const std::wstring& xml, std::wstring& outTitle, std::wstring& outBody) {
     outTitle.clear();
     outBody.clear();
+    // Item 11A 强化：大小写无关解析 <text>，剥离 CDATA 并跳过 placement="attribution"
+    const std::wstring xmlLow = universal_lyrics::ToLowerCopy(xml);
     size_t pos = 0;
     while (pos < xml.size()) {
-        const size_t open = xml.find(L"<text", pos);
+        const size_t open = xmlLow.find(L"<text", pos);
         if (open == std::wstring::npos) break;
+        const size_t afterTag = open + 5;
+        if (afterTag < xmlLow.size() && xmlLow[afterTag] != L'>' && xmlLow[afterTag] != L' ' &&
+            xmlLow[afterTag] != L'\t' && xmlLow[afterTag] != L'\r' && xmlLow[afterTag] != L'\n' &&
+            xmlLow[afterTag] != L'/') {
+            pos = afterTag;
+            continue;
+        }
         const size_t gt = xml.find(L'>', open);
         if (gt == std::wstring::npos) break;
         if (gt > open && xml[gt - 1] == L'/') {
             pos = gt + 1;
             continue;
         }
-        const size_t close = xml.find(L"</text>", gt + 1);
+        const std::wstring openTagLow = xmlLow.substr(open, gt - open + 1);
+        const size_t close = xmlLow.find(L"</text>", gt + 1);
         if (close == std::wstring::npos) break;
-        std::wstring val = UnescapeIslandXml(xml.substr(gt + 1, close - gt - 1));
+        pos = close + 7;
+        if (openTagLow.find(L"placement=\"attribution\"") != std::wstring::npos ||
+            openTagLow.find(L"placement='attribution'") != std::wstring::npos) {
+            continue;
+        }
+        std::wstring inner = xml.substr(gt + 1, close - gt - 1);
+        if (inner.size() >= 12 && inner.rfind(L"<![CDATA[", 0) == 0 &&
+            inner.compare(inner.size() - 3, 3, L"]]>") == 0) {
+            inner = inner.substr(9, inner.size() - 12);
+        }
+        std::wstring val = UnescapeIslandXml(inner);
         while (!val.empty() && (val.front() == L' ' || val.front() == L'\r' || val.front() == L'\n')) val.erase(val.begin());
         while (!val.empty() && (val.back() == L' ' || val.back() == L'\r' || val.back() == L'\n')) val.pop_back();
         if (!val.empty()) {
@@ -510,7 +643,6 @@ void ExtractIslandToastText(const std::wstring& xml, std::wstring& outTitle, std
                 outBody += val;
             }
         }
-        pos = close + 7;
     }
 }
 
@@ -548,7 +680,7 @@ bool IsTrueWeChatMainWnd(HWND hwnd) {
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
     if (wcscmp(cls, L"WeChatMainWndForPC") == 0 || wcscmp(cls, L"mmui::MainWindow") == 0) return true;
     wchar_t ttl[160]{};
-    GetWindowTextW(hwnd, ttl, ARRAYSIZE(ttl));
+    InternalGetWindowText(hwnd, ttl, ARRAYSIZE(ttl));
     WINDOWPLACEMENT wp{sizeof(wp)};
     RECT rc{};
     if (GetWindowPlacement(hwnd, &wp)) rc = wp.rcNormalPosition;
@@ -756,47 +888,64 @@ bool IsVisiblePopupMenuActive() {
            ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
 }
 
-void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathFallback);
+void ActivateWeChatWindowSafely(HWND owner, HWND preferredHwnd, const std::wstring& exePathFallback);
 
-void ActivateMessagingAppSafely(const std::wstring& appKey, HWND preferredHwnd, const std::wstring& exePathFallback) {
+void ActivateMessagingAppSafely(HWND owner, const std::wstring& appKey, HWND preferredHwnd,
+                                const std::wstring& exePathFallback) {
     if (appKey == L"mail") {
         // UX-07：按用户配置邮箱域名直接打开对应网页收件箱，避免 mailto: 弹出“撰写新邮件”草稿窗或硬编码跳 QQ 邮箱
         std::wstring webmailUrl;
         const std::wstring dir = GetRoamingMacDockDir();
         if (!dir.empty()) {
-            std::ifstream ifs(std::filesystem::path(dir + L"\\config.json"), std::ios::binary);
-            if (ifs.is_open()) {
-                std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                StripUtf8Bom(raw);
-                JsonObject obj{nullptr};
-                if (!raw.empty() && JsonObject::TryParse(Utf8ToWide(raw), obj)) {
-                    std::wstring emailAddr;
+            JsonObject obj{nullptr};
+            if (config_file::Read(dir+L"\\config.json",obj,nullptr,16*1024*1024)==config_file::ReadResult::Complete) {
+                std::wstring emailAddr;
+                if (obj.HasKey(L"emailAccounts") && obj.Lookup(L"emailAccounts").ValueType() == JsonValueType::Array) {
+                    const auto arr = obj.Lookup(L"emailAccounts").GetArray();
+                    for (uint32_t i = 0; i < arr.Size(); ++i) {
+                        if (arr.GetAt(i).ValueType() != JsonValueType::Object) continue;
+                        const auto acc = arr.GetAt(i).GetObject();
+                        const bool en = !acc.HasKey(L"enabled") ||
+                                        (acc.Lookup(L"enabled").ValueType() == JsonValueType::Boolean &&
+                                         acc.Lookup(L"enabled").GetBoolean());
+                        if (!en) continue;
+                        if (acc.HasKey(L"address") && acc.Lookup(L"address").ValueType() == JsonValueType::String) {
+                            emailAddr = universal_lyrics::ToLowerCopy(std::wstring(acc.Lookup(L"address").GetString()));
+                            if (!emailAddr.empty()) break;
+                        }
+                    }
+                }
+                if (emailAddr.empty() && obj.HasKey(L"emailAddress") &&
+                    obj.Lookup(L"emailAddress").ValueType() == JsonValueType::String) {
+                    emailAddr = universal_lyrics::ToLowerCopy(std::wstring(obj.Lookup(L"emailAddress").GetString()));
+                }
+                if (emailAddr.empty()) {
                     for (const wchar_t* k : {L"emailAccount", L"mailAccount", L"imapUser", L"islandEmailUser"}) {
                         if (obj.HasKey(k) && obj.Lookup(k).ValueType() == JsonValueType::String) {
                             emailAddr = universal_lyrics::ToLowerCopy(std::wstring(obj.Lookup(k).GetString()));
                             if (!emailAddr.empty()) break;
                         }
                     }
-                    const auto atPos = emailAddr.find(L'@');
-                    if (atPos != std::wstring::npos) {
-                        const std::wstring dom = emailAddr.substr(atPos + 1);
-                        if (dom.find(L"qq.com") != std::wstring::npos || dom.find(L"foxmail.com") != std::wstring::npos) {
-                            webmailUrl = L"https://mail.qq.com";
-                        } else if (dom.find(L"163.com") != std::wstring::npos) {
-                            webmailUrl = L"https://mail.163.com";
-                        } else if (dom.find(L"126.com") != std::wstring::npos) {
-                            webmailUrl = L"https://mail.126.com";
-                        } else if (dom.find(L"gmail.com") != std::wstring::npos) {
-                            webmailUrl = L"https://mail.google.com";
-                        } else if (dom.find(L"outlook.com") != std::wstring::npos ||
-                                   dom.find(L"hotmail.com") != std::wstring::npos ||
-                                   dom.find(L"live.com") != std::wstring::npos) {
-                            webmailUrl = L"https://outlook.live.com/mail/";
-                        } else if (dom.find(L"icloud.com") != std::wstring::npos) {
-                            webmailUrl = L"https://www.icloud.com/mail";
-                        } else if (dom.find(L"sina.") != std::wstring::npos) {
-                            webmailUrl = L"https://mail.sina.com.cn";
-                        }
+                }
+                const auto atPos = emailAddr.find(L'@');
+                if (atPos != std::wstring::npos) {
+                    const std::wstring dom = emailAddr.substr(atPos + 1);
+                    if (dom.find(L"qq.com") != std::wstring::npos || dom.find(L"foxmail.com") != std::wstring::npos) {
+                        webmailUrl = L"https://mail.qq.com";
+                    } else if (dom.find(L"163.com") != std::wstring::npos) {
+                        webmailUrl = L"https://mail.163.com";
+                    } else if (dom.find(L"126.com") != std::wstring::npos) {
+                        webmailUrl = L"https://mail.126.com";
+                    } else if (dom.find(L"gmail.com") != std::wstring::npos) {
+                        webmailUrl = L"https://mail.google.com";
+                    } else if (dom.find(L"outlook.com") != std::wstring::npos ||
+                               dom.find(L"hotmail.com") != std::wstring::npos ||
+                               dom.find(L"live.com") != std::wstring::npos) {
+                        webmailUrl = L"https://outlook.live.com/mail/";
+                    } else if (dom.find(L"icloud.com") != std::wstring::npos) {
+                        webmailUrl = L"https://www.icloud.com/mail";
+                    } else if (dom.find(L"sina.") != std::wstring::npos) {
+                        webmailUrl = L"https://mail.sina.com.cn";
                     }
                 }
             }
@@ -805,44 +954,52 @@ void ActivateMessagingAppSafely(const std::wstring& appKey, HWND preferredHwnd, 
             ShellExecuteW(nullptr, L"open", webmailUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return;
         }
-        if (!exePathFallback.empty() && GetFileAttributesW(exePathFallback.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            ShellExecuteW(nullptr, L"open", exePathFallback.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (notification_activation::IsExecutable(exePathFallback)) {
+            notification_activation::OpenAsync(owner, notification_activation::Source(exePathFallback));
             return;
         }
         ShellExecuteW(nullptr, L"open", L"https://outlook.live.com/mail/", nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
     if (appKey.empty() || appKey == L"wechat") {
-        ActivateWeChatWindowSafely(preferredHwnd, exePathFallback);
+        ActivateWeChatWindowSafely(owner, preferredHwnd, exePathFallback);
         return;
     }
 
-    // 针对 QQ / TIM / 千牛 / 钉钉 / 飞书 / Telegram：安全唤醒已登录主窗或原生托盘回调，严禁再次执行 QQ.exe/AliWorkbench.exe 弹出第二个登录框！
+    // Item 3 & 4 核心修复（针对 QQ / TIM / 千牛 / 钉钉 / 飞书 / Telegram）：
+    // 1) 严禁对 QQNT 隐藏的 Chrome_WidgetWin_1 壳窗跨进程强行 SW_SHOW / SC_RESTORE（会绕过 Electron BrowserWindow.show() 渲染管线重建导致纯白屏！）；
+    // 2) 先检查可见窗 → 扫描 HWND_MESSAGE 与顶层托盘回调窗（含 WM_APP+1 id=1/0/2 与双击）→ 每次触发后在 Sleep 后**重新枚举**可见窗口 →
+    //    若仍未唤出则走 UIA InvokePattern 触发系统托盘图标（与主程序 TrayBridge Stage B 同源，100% 触发原生重绘绝不白屏！）；
+    // 3) 枚举窗口标题一律改用内核直读 InternalGetWindowText，绝不向挂起/最小化 QQ 跨进程同步发 WM_GETTEXT 导致卡死！
     const std::wstring keyCopy = appKey;
     const std::wstring exeCopy = exePathFallback;
-    std::thread([keyCopy, preferredHwnd, exeCopy]() {
+    std::thread([owner, keyCopy, preferredHwnd, exeCopy]() {
         AllowSetForegroundWindow(ASFW_ANY);
-        auto focusWin = [](HWND w) -> bool {
-            if (!w || !IsWindow(w) || IsHungAppWindow(w)) return false;
+        const bool isElectronQqFamily = (keyCopy == L"qq" || keyCopy == L"tim");
+
+        auto focusVisibleWin = [&](HWND w) -> bool {
+            if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsHungAppWindow(w)) return false;
             DWORD pid = 0;
             GetWindowThreadProcessId(w, &pid);
             if (pid != 0) AllowSetForegroundWindow(pid);
-            if (!IsWindowVisible(w)) ShowWindowAsync(w, SW_SHOW);
-            if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
-            PostMessageW(w, WM_SYSCOMMAND, SC_RESTORE, 0);
-            SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
-            SetForegroundWindow(w);
+            if (IsIconic(w)) {
+                ShowWindowAsync(w, SW_RESTORE);
+            }
+            SetWindowPos(w, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            BringWindowToTop(w);
+            if (!SetForegroundWindow(w) || GetForegroundWindow() != w) {
+                SwitchToThisWindow(w, TRUE);
+            }
             return true;
         };
 
-        if (preferredHwnd && IsWindow(preferredHwnd) && IsWindowVisible(preferredHwnd) &&
+        if (notification_activation::MatchesWindow(preferredHwnd, exeCopy) &&
             (GetWindowLongPtrW(preferredHwnd, GWL_STYLE) & WS_DISABLED) == 0) {
-            focusWin(preferredHwnd);
-            return;
+            if (focusVisibleWin(preferredHwnd)) return;
         }
 
-        // 需求 2 防线：飞书为标准 Electron 单实例架构，后台隐藏态严禁跨进程暴力 ShowWindow(SW_SHOW)
-        // 隐藏 Chrome_WidgetWin_1（会导致绕过 Electron 渲染恢复状态机而无法操作），直接重拉单实例 exe 干净唤醒！
+        // 需求 2 防线：飞书为标准 Electron 单实例架构，后台隐藏态直接重拉单实例 exe 干净唤醒
         if (keyCopy == L"feishu" || keyCopy == L"lark") {
             std::wstring feishuExe = exeCopy;
             if (feishuExe.empty() || GetFileAttributesW(feishuExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -867,9 +1024,7 @@ void ActivateMessagingAppSafely(const std::wstring& appKey, HWND preferredHwnd, 
                     CloseHandle(snap);
                 }
             }
-            if (!feishuExe.empty()) {
-                ShellExecuteW(nullptr, L"open", feishuExe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
+            notification_activation::OpenAsync(owner, notification_activation::Source(feishuExe));
             return;
         }
 
@@ -893,85 +1048,216 @@ void ActivateMessagingAppSafely(const std::wstring& appKey, HWND preferredHwnd, 
         }
 
         if (pids.empty()) {
-            if (!exeCopy.empty()) {
-                ShellExecuteW(nullptr, L"open", exeCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
+            notification_activation::OpenAsync(owner, notification_activation::Source(exeCopy));
             return;
         }
-
-        // 先尝试触发 Electron/Chromium/Qt 托盘回调窗口（单发精准唤醒，不再连喷 33 条消息轰炸）
-        auto triggerTray = [&](HWND h) {
-            if (!h || !IsWindow(h)) return;
-            DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
-            if (pids.count(pid) == 0) return;
-            wchar_t cls[128]{};
-            GetClassNameW(h, cls, ARRAYSIZE(cls));
-            if (wcscmp(cls, L"Chrome_StatusTrayWindow") == 0 || wcscmp(cls, L"Electron_NotifyIconHostWindow") == 0) {
-                AllowSetForegroundWindow(pid);
-                for (WPARAM id : {WPARAM{1}, WPARAM{0}}) {
-                    PostMessageW(h, WM_APP + 1, id, WM_LBUTTONDOWN);
-                    PostMessageW(h, WM_APP + 1, id, WM_LBUTTONUP);
-                }
-            }
-        };
-        HWND msgChild = nullptr;
-        while ((msgChild = FindWindowExW(HWND_MESSAGE, msgChild, nullptr, nullptr)) != nullptr) triggerTray(msgChild);
 
         struct FindBestWin {
             const std::unordered_set<DWORD>* pids = nullptr;
             std::wstring appKey;
             HWND bestVis = nullptr;
             HWND bestHidden = nullptr;
-        } fctx{&pids, keyCopy, nullptr, nullptr};
+        };
+        auto scanAppWindows = [&]() -> FindBestWin {
+            FindBestWin fctx{&pids, keyCopy, nullptr, nullptr};
+            EnumWindows(
+                [](HWND hw, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<FindBestWin*>(lp);
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(hw, &pid);
+                    if (c->pids->count(pid) == 0) return TRUE;
+                    const LONG_PTR st = GetWindowLongPtrW(hw, GWL_STYLE);
+                    const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+                    if ((st & (WS_CHILD | WS_DISABLED)) != 0) return TRUE;
+                    if ((ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != 0) return TRUE;
+                    if (!IsWindowVisible(hw) && (ex & WS_EX_NOACTIVATE) != 0) return TRUE;
+                    wchar_t cls[96]{}, ttl[160]{};
+                    GetClassNameW(hw, cls, ARRAYSIZE(cls));
+                    if (wcscmp(cls, L"Chrome_WidgetWin_0") == 0 ||
+                        wcscmp(cls, L"Chrome_StatusTrayWindow") == 0 ||
+                        wcscmp(cls, L"Electron_NotifyIconHostWindow") == 0) {
+                        return TRUE;
+                    }
+                    if (GetWindow(hw, GW_OWNER) != nullptr) return TRUE;
+                    InternalGetWindowText(hw, ttl, ARRAYSIZE(ttl));
+                    if (!ttl[0] || wcsstr(ttl, L"Tray") != nullptr || wcsstr(cls, L"Shadow") != nullptr) return TRUE;
+                    WINDOWPLACEMENT wp{sizeof(wp)};
+                    if (!GetWindowPlacement(hw, &wp) || (wp.rcNormalPosition.right - wp.rcNormalPosition.left) < 240 ||
+                        (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) < 180) {
+                        return TRUE;
+                    }
+                    const bool isExactMain = (c->appKey == L"qq" && wcscmp(ttl, L"QQ") == 0) ||
+                                             (c->appKey == L"tim" && wcscmp(ttl, L"TIM") == 0);
+                    if (IsWindowVisible(hw)) {
+                        if (!c->bestVis || isExactMain) c->bestVis = hw;
+                    } else {
+                        if (!c->bestHidden || isExactMain) c->bestHidden = hw;
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&fctx));
+            return fctx;
+        };
 
-        EnumWindows(
-            [](HWND hw, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<FindBestWin*>(lp);
+        // 0. 已存在可见主窗时直接激活（绝不误发托盘 Toggle 把窗口藏回托盘）
+        if (auto pre = scanAppWindows(); pre.bestVis && IsWindowVisible(pre.bestVis)) {
+            focusVisibleWin(pre.bestVis);
+            return;
+        }
+
+        // 1. Stage A1/A2：同时扫描 HWND_MESSAGE 与顶层窗口查找托盘回调窗并精准触发
+        auto triggerTrayPass = [&](bool dblClickFallback) -> bool {
+            bool sentAny = false;
+            auto tryHwnd = [&](HWND h) {
+                if (!h || !IsWindow(h)) return;
                 DWORD pid = 0;
-                GetWindowThreadProcessId(hw, &pid);
-                if (c->pids->count(pid) == 0) return TRUE;
-                const LONG_PTR st = GetWindowLongPtrW(hw, GWL_STYLE);
-                const LONG_PTR ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
-                if ((st & (WS_CHILD | WS_DISABLED)) != 0) return TRUE;
-                if ((ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != 0) return TRUE;
-                if (!IsWindowVisible(hw) && (ex & WS_EX_NOACTIVATE) != 0) return TRUE;
-                wchar_t cls[96]{}, ttl[160]{};
-                GetClassNameW(hw, cls, ARRAYSIZE(cls));
-                if (wcscmp(cls, L"Chrome_WidgetWin_0") == 0 ||
-                    wcscmp(cls, L"Chrome_StatusTrayWindow") == 0 ||
+                GetWindowThreadProcessId(h, &pid);
+                if (pids.count(pid) == 0) return;
+                wchar_t cls[128]{};
+                GetClassNameW(h, cls, ARRAYSIZE(cls));
+                if (wcscmp(cls, L"Chrome_StatusTrayWindow") == 0 ||
                     wcscmp(cls, L"Electron_NotifyIconHostWindow") == 0) {
+                    AllowSetForegroundWindow(pid);
+                    for (WPARAM id : {WPARAM{1}, WPARAM{0}, WPARAM{2}}) {
+                        if (!dblClickFallback) {
+                            PostMessageW(h, WM_APP + 1, id, WM_LBUTTONDOWN);
+                            PostMessageW(h, WM_APP + 1, id, WM_LBUTTONUP);
+                        } else {
+                            PostMessageW(h, WM_APP + 1, id, WM_LBUTTONDBLCLK);
+                        }
+                    }
+                    sentAny = true;
+                }
+            };
+            HWND msgChild = nullptr;
+            while ((msgChild = FindWindowExW(HWND_MESSAGE, msgChild, nullptr, nullptr)) != nullptr) {
+                tryHwnd(msgChild);
+            }
+            struct TrayEnumCtx {
+                decltype(tryHwnd)* fn;
+            } tctx{&tryHwnd};
+            EnumWindows(
+                [](HWND hw, LPARAM lp) -> BOOL {
+                    (*reinterpret_cast<TrayEnumCtx*>(lp)->fn)(hw);
                     return TRUE;
-                }
-                if (GetWindow(hw, GW_OWNER) != nullptr) return TRUE;
-                GetWindowTextW(hw, ttl, ARRAYSIZE(ttl));
-                if (!ttl[0] || wcsstr(ttl, L"Tray") != nullptr || wcsstr(cls, L"Shadow") != nullptr) return TRUE;
-                WINDOWPLACEMENT wp{sizeof(wp)};
-                if (!GetWindowPlacement(hw, &wp) || (wp.rcNormalPosition.right - wp.rcNormalPosition.left) < 240 ||
-                    (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) < 180) {
-                    return TRUE;
-                }
-                const bool isExactQqMain = (c->appKey == L"qq" && wcscmp(ttl, L"QQ") == 0) ||
-                                           (c->appKey == L"tim" && wcscmp(ttl, L"TIM") == 0);
-                if (IsWindowVisible(hw)) {
-                    if (!c->bestVis || isExactQqMain) c->bestVis = hw;
-                } else {
-                    if (!c->bestHidden || isExactQqMain) c->bestHidden = hw;
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&fctx));
+                },
+                reinterpret_cast<LPARAM>(&tctx));
+            return sentAny;
+        };
 
-        Sleep(120);
-        if (fctx.bestVis && IsWindowVisible(fctx.bestVis)) {
-            focusWin(fctx.bestVis);
-        } else if (fctx.bestHidden) {
-            focusWin(fctx.bestHidden);
+        auto waitAndFocusWoken = [&](int rounds, DWORD sleepMs) -> bool {
+            for (int r = 0; r < rounds; ++r) {
+                Sleep(sleepMs);
+                auto post = scanAppWindows();
+                if (post.bestVis && IsWindowVisible(post.bestVis)) {
+                    focusVisibleWin(post.bestVis);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (triggerTrayPass(false) && waitAndFocusWoken(6, 45)) {
+            return;
+        }
+        if (triggerTrayPass(true) && waitAndFocusWoken(5, 45)) {
+            return;
+        }
+
+        // 2. Stage B：经 UI Automation InvokePattern 触发系统任务栏/溢出区原生托盘图标（与主程序 TrayBridge 同源，100% 触发 QQNT Electron BrowserWindow.show() 重建 GPU 画面，绝不白屏！）
+        auto invokeTrayIconUia = [](const std::wstring& keyword) -> bool {
+            if (keyword.empty()) return false;
+            const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+            bool invoked = false;
+            winrt::com_ptr<IUIAutomation> uia;
+            if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(uia.put()))) &&
+                uia) {
+                const std::wstring keyLow = universal_lyrics::ToLowerCopy(keyword);
+                auto searchRoot = [&](HWND rootHwnd) -> bool {
+                    if (!rootHwnd || !IsWindow(rootHwnd)) return false;
+                    winrt::com_ptr<IUIAutomationElement> rootEl;
+                    if (FAILED(uia->ElementFromHandle(rootHwnd, rootEl.put())) || !rootEl) return false;
+                    winrt::com_ptr<IUIAutomationCondition> cond;
+                    VARIANT vt{};
+                    vt.vt = VT_I4;
+                    vt.lVal = UIA_ButtonControlTypeId;
+                    if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, vt, cond.put())) || !cond) {
+                        return false;
+                    }
+                    winrt::com_ptr<IUIAutomationElementArray> elems;
+                    if (FAILED(rootEl->FindAll(TreeScope_Subtree, cond.get(), elems.put())) || !elems) {
+                        return false;
+                    }
+                    int count = 0;
+                    elems->get_Length(&count);
+                    for (int i = 0; i < count; ++i) {
+                        winrt::com_ptr<IUIAutomationElement> el;
+                        if (FAILED(elems->GetElement(i, el.put())) || !el) continue;
+                        BSTR bName = nullptr;
+                        if (SUCCEEDED(el->get_CurrentName(&bName)) && bName) {
+                            std::wstring nLow = universal_lyrics::ToLowerCopy(std::wstring(bName, SysStringLen(bName)));
+                            SysFreeString(bName);
+                            const bool exactOrPrefix =
+                                (nLow == keyLow) ||
+                                (nLow.rfind(keyLow + L" ", 0) == 0) ||
+                                (nLow.rfind(keyLow + L"(", 0) == 0) ||
+                                (nLow.rfind(keyLow + L":", 0) == 0) ||
+                                (nLow.rfind(keyLow + L"：", 0) == 0) ||
+                                (keyLow.size() >= 3 && nLow.find(keyLow) != std::wstring::npos);
+                            if (exactOrPrefix) {
+                                winrt::com_ptr<IUIAutomationInvokePattern> pat;
+                                if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(pat.put()))) &&
+                                    pat && SUCCEEDED(pat->Invoke())) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                };
+                HWND trayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+                HWND notifyWnd = trayWnd ? FindWindowExW(trayWnd, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
+                invoked = searchRoot(notifyWnd ? notifyWnd : trayWnd);
+                if (!invoked) {
+                    HWND overflowWnd = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+                    if (!overflowWnd) overflowWnd = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+                    invoked = searchRoot(overflowWnd);
+                }
+            }
+            if (needUninit) CoUninitialize();
+            return invoked;
+        };
+
+        std::wstring trayKeyword;
+        if (keyCopy == L"qq") trayKeyword = L"QQ";
+        else if (keyCopy == L"tim") trayKeyword = L"TIM";
+        else if (keyCopy == L"aliworkbench") trayKeyword = L"千牛";
+        else if (keyCopy == L"dingtalk") trayKeyword = L"钉钉";
+        else if (keyCopy == L"telegram") trayKeyword = L"Telegram";
+
+        if (!trayKeyword.empty() && invokeTrayIconUia(trayKeyword) && waitAndFocusWoken(7, 50)) {
+            return;
+        }
+
+        // 3. Stage B2：严禁对 QQ/TIM 或 Electron Chrome_WidgetWin_1 隐藏壳窗强行 SW_SHOW（必发白屏！）
+        auto finalScan = scanAppWindows();
+        if (finalScan.bestVis && IsWindowVisible(finalScan.bestVis)) {
+            focusVisibleWin(finalScan.bestVis);
+        } else if (!isElectronQqFamily && finalScan.bestHidden) {
+            wchar_t hCls[96]{};
+            GetClassNameW(finalScan.bestHidden, hCls, ARRAYSIZE(hCls));
+            if (wcscmp(hCls, L"Chrome_WidgetWin_1") != 0) {
+                ShowWindowAsync(finalScan.bestHidden, SW_SHOW);
+                ShowWindowAsync(finalScan.bestHidden, SW_RESTORE);
+                SetForegroundWindow(finalScan.bestHidden);
+            }
         }
     }).detach();
 }
 
-void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathFallback) {
+void ActivateWeChatWindowSafely(HWND owner, HWND preferredHwnd, const std::wstring& exePathFallback) {
     auto grantAndFocusWin = [](HWND w) -> bool {
         if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsHungAppWindow(w)) return false;
         DWORD targetPid = 0;
@@ -980,12 +1266,18 @@ void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathF
         const DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
         const DWORD myTid = GetCurrentThreadId();
 
+        auto isSafeAttach = [](HWND targetHwnd) -> bool {
+            if (!targetHwnd || !IsWindow(targetHwnd) || IsHungAppWindow(targetHwnd)) return false;
+            wchar_t clsBuf[96]{};
+            if (GetClassNameW(targetHwnd, clsBuf, ARRAYSIZE(clsBuf)) == 0) return false;
+            return !tray_wake::IsUnsafeForCrossProcessAttachInputClass(clsBuf);
+        };
         bool attachedFg = false;
         bool attachedTarget = false;
-        if (fgTid != 0 && fgTid != myTid) {
+        if (fgTid != 0 && fgTid != myTid && isSafeAttach(curFg)) {
             attachedFg = (AttachThreadInput(fgTid, myTid, TRUE) != FALSE);
         }
-        if (targetTid != 0 && targetTid != myTid && targetTid != fgTid) {
+        if (targetTid != 0 && targetTid != myTid && targetTid != fgTid && isSafeAttach(w)) {
             attachedTarget = (AttachThreadInput(targetTid, myTid, TRUE) != FALSE);
         }
 
@@ -1010,7 +1302,7 @@ void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathF
     if (preferredHwnd && IsWindow(preferredHwnd) && IsWindowVisible(preferredHwnd)) {
         wchar_t cls[96]{}, ttl[128]{};
         GetClassNameW(preferredHwnd, cls, ARRAYSIZE(cls));
-        GetWindowTextW(preferredHwnd, ttl, ARRAYSIZE(ttl));
+        InternalGetWindowText(preferredHwnd, ttl, ARRAYSIZE(ttl));
         if (!IsWeChatAuxiliaryWindow(cls, ttl, true) && grantAndFocusWin(preferredHwnd)) {
             return;
         }
@@ -1049,7 +1341,7 @@ void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathF
 
         wchar_t cls[128]{}, ttl[160]{};
         GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
-        GetWindowTextW(hwnd, ttl, ARRAYSIZE(ttl));
+        InternalGetWindowText(hwnd, ttl, ARRAYSIZE(ttl));
 
         // 兼容微信 4.x (WxTrayIconMessageWindow / 0x8385)、Qt 托盘 (0x8065) 与微信 3.9 (WeChatMainWndForPC / WM_USER+1)
         if (wcscmp(ttl, L"WxTrayIconMessageWindow") == 0 ||
@@ -1079,7 +1371,7 @@ void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathF
                 if (c->pids.count(pid) == 0) return TRUE;
                 wchar_t cls[128]{}, ttl[160]{};
                 GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
-                GetWindowTextW(hwnd, ttl, ARRAYSIZE(ttl));
+                InternalGetWindowText(hwnd, ttl, ARRAYSIZE(ttl));
                 if (wcscmp(ttl, L"WxTrayIconMessageWindow") == 0 ||
                     wcsstr(cls, L"WxTrayIconMessageWindowClass") != nullptr) {
                     c->trayTargets.push_back({hwnd, 0x8385u, pid});
@@ -1172,17 +1464,43 @@ void ActivateWeChatWindowSafely(HWND preferredHwnd, const std::wstring& exePathF
 
     if (ctx.fallbackHwnd && grantAndFocusWin(ctx.fallbackHwnd)) return;
     // 铁律：仅在微信进程完全未运行（ctx.pids.empty()）时才允许冷启动 Weixin.exe，绝不对已登录微信弹出新登录窗！
-    if (ctx.pids.empty() && !exePathFallback.empty()) {
-        ShellExecuteW(nullptr, L"open", exePathFallback.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (ctx.pids.empty()) {
+        notification_activation::OpenAsync(owner, notification_activation::Source(exePathFallback));
     }
 }
 
+// Manual duplicate-launch commands may target the same installed companion only.
+// Automatic host control never falls back to this path.
+HWND MatchingManualIsland() {
+    const auto window = island_ipc::FindIslandWindow();
+    return island_ipc::MatchPeerWindow(window, island_ipc::WindowPid(window), island_ipc::Image::Self) ? window : nullptr;
+}
+
+#ifdef MACDOCK_INTERNAL_VERIFY
+struct IslandProbeState {
+    bool injecting = false, captured = false, unexpected = false;
+    bool failCanvasBind = false, focusFixture = false;
+    int presented = 0, requests = 0;
+    std::wstring key, ticket;
+    notification_activation::Target source;
+    notification_activation::Route route{};
+};
+#endif
+
 class StandaloneIslandApp {
 public:
-    bool Initialize(HINSTANCE hInst) {
+    bool Initialize(HINSTANCE hInst, const island_ipc::ManagedLaunch& managed) {
         m_hInst = hInst;
-        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, kStopEventName);
-        if (m_stopEvent) ResetEvent(m_stopEvent);
+        m_managed = managed;
+        if (managed.parent) {
+            m_stopEvent = managed.stop;  // borrowed; never reset a shutdown requested before window creation
+            if (!managed.Active()) return false;
+        } else {
+            const auto stopEvName = island_ipc::ResolveStopEventName();
+            m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, stopEvName.c_str());
+            if (!m_stopEvent) return false;
+            ResetEvent(m_stopEvent);
+        }
 
         // 创建 Windows 10/11 原生高精度等待定时器 (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002)，支撑真 240Hz (4.166ms) 帧率
         m_highResTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
@@ -1205,38 +1523,10 @@ public:
         }
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(m_wic.put()));
 
-        const wchar_t* fontName = L"Segoe UI Variable Display";
-        m_dwrite->CreateTextFormat(fontName, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                   DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"zh-CN", m_fmtTitle.put());
-        m_dwrite->CreateTextFormat(fontName, nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-                                   DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"zh-CN", m_fmtSub.put());
-        m_dwrite->CreateTextFormat(fontName, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                   DWRITE_FONT_STRETCH_NORMAL, 23.0f, L"zh-CN", m_fmtBigTimer.put());
-        m_dwrite->CreateTextFormat(fontName, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                   DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"zh-CN", m_fmtTab.put());
-
-        for (auto* fmt : {m_fmtTitle.get(), m_fmtSub.get()}) {
-            if (fmt) {
-                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-                winrt::com_ptr<IDWriteInlineObject> ell;
-                m_dwrite->CreateEllipsisTrimmingSign(fmt, ell.put());
-                fmt->SetTrimming(&trim, ell.get());
-            }
-        }
-        if (m_fmtBigTimer) {
-            m_fmtBigTimer->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_fmtBigTimer->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        if (m_fmtTab) {
-            m_fmtTab->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_fmtTab->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-
-        // 先加载本地灵动岛状态（位置/暂存文件），再以 config.json 为权威配置源覆盖 islandStyle / islandAutoCollapse 等！
+        // 先加载本地灵动岛状态（位置/暂存文件），再以 config.json 为权威配置源覆盖 islandStyle / islandAutoCollapse / useAppleFont 等！
         LoadIslandStateFromDisk();
         LoadConfigFromDisk(true);
-        PersistEnabledToConfig(true);
+        RebuildTextFormats();
         UpdateMonitorDpi();
 
         WNDCLASSEXW wc{};
@@ -1252,9 +1542,10 @@ public:
         m_expandSpr.Snap(0.0f);
         m_dropletSpr.Snap(0.0f);
 
+        const std::wstring wndTitle = island_ipc::ResolveIslandWindowTitle();
         m_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
-            kIslandWndClass, L"MacDockDynamicIsland", WS_POPUP,
+            kIslandWndClass, wndTitle.c_str(), WS_POPUP,
             0, 0, 10, 10, nullptr, nullptr, hInst, this);
         if (!m_hwnd) return false;
         m_lyricBridge->hwnd.store(m_hwnd);
@@ -1269,6 +1560,7 @@ public:
         m_winYSpr.Snap(static_cast<float>(initTopY));
 
         ConsumeExternalLiveEventFile();
+        StartHostPipeClient();
         StartBackgroundMediaWorker();
         UpdateTargetDimensions();
         RenderAndPresent();
@@ -1280,7 +1572,10 @@ public:
     // 240Hz (4.166ms) 高精度事件驱动主循环：形变期 240Hz、音乐律动 60Hz、纯 HUD/静态态降频至 50~150ms，静止期 0% CPU 内核等待
     int RunMessageLoop() {
         MSG msg{};
-        while (true) {
+        const auto stopping = [this] {
+            return m_managed.parent ? !m_managed.Active() : WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0;
+        };
+        while (!stopping()) {
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
                     return static_cast<int>(msg.wParam);
@@ -1289,40 +1584,31 @@ public:
                 DispatchMessageW(&msg);
             }
 
-            if (m_stopEvent && WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) {
-                break;
-            }
+            if (stopping()) break;
 
             const int64_t nextDue100ns = StepFrame240Hz();
-            if (m_stopEvent && WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) {
-                break;
-            }
+            if (stopping()) break;
 
             if (nextDue100ns < 0 && m_highResTimer) {
                 LARGE_INTEGER due{};
                 due.QuadPart = nextDue100ns;
                 SetWaitableTimer(m_highResTimer, &due, 0, nullptr, nullptr, FALSE);
-                HANDLE handles[2]{};
-                DWORD hCount = 0;
-                if (m_stopEvent) handles[hCount++] = m_stopEvent;
+                HANDLE handles[3]{m_stopEvent};
+                DWORD hCount = 1;
+                if (m_managed.parent) handles[hCount++] = m_managed.parent;
+                const DWORD stopCount = hCount;
                 handles[hCount++] = m_highResTimer;
                 const DWORD maxWaitMs =
                     std::clamp<DWORD>(static_cast<DWORD>((-nextDue100ns) / 10000LL + 12LL), 16u, 200u);
                 const DWORD wr =
                     MsgWaitForMultipleObjectsEx(hCount, handles, maxWaitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                if (m_stopEvent && wr == WAIT_OBJECT_0) {
-                    break;
-                }
+                if (wr < stopCount) break;
             } else {
                 // 静止态零 CPU 休眠，m_stopEvent 置位可 0ms 瞬时唤醒退出
-                HANDLE handles[1]{};
-                DWORD hCount = 0;
-                if (m_stopEvent) handles[hCount++] = m_stopEvent;
-                const DWORD wr = MsgWaitForMultipleObjectsEx(hCount, hCount ? handles : nullptr, 240, QS_ALLINPUT,
-                                                             MWMO_INPUTAVAILABLE);
-                if (m_stopEvent && wr == WAIT_OBJECT_0) {
-                    break;
-                }
+                HANDLE handles[2]{m_stopEvent, m_managed.parent};
+                const DWORD hCount = m_managed.parent ? 2 : 1;
+                const DWORD wr = MsgWaitForMultipleObjectsEx(hCount, handles, 240, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (wr < hCount) break;
                 QueryPerformanceCounter(&m_lastFrameQpc);
             }
         }
@@ -1334,24 +1620,35 @@ public:
         return 0;
     }
 
-    ~StandaloneIslandApp() {
+    void StopWorkers() noexcept {
         m_workerStop.store(true);
+        m_mediaStop->Signal();
         if (m_lyricBridge) {
             m_lyricBridge->stop.store(true);
             m_lyricBridge->hwnd.store(nullptr);
         }
         if (m_stopEvent) SetEvent(m_stopEvent);
+    }
+
+    ~StandaloneIslandApp() {
+        StopWorkers();
+        // The pipe reader is the only owner allowed to close its handle.
+        if (m_pipeThread.joinable()) m_pipeThread.join();
         if (m_mediaThread.joinable()) m_mediaThread.join();
         SaveShutdownStateOnce();
         if (m_hwnd && IsWindow(m_hwnd)) {
             DestroyWindow(m_hwnd);
         }
         if (m_highResTimer) CloseHandle(m_highResTimer);
-        if (m_stopEvent) CloseHandle(m_stopEvent);
+        if (m_stopEvent && !m_managed.parent) CloseHandle(m_stopEvent);
         ReleaseDib();
     }
 
 private:
+#ifdef MACDOCK_INTERNAL_VERIFY
+    friend struct IslandOfflineProbe;
+    IslandProbeState* m_probe = nullptr;
+#endif
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         StandaloneIslandApp* self = nullptr;
         if (msg == WM_NCCREATE) {
@@ -1361,6 +1658,13 @@ private:
         } else {
             self = reinterpret_cast<StandaloneIslandApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (self && self->m_probe &&
+            (!self->m_probe->injecting || (msg != kMsgHostPipeEvent && msg != WM_LBUTTONDOWN &&
+                                          msg != WM_LBUTTONUP && msg != WM_CANCELMODE && msg != WM_MOUSEWHEEL))) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+#endif
         return self ? self->HandleMessage(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
@@ -1383,6 +1687,20 @@ private:
             m_expanded = false;
             m_hoverConfirmed = false;
             m_hoverEnterTickMs = 0;
+        }
+        std::vector<SharedLyricBridge::PendingFavoriteResult> favs;
+        if (m_lyricBridge) {
+            std::lock_guard<std::mutex> lk(m_lyricBridge->favMutex);
+            favs.swap(m_lyricBridge->pendingFavorites);
+        }
+        for (const auto& f : favs) {
+            if (f.updateLiked) {
+                SetCurrentTrackLiked(f.title, f.artist, f.nowLiked);
+                SaveIslandStateToDisk();
+            }
+            if (!f.tip.empty()) {
+                TriggerHud(HudKind::MusicFavorite, f.tip, 100, f.durationMs);
+            }
         }
     }
 
@@ -1435,11 +1753,8 @@ private:
         if (cursorInIsland) {
             m_pointerInside = true;
             m_outsideSinceMs = 0;
-            // 需求 9 核心修复：
-            // 1) 无论 5 秒消息 HUD 期间还是常驻未读微信消息期间、以及贴顶刘海模式下，鼠标悬停绝不自动展开灵动岛，
-            //    防止刚把鼠标移过去想点微信未读消息就突然爆展大面板把消息隐藏/顶走，确保 100% 稳定点击！
-            // 2) 默认开启仅点击展开（m_clickOnlyExpand = true），用户需展开大面板时直接左键点击主胶囊即可。
-            if (hudKindIsInteractiveAlert || msgDropletNow || (m_notchStyle && !m_anchorDockTop)) {
+            // 提醒可直接点击，已读摘要过期后主岛仍可悬停展开。侧边图标单独处理。
+            if (hudKindIsInteractiveAlert || inDroplet) {
                 m_hoverConfirmed = false;
                 m_hoverEnterTickMs = nowMs;
                 if (hudKindIsInteractiveAlert && m_hudExpireMs.load() < nowMs + 2200) {
@@ -1453,7 +1768,7 @@ private:
                 m_hoverEnterTickMs = nowMs;
             } else {
                 if (m_hoverEnterTickMs == 0) m_hoverEnterTickMs = nowMs;
-                if (!m_hoverConfirmed && (nowMs - m_hoverEnterTickMs >= 360)) {
+                if (!m_hoverConfirmed && (nowMs - m_hoverEnterTickMs >= 260)) {
                     m_hoverConfirmed = true;
                 }
             }
@@ -1466,7 +1781,7 @@ private:
             if ((m_expanded || m_hoverConfirmed) && !m_lbtnDown && !m_inContextMenu) {
                 const bool graceExpired = (nowMs >= m_expandGraceUntilMs);
                 const bool clickedOutside = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                if ((graceExpired && (nowMs - m_outsideSinceMs >= 380)) ||
+                if (((m_autoCollapse || !m_expanded) && graceExpired && (nowMs - m_outsideSinceMs >= 380)) ||
                     (clickedOutside && (nowMs - m_outsideSinceMs >= 120))) {
                     m_expanded = false;
                     m_hoverConfirmed = false;
@@ -1474,17 +1789,7 @@ private:
             }
         }
 
-        if (m_pomoRunning) {
-            const int elapsed = static_cast<int>((nowMs - m_pomoStartTickMs) / 1000ULL);
-            if (elapsed >= m_pomoBaseSec) {
-                m_pomoRunning = false;
-                m_pomoRemainingSec = 25 * 60;
-                m_pomoBaseSec = 25 * 60;
-                // UX-07 & v4.0.0：使用专属 HudKind::PomodoroDone（绝不复用 HudKind::WeChat 误拉微信），并播苹果风铃提示音
-                PlayIslandPomodoroChime();
-                TriggerHud(HudKind::PomodoroDone, L"🍅 25 分钟番茄专注已完成！休息一下吧", 100, 4800);
-            }
-        }
+        FinishFocusIfDue(nowMs);
 
         UpdateTargetDimensions();
 
@@ -1500,10 +1805,14 @@ private:
         const bool eMoved = m_expandSpr.Step(dt, 0.15f, 0.84f, 0.004f, 0.02f);
         const bool dMoved = m_dropletSpr.Step(dt, 0.18f, 0.78f, 0.004f, 0.02f);
         const bool lMoved = m_lineSpr.Step(dt, 0.18f, 0.84f, 0.004f, 0.02f);
+        const bool hpMoved = m_heartPulseSpr.Step(dt, 0.13f, 0.62f, 0.004f, 0.02f);
+        if (m_heartPulseSpr.target > 1.01f && std::fabs(m_heartPulseSpr.value - m_heartPulseSpr.target) < 0.04f) {
+            m_heartPulseSpr.target = 1.0f;
+        }
         const bool xMoved = m_dragging ? false : m_winXSpr.Step(dt, 0.14f, 0.86f, 0.10f, 0.50f);
         const bool yMoved = m_dragging ? false : m_winYSpr.Step(dt, 0.14f, 0.86f, 0.10f, 0.50f);
 
-        const bool springsMoving = wMoved || hMoved || eMoved || dMoved || lMoved || xMoved || yMoved;
+        const bool springsMoving = wMoved || hMoved || eMoved || dMoved || lMoved || hpMoved || xMoved || yMoved;
         const bool hudActive = (nowMs < m_hudExpireMs.load());
         const bool dropletAlertActive = IsMsgDropletAlertActive(nowMs);
         const bool dropletTimedPulse = (nowMs < m_msgDropletExpireMs.load());
@@ -1520,14 +1829,15 @@ private:
         // 2) 音乐律动期：60Hz (16ms)
         // 3) 持久未读微信/消息水滴静息态：仅 250ms 轻量前台检测，不重复重绘 D2D，保持极低 CPU；
         //    收到新消息/悬停/点击时立即高刷响应！
-        const bool hoverPending = cursorInIsland && !m_hoverConfirmed && !m_expanded && m_hoverEnterTickMs > 0;
+        const bool hoverPending = inMainPill && !inDroplet && !hudKindIsInteractiveAlert &&
+                                  !m_clickOnlyExpand && !m_hoverConfirmed && !m_expanded && m_hoverEnterTickMs > 0;
         const bool musicDynamic = audioActive || mediaPlaying;
-        const bool lowFreqActive = hudActive || dropletTimedPulse || m_pomoRunning || m_expanded || m_hoverConfirmed ||
+        const bool lowFreqActive = hudActive || dropletTimedPulse || m_focus.running || m_expanded || m_hoverConfirmed ||
                                    hoverPending;
         const uint64_t steadyIntervalMs = musicDynamic ? 16ULL : 120ULL;
         bool shouldDrawFrame = springsMoving || mediaDirty || metricsDirty ||
                                (cursorMoved && (m_expanded || m_hoverConfirmed || hudKindIsInteractiveAlert || inDroplet));
-        if (!shouldDrawFrame && (musicDynamic || hudActive || dropletTimedPulse || m_pomoRunning)) {
+        if (!shouldDrawFrame && (musicDynamic || hudActive || dropletTimedPulse || m_focus.running)) {
             if (nowMs - m_lastSteadyPresentMs >= steadyIntervalMs) {
                 shouldDrawFrame = true;
             }
@@ -1552,6 +1862,7 @@ private:
                     const std::wstring& exePath = L"") {
         {
             std::lock_guard<std::mutex> lk(m_hudMutex);
+            if (m_hudKind == HudKind::WeChat || m_hudKind == HudKind::NewEmail) m_alertPress.Changed();
             m_hudKind = kind;
             m_hudText = text;
             m_hudPct = std::clamp(pct, 0, 100);
@@ -1559,58 +1870,82 @@ private:
             else if (kind == HudKind::WeChat) m_hudAppKey = L"wechat";
             else if (kind == HudKind::NewEmail) m_hudAppKey = L"mail";
             else m_hudAppKey.clear();
-            if (!exePath.empty()) m_hudAppExePath = exePath;
-            if (targetHwnd != nullptr) m_hudTargetHwnd = targetHwnd;
-            else if (kind != HudKind::WeChat && kind != HudKind::NewEmail) m_hudTargetHwnd = nullptr;
+            m_hudAppExePath = exePath;
+            m_hudTargetHwnd = targetHwnd;
+            m_hudKindAtomic.store(static_cast<int>(kind));
+            m_hudExpireMs.store(GetTickCount64() + durationMs);
         }
-        m_hudKindAtomic.store(static_cast<int>(kind));
-        if (kind == HudKind::WeChat || kind == HudKind::NewEmail) {
-            // BUG-P1-34: 严禁在后台线程直接修改 UI 状态，统一投递原子标志交由 UI 线程收起展开态
-            m_pendingCollapseForAlert.store(true);
-            durationMs = std::max<uint64_t>(durationMs, 5000);
-        }
-        m_hudExpireMs.store(GetTickCount64() + durationMs);
         m_lyricBridge->mediaUpdated.store(true);
         if (HWND hw = m_lyricBridge->hwnd.load(); hw && !m_lyricBridge->stop.load()) {
             PostMessageW(hw, kMsgLyricUpdated, 0, 0);
         }
     }
 
-    // 触发来消息/新邮件联动：主胶囊摘要 5 秒后温和退回待机，但右侧独立圆形真实应用图标水滴持久常驻显示！
-    // 直到用户点击水滴处理、将对应应用切至前台、从 Dock/顶栏处理或跨端未读清零时才自动收起（彻底根治 BUG 4）！
-    void TriggerIncomingAppAlert(const std::wstring& appKey, const std::wstring& appName,
-                                 const std::wstring& exePath, const std::wstring& hudText,
-                                 HWND targetHwnd = nullptr) {
-        const uint64_t nowMs = GetTickCount64();
-        {
-            std::lock_guard<std::mutex> lk(m_hudMutex);
-            m_msgDropletAppKey = appKey.empty() ? L"wechat" : appKey;
-            m_msgDropletAppName = appName.empty() ? L"消息" : appName;
-            if (!exePath.empty()) m_msgDropletExePath = exePath;
-            m_msgDropletTargetHwnd = targetHwnd;
-            m_dropletIconDirty = true;
-        }
+    // 由 m_hudMutex 保护，摘要、图标和点击目标必须来自同一条提醒。
+    void PresentInboxLocked() {
+        m_alertPress.Changed();
+        const auto& a = m_inbox.Top();
+        const auto until = GetTickCount64() + 5200;
+        m_msgDropletAppKey = m_hudAppKey = a.key;
+        m_msgDropletAppName = a.name;
+        m_msgDropletExePath = m_hudAppExePath = a.exe;
+        m_msgDropletTargetHwnd = m_hudTargetHwnd = reinterpret_cast<HWND>(a.window);
+        m_hudKind = a.key == L"mail" ? HudKind::NewEmail : HudKind::WeChat;
+        m_hudText = a.text;
+        m_hudPct = 100;
+        m_hudKindAtomic.store(static_cast<int>(m_hudKind));
         m_msgDropletPending.store(true);
-        m_msgDropletExpireMs.store(nowMs + 5000);
-        const HudKind hk = (appKey == L"mail") ? HudKind::NewEmail : HudKind::WeChat;
-        TriggerHud(hk, hudText, 100, 5000, targetHwnd, appKey, exePath);
+        m_msgDropletExpireMs.store(until);
+        m_hudExpireMs.store(until);
+        m_pendingCollapseForAlert.store(true);
     }
 
-    void ClearDropletForApp(const std::wstring& appKey) {
+    void TriggerIncomingAppAlert(const std::wstring& key, const std::wstring& name,
+                                 const std::wstring& exe, const std::wstring& text,
+                                 HWND target = nullptr, bool detailed = false, const std::wstring& ticket = {}) {
+        {
+            std::lock_guard<std::mutex> lk(m_hudMutex);
+            SYSTEMTIME local{};
+            GetLocalTime(&local);
+            if (!m_wechatAlertEnabled.load() || m_fullscreenHidden.load() ||
+                notif_layout::EvaluateNotificationSilence(name, key, exe, m_muted, m_dnd, m_quiet,
+                    m_quietStart, m_quietEnd, local.wHour * 60 + local.wMinute).suppressBanner) return;
+            if (!m_inbox.Push({key, name, exe, text,
+                    reinterpret_cast<uintptr_t>(target), GetTickCount64(), detailed, ticket})) return;
+            PresentInboxLocked();
+        }
+        m_lyricBridge->mediaUpdated.store(true);
+        if (HWND hw = m_lyricBridge->hwnd.load(); hw && !m_lyricBridge->stop.load())
+            PostMessageW(hw, kMsgLyricUpdated, 0, 0);
+    }
+
+    bool ClearDropletForApp(const std::wstring& appKey, std::wstring* clickedTicket = nullptr) {
         bool cleared = false;
         {
             std::lock_guard<std::mutex> lk(m_hudMutex);
-            if (appKey.empty() || m_msgDropletAppKey == appKey) {
-                if (m_msgDropletPending.exchange(false) || m_msgDropletExpireMs.load() != 0) {
-                    cleared = true;
-                }
-                m_msgDropletExpireMs.store(0);
+            if (clickedTicket) {
+                if (appKey.empty() || !m_alertPress.Matches() || !m_inbox.Count() || m_inbox.Top().key != appKey)
+                    return false;
+                *clickedTicket = m_inbox.Top().ticket;
             }
-            if (appKey.empty() || m_hudAppKey == appKey) {
+            const auto count = m_inbox.Count();
+            m_inbox.Remove(appKey);
+            cleared = count != m_inbox.Count();
+            if (appKey.empty() || m_msgDropletAppKey == appKey) {
+                m_alertPress.Changed();
+                m_msgDropletPending.store(false);
+                m_msgDropletExpireMs.store(0);
+                m_msgDropletTargetHwnd = nullptr;
+                m_msgDropletExePath.clear();
+                m_msgDropletAppKey.clear();
                 if (m_hudKind == HudKind::WeChat || m_hudKind == HudKind::NewEmail) {
-                    if (m_hudExpireMs.load() != 0) cleared = true;
                     m_hudExpireMs.store(0);
+                    m_hudText.clear();
+                    m_hudTargetHwnd = nullptr;
+                    m_hudAppExePath.clear();
+                    m_hudAppKey.clear();
                 }
+                if (m_inbox.Count()) PresentInboxLocked();
             }
         }
         if (cleared) {
@@ -1619,6 +1954,7 @@ private:
                 PostMessageW(hw, kMsgLyricUpdated, 0, 0);
             }
         }
+        return true;
     }
 
     void CheckAndClearDropletIfForegroundHandled(uint64_t nowMs) {
@@ -1672,25 +2008,228 @@ private:
         }
     }
 
+    void RebuildTextFormats() {
+        if (!m_dwrite) return;
+        const std::wstring fontName = ResolveIslandFontFamily(m_dwrite.get(), m_useAppleFont);
+        m_fmtTitle = nullptr;
+        m_fmtSub = nullptr;
+        m_fmtBigTimer = nullptr;
+        m_fmtTab = nullptr;
+        m_dwrite->CreateTextFormat(fontName.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                   DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"zh-CN", m_fmtTitle.put());
+        m_dwrite->CreateTextFormat(fontName.c_str(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+                                   DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"zh-CN", m_fmtSub.put());
+        m_dwrite->CreateTextFormat(fontName.c_str(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                   DWRITE_FONT_STRETCH_NORMAL, 23.0f, L"zh-CN", m_fmtBigTimer.put());
+        m_dwrite->CreateTextFormat(fontName.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                   DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"zh-CN", m_fmtTab.put());
+        for (auto* fmt : {m_fmtTitle.get(), m_fmtSub.get(), m_fmtTab.get()}) {
+            if (fmt) {
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                winrt::com_ptr<IDWriteInlineObject> ell;
+                m_dwrite->CreateEllipsisTrimmingSign(fmt, ell.put());
+                fmt->SetTrimming(&trim, ell.get());
+            }
+        }
+        if (m_fmtBigTimer) {
+            m_fmtBigTimer->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_fmtBigTimer->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (m_fmtTab) {
+            m_fmtTab->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_fmtTab->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    void CloseHostPipeHandle() {
+        const auto handle = m_pipeWriter.Detach();
+        m_hostMode.Disconnected();
+        if (handle != INVALID_HANDLE_VALUE) {
+            CancelIoEx(handle, nullptr);
+            CloseHandle(handle);
+        }
+    }
+
+    bool SendHostPipeFrame(const std::string& frame) {
+        return m_pipeWriter.Send(frame);
+    }
+
+    void StartHostPipeClient() {
+        m_pipeThread = std::thread([this]() {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            const std::wstring pipeName = island_ipc::ResolvePipeName();
+            while (!m_workerStop.load()) {
+                HANDLE hPipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                           OPEN_EXISTING, 0, nullptr);
+                ULONG server = 0;
+                if (hPipe != INVALID_HANDLE_VALUE &&
+                    (!GetNamedPipeServerProcessId(hPipe, &server) ||
+                     (m_managed.parent ? (server != m_managed.hostPid || !m_managed.Active())
+                                       : !island_ipc::MatchImage(server, island_ipc::Image::Host)))) {
+                    CloseHandle(hPipe);
+                    hPipe = INVALID_HANDLE_VALUE;
+                }
+                if (hPipe != INVALID_HANDLE_VALUE && !m_pipeWriter.Bind(hPipe)) {
+                    CloseHandle(hPipe);
+                    hPipe = INVALID_HANDLE_VALUE;
+                }
+                if (hPipe == INVALID_HANDLE_VALUE) {
+                    if (m_stopEvent) {
+                        if (WaitForSingleObject(m_stopEvent, 900) == WAIT_OBJECT_0) break;
+                    } else {
+                        Sleep(900);
+                    }
+                    continue;
+                }
+                std::string accum;
+                char buf[4096]{};
+                while (!m_workerStop.load() && m_pipeWriter.Connected()) {
+                    DWORD avail = 0;
+                    if (!PeekNamedPipe(hPipe, nullptr, 0, nullptr, &avail, nullptr)) {
+                        break;
+                    }
+                    if (avail == 0) {
+                        if (m_stopEvent && WaitForSingleObject(m_stopEvent, 50) == WAIT_OBJECT_0) break;
+                        continue;
+                    }
+                    DWORD got = 0;
+                    if (!ReadFile(hPipe, buf, std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) ||
+                        got == 0) {
+                        break;
+                    }
+                    accum.append(buf, got);
+                    size_t nl = std::string::npos;
+                    while ((nl = accum.find('\n')) != std::string::npos) {
+                        std::string line = accum.substr(0, nl);
+                        accum.erase(0, nl + 1);
+                        if (line.empty()) continue;
+                        JsonObject obj{nullptr};
+                        if (!JsonObject::TryParse(Utf8ToWide(line), obj) || !obj.HasKey(L"t") ||
+                            obj.Lookup(L"t").ValueType() != JsonValueType::String) {
+                            continue;
+                        }
+                        const std::wstring typ(obj.Lookup(L"t").GetString());
+                        if (typ == L"evt" || typ == L"clr") {
+                            if (typ == L"evt") {
+                                m_pipeActions.Event(std::move(line));
+                            } else {
+                                if (!obj.HasKey(L"appKey") || obj.Lookup(L"appKey").ValueType() != JsonValueType::String)
+                                    continue;
+                                std::wstring key(obj.Lookup(L"appKey").GetString());
+                                if (key.empty()) continue;
+                                m_pipeActions.Clear(std::move(key));
+                            }
+                            if (HWND hw = m_lyricBridge->hwnd.load(); hw && !m_lyricBridge->stop.load()) {
+                                PostMessageW(hw, kMsgHostPipeEvent, 0, 0);
+                            }
+                        } else if (typ == L"game" && obj.HasKey(L"v") &&
+                                   obj.Lookup(L"v").ValueType() == JsonValueType::Boolean) {
+                            const bool active = obj.Lookup(L"v").GetBoolean();
+                            if (HWND hw = m_lyricBridge->hwnd.load(); hw && !m_lyricBridge->stop.load()) {
+                                PostMessageW(hw, WM_APP + 215, active ? 1 : 0, m_hostMode.Stamp());
+                            }
+                        } else if (typ == L"media") {
+                            auto rdS = [&](const wchar_t* k) -> std::wstring {
+                                return (obj.HasKey(k) && obj.Lookup(k).ValueType() == JsonValueType::String)
+                                           ? std::wstring(obj.Lookup(k).GetString())
+                                           : L"";
+                            };
+                            auto rdB = [&](const wchar_t* k) -> bool {
+                                return obj.HasKey(k) && obj.Lookup(k).ValueType() == JsonValueType::Boolean &&
+                                       obj.Lookup(k).GetBoolean();
+                            };
+                            auto rdN = [&](const wchar_t* k) -> double {
+                                return (obj.HasKey(k) && obj.Lookup(k).ValueType() == JsonValueType::Number)
+                                           ? obj.Lookup(k).GetNumber()
+                                           : 0.0;
+                            };
+                            const bool hasS = rdB(L"has");
+                            const bool playing = rdB(L"play");
+                            const std::wstring title = rdS(L"title");
+                            const std::wstring artist = rdS(L"artist");
+                            const std::wstring src = rdS(L"src");
+                            const double posSec = rdN(L"pos");
+                            const double durSec = rdN(L"dur");
+                            const uint32_t artRev = static_cast<uint32_t>(island_state::Unsigned(rdN(L"artRev"),UINT32_MAX));
+                            const std::wstring curL = rdS(L"curL");
+                            const std::wstring nextL = rdS(L"nextL");
+                            m_lastHostMediaMs.store(GetTickCount64(), std::memory_order_release);
+                            const uint32_t prevArtRev = m_lastHostArtRev.exchange(artRev, std::memory_order_acq_rel);
+                            bool needImmediateCoverRefresh = (artRev != prevArtRev && hasS);
+                            {
+                                std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+                                ++m_lyricBridge->hostSequence;
+                                m_mediaPlaying.store(hasS && playing);
+                                const auto pipeTrackKey = SharedLyricBridge::TrackKey(hasS,title,artist,src);
+                                if (!m_lyricBridge->Matches(hasS,title,artist,src)) {
+                                    needImmediateCoverRefresh = hasS;
+                                    m_lyricBridge->ResetTrack(pipeTrackKey);
+                                }
+                                const double effDur =
+                                    (durSec > 1.0) ? durSec : m_lyricBridge->fallbackLyricsDurationSec;
+                                const double syncedPos = m_lyricBridge->islandTimeline.SyncExternal(
+                                    pipeTrackKey, playing, posSec, effDur, std::chrono::steady_clock::now());
+                                m_lyricBridge->media.hasSession = hasS;
+                                m_lyricBridge->media.playing = playing;
+                                m_lyricBridge->media.title = title;
+                                m_lyricBridge->media.artist = artist;
+                                m_lyricBridge->media.sourceApp = src;
+                                m_lyricBridge->media.positionSec = syncedPos;
+                                m_lyricBridge->media.durationSec = effDur;
+                                m_lyricBridge->hostLyricsVisible = !curL.empty() || !nextL.empty();
+                                if (m_lyricBridge->hostLyricsVisible || m_lyricBridge->lyricLines.empty()) {
+                                    m_lyricBridge->media.inlineLyric = curL;
+                                    m_lyricBridge->media.nextLyric = nextL;
+                                } else {
+                                    universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, syncedPos + 0.09,
+                                                                        m_lyricBridge->media.inlineLyric,
+                                                                        m_lyricBridge->media.nextLyric);
+                                }
+                                m_lyricBridge->mediaUpdated.store(true);
+                            }
+                            if (needImmediateCoverRefresh) {
+                                m_forceMediaPoll.store(true, std::memory_order_release);
+                            }
+                            if (HWND hw = m_lyricBridge->hwnd.load(); hw && !m_lyricBridge->stop.load()) {
+                                PostMessageW(hw, kMsgLyricUpdated, 0, 0);
+                            }
+                        }
+                    }
+                    if (accum.size() > 131072) accum.clear();
+                }
+
+                CloseHostPipeHandle();
+            }
+            winrt::uninit_apartment();
+        });
+    }
+
+    void DrainHostPipeUiQueue() {
+        for (const auto& frame : m_pipeActions.Take()) {
+            if (!frame.cleared.empty()) {
+                ClearDropletForApp(frame.cleared);
+                continue;
+            }
+            JsonObject obj{nullptr};
+            if (JsonObject::TryParse(Utf8ToWide(frame.event), obj)) ConsumeLiveEventJsonObject(obj, true);
+        }
+    }
+
     void ConsumeExternalLiveEventFile() {
         std::lock_guard<std::mutex> liveLk(m_liveEventMutex);
         const std::wstring dir = GetRoamingMacDockDir();
         if (dir.empty()) return;
         const std::wstring path = dir + L"\\island_live_event.json";
-        std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-        if (!ifs.is_open()) return;
-        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        StripUtf8Bom(raw);
         JsonObject obj{nullptr};
-        if (raw.empty() || !JsonObject::TryParse(Utf8ToWide(raw), obj)) return;
+        if (config_file::Read(path,obj,nullptr,512*1024)!=config_file::ReadResult::Complete) return;
 
         const uint64_t seq = (obj.HasKey(L"seq") && obj.Lookup(L"seq").ValueType() == JsonValueType::Number)
-                                 ? static_cast<uint64_t>(obj.Lookup(L"seq").GetNumber())
+                                 ? island_state::Unsigned(obj.Lookup(L"seq").GetNumber())
                                  : 0;
         const uint64_t lastSeq = m_lastConsumedLiveEventSeq.load();
-        if (seq == 0 || seq == lastSeq) return;
+        if (seq == 0 || seq <= lastSeq) return;
         if (lastSeq == 0) {
-            // 若事件文件写入时间早于 4 秒前，仅记录基线不补弹历史通知
             WIN32_FILE_ATTRIBUTE_DATA fad{};
             if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
                 FILETIME nowFt{};
@@ -1703,7 +2242,20 @@ private:
                 }
             }
         }
-        m_lastConsumedLiveEventSeq.store(seq);
+        ConsumeLiveEventJsonObject(obj, false);
+    }
+
+    void ConsumeLiveEventJsonObject(const JsonObject& obj, bool fromPipe) {
+        const uint64_t seq = (obj.HasKey(L"seq") && obj.Lookup(L"seq").ValueType() == JsonValueType::Number)
+                                 ? island_state::Unsigned(obj.Lookup(L"seq").GetNumber())
+                                 : 0;
+        const uint64_t lastSeq = m_lastConsumedLiveEventSeq.load();
+        if (seq != 0) {
+            if (seq == lastSeq || (!fromPipe && seq < lastSeq)) return;
+            m_lastConsumedLiveEventSeq.store(seq);
+        } else if (!fromPipe) {
+            return;
+        }
 
         auto rdStr = [&](const wchar_t* k) -> std::wstring {
             if (obj.HasKey(k) && obj.Lookup(k).ValueType() == JsonValueType::String) {
@@ -1714,27 +2266,30 @@ private:
         const std::wstring kind = rdStr(L"kind");
         const std::wstring appKey = rdStr(L"appKey");
         const std::wstring appName = rdStr(L"appName");
-        const std::wstring exePath = rdStr(L"exePath");
+        std::wstring exePath = rdStr(L"exePath");
+        const auto ticket = fromPipe ? rdStr(L"ticket") : std::wstring{};
         const std::wstring title = rdStr(L"title");
         const std::wstring body = rdStr(L"body");
         const uintptr_t rawHwnd = (obj.HasKey(L"hwnd") && obj.Lookup(L"hwnd").ValueType() == JsonValueType::Number)
-                                      ? static_cast<uintptr_t>(obj.Lookup(L"hwnd").GetNumber())
+                                      ? static_cast<uintptr_t>(island_state::Unsigned(obj.Lookup(L"hwnd").GetNumber()))
                                       : 0;
 
         // UX-07：当用户关闭灵动岛消息提醒开关时，统一拦截微信/QQ/飞书/钉钉/新邮件全部外部提醒，不再绕过开关继续弹窗
         if (!m_wechatAlertEnabled.load()) return;
+        // A compatibility JSON file is not proof that an arbitrary program is an installed source.
+        if (!fromPipe && notification_activation::IsExecutable(exePath) &&
+            !notification_activation::MatchesWindow(reinterpret_cast<HWND>(rawHwnd), exePath)) exePath.clear();
 
         if (kind == L"email" || appKey == L"mail") {
             std::wstring msg = L"✉️ 新邮件";
             if (!body.empty()) msg += L" · " + body;
             else if (!title.empty()) msg += L" · " + title;
             m_lastAlertTriggerMs.store(GetTickCount64());
-            TriggerIncomingAppAlert(L"mail", L"邮箱", exePath, msg, reinterpret_cast<HWND>(rawHwnd));
+            TriggerIncomingAppAlert(L"mail", L"邮箱", exePath, msg, reinterpret_cast<HWND>(rawHwnd), !body.empty(), ticket);
             return;
         }
 
         const uint64_t nowMs = GetTickCount64();
-        if (nowMs - m_lastAlertTriggerMs.load() < 900) return;
         m_lastAlertTriggerMs.store(nowMs);
 
         // 需求 9 修复：统一规范化跨进程 appKey（微信统一为 "wechat"），确保点击必走安全唤醒且切回微信秒清红点；
@@ -1743,24 +2298,28 @@ private:
         if (!ClassifyToastHandlerToMessagingApp(appKey, normAppKey, normDispName) &&
             !ClassifyToastHandlerToMessagingApp(appName, normAppKey, normDispName) &&
             !ClassifyToastHandlerToMessagingApp(exePath, normAppKey, normDispName)) {
-            normAppKey = appKey.empty() ? L"wechat" : appKey;
+            normAppKey = appKey.empty() ? exePath : appKey;
+            if (normAppKey.empty()) return;
         }
 
         std::wstring dispName = !appName.empty() ? appName : (!normDispName.empty() ? normDispName : L"新消息");
         std::wstring msg = dispName;
+        if (!body.empty() && !message_preview::IsFallback(body) && !title.empty() &&
+            title != dispName && title != dispName + L"新消息") msg += L" · " + title;
         if (!body.empty()) {
             msg += L" · " + body;
         } else if (!title.empty() && title != dispName) {
             msg += L" · " + title;
         }
-        TriggerIncomingAppAlert(normAppKey, dispName, exePath, msg, reinterpret_cast<HWND>(rawHwnd));
+        TriggerIncomingAppAlert(normAppKey, dispName, exePath, msg, reinterpret_cast<HWND>(rawHwnd),
+                                !message_preview::IsFallback(body), ticket);
     }
 
     static UINT QueryEffectiveDpiForMonitor(HMONITOR mon) {
         if (!mon) return 0;
         using FnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
         static FnGetDpiForMonitor fn = []() -> FnGetDpiForMonitor {
-            HMODULE hShcore = LoadLibraryW(L"Shcore.dll");
+            HMODULE hShcore = LoadLibraryExW(L"Shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             return hShcore ? reinterpret_cast<FnGetDpiForMonitor>(GetProcAddress(hShcore, "GetDpiForMonitor"))
                            : nullptr;
         }();
@@ -1778,7 +2337,7 @@ private:
         if (m_hasCustomPos) {
             pt = POINT{m_customCenterX, m_customTopY + 16};
         } else if (m_anchorDockTop) {
-            HWND hDock = FindWindowW(L"MacDockInputWindow", nullptr);
+            HWND hDock = HostWindow(L"MacDockInputWindow");
             RECT rcDock{};
             if (hDock && IsWindowVisible(hDock) && GetWindowRect(hDock, &rcDock) &&
                 (rcDock.right - rcDock.left) > 80 && (rcDock.bottom - rcDock.top) > 24) {
@@ -1845,7 +2404,7 @@ private:
         }
 
         if (m_anchorDockTop) {
-            HWND hDock = FindWindowW(L"MacDockInputWindow", nullptr);
+            HWND hDock = HostWindow(L"MacDockInputWindow");
             RECT rcDock{};
             if (hDock && IsWindowVisible(hDock) && GetWindowRect(hDock, &rcDock) &&
                 (rcDock.right - rcDock.left) > 80 && (rcDock.bottom - rcDock.top) > 24 &&
@@ -1867,10 +2426,32 @@ private:
         outWinY = m_monTop + (m_notchStyle ? 0 : static_cast<int>(std::lround(4.0f * m_dpiScale)));
     }
 
-    // 仅在发现 Finder 栏或 Dock 栏排在灵动岛 Z 序上方时才将其拉回最顶层，零多余重绘开销
-    void EnsureTopmostAboveFinder() const {
+    // 仅在发现 Finder 栏或 Dock 栏排在灵动岛 Z 序上方时才将其拉回最顶层；截图遮罩激活期间主动下沉并开启鼠标穿透（BUG-19B）
+    void EnsureTopmostAboveFinder() {
         if (!m_hwnd || m_fullscreenHidden.load()) return;
-        HWND hFinder = FindWindowW(L"MacDockMenuBar", nullptr);
+        HMONITOR islandMon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (HWND ssOverlay = workarea_logic::FindActiveScreenshotOverlayWindow(islandMon)) {
+            if (!m_screenshotPassThrough) {
+                m_screenshotPassThrough = true;
+                const LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_TRANSPARENT) == 0) {
+                    SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+                }
+            }
+            SetWindowPos(m_hwnd, ssOverlay, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER);
+            return;
+        } else if (m_screenshotPassThrough) {
+            m_screenshotPassThrough = false;
+            const LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+            if ((ex & WS_EX_TRANSPARENT) != 0) {
+                SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
+            }
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER);
+            return;
+        }
+        HWND hFinder = HostWindow(L"MacDockMenuBar");
         bool needRaise = false;
         if (hFinder && IsWindowVisible(hFinder)) {
             for (HWND prev = GetWindow(m_hwnd, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
@@ -1886,16 +2467,22 @@ private:
         }
     }
 
+    bool FinishFocusIfDue(uint64_t now) {
+        if (!m_focus.Finish(now)) return false;
+        PlayIslandPomodoroChime();
+        TriggerHud(HudKind::PomodoroDone, L"专注已完成，休息一下吧", 100, 4800);
+        return true;
+    }
+
     void LoadIslandStateFromDisk() {
         const std::wstring path = GetIslandStateFilePath();
         if (path.empty()) return;
-        std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-        if (!ifs.is_open()) return;
-        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        StripUtf8Bom(raw);
         JsonObject obj{nullptr};
-        if (raw.empty() || !JsonObject::TryParse(Utf8ToWide(raw), obj)) return;
-
+        try {
+            if(m_stateDocument.Load(path,obj)!=config_file::ReadResult::Complete) return;
+        } catch (...) {
+            return;
+        }
         int uiVer = 0;
         if (obj.HasKey(L"uiStyleVersion") && obj.Lookup(L"uiStyleVersion").ValueType() == JsonValueType::Number) {
             uiVer = static_cast<int>(obj.Lookup(L"uiStyleVersion").GetNumber());
@@ -1911,14 +2498,14 @@ private:
             m_notchStyle = false;
         }
         if (obj.HasKey(L"compactMode") && obj.Lookup(L"compactMode").ValueType() == JsonValueType::Number) {
-            const int cm = static_cast<int>(obj.Lookup(L"compactMode").GetNumber());
+            const int cm = island_state::Position(obj.Lookup(L"compactMode").GetNumber());
             if (cm >= 0 && cm <= 3) SetCompactMode(static_cast<CompactMode>(cm));
         }
         if (obj.HasKey(L"customCenterX") && obj.Lookup(L"customCenterX").ValueType() == JsonValueType::Number) {
-            m_customCenterX = static_cast<int>(obj.Lookup(L"customCenterX").GetNumber());
+            m_customCenterX = island_state::Position(obj.Lookup(L"customCenterX").GetNumber());
         }
         if (obj.HasKey(L"customTopY") && obj.Lookup(L"customTopY").ValueType() == JsonValueType::Number) {
-            m_customTopY = static_cast<int>(obj.Lookup(L"customTopY").GetNumber());
+            m_customTopY = island_state::Position(obj.Lookup(L"customTopY").GetNumber());
         }
         if (obj.HasKey(L"hasCustomPos") && obj.Lookup(L"hasCustomPos").ValueType() == JsonValueType::Boolean) {
             m_hasCustomPos = obj.Lookup(L"hasCustomPos").GetBoolean();
@@ -1934,62 +2521,65 @@ private:
             for (const auto& v : obj.Lookup(L"shelvedFiles").GetArray()) {
                 if (v.ValueType() == JsonValueType::String) {
                     const std::wstring fp(v.GetString());
-                    if (GetFileAttributesW(fp.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        m_shelvedFiles.push_back(fp);
+                    veyrell::RestoreEntry(m_shelvedFiles,fp);
+                    if (m_shelvedFiles.size()>=veyrell::shelfLimit) break;
+                }
+            }
+        }
+        if (obj.HasKey(L"likedTracks") && obj.Lookup(L"likedTracks").ValueType() == JsonValueType::Array) {
+            std::lock_guard<std::mutex> lk(m_likedMutex);
+            m_likedTracks.clear();
+            m_likedTracksOrder.clear();
+            for (const auto& v : obj.Lookup(L"likedTracks").GetArray()) {
+                if (v.ValueType() == JsonValueType::String) {
+                    const std::wstring tk(v.GetString());
+                    if (!tk.empty() && m_likedTracks.insert(tk).second) {
+                        m_likedTracksOrder.push_back(tk);
                     }
                 }
             }
         }
     }
 
-    static bool AtomicWriteFile(const std::wstring& path, const std::string& outUtf8) {
-        if (path.empty() || outUtf8.empty()) return false;
-        const std::wstring tmpPath = path + L".tmp." + std::to_wstring(GetCurrentProcessId());
-        {
-            std::ofstream ofs(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
-            if (!ofs.is_open()) return false;
-            ofs.write(outUtf8.data(), static_cast<std::streamsize>(outUtf8.size()));
-            ofs.flush();
-            if (!ofs.good()) {
-                ofs.close();
-                DeleteFileW(tmpPath.c_str());
-                return false;
-            }
-        }
-        if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(tmpPath.c_str());
-            return false;
-        }
-        return true;
-    }
-
     void SaveShutdownStateOnce() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe) return;
+#endif
         if (m_shutdownStateSaved) return;
         m_shutdownStateSaved = true;
         SaveIslandStateToDisk();
     }
 
     void SaveIslandStateToDisk() const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe) { m_probe->unexpected = true; return; }
+#endif
         const std::wstring path = GetIslandStateFilePath();
         if (path.empty()) return;
         try {
-            JsonObject obj;
-            obj.SetNamedValue(L"uiStyleVersion", JsonValue::CreateNumberValue(267));
-            obj.SetNamedValue(L"anchorDockTop", JsonValue::CreateBooleanValue(m_anchorDockTop));
-            obj.SetNamedValue(L"notchStyle", JsonValue::CreateBooleanValue(m_notchStyle));
-            obj.SetNamedValue(L"compactMode", JsonValue::CreateNumberValue(static_cast<int>(GetCompactMode())));
-            obj.SetNamedValue(L"hasCustomPos", JsonValue::CreateBooleanValue(m_hasCustomPos));
-            obj.SetNamedValue(L"customCenterX", JsonValue::CreateNumberValue(m_customCenterX));
-            obj.SetNamedValue(L"customTopY", JsonValue::CreateNumberValue(m_customTopY));
-            obj.SetNamedValue(L"clickOnlyExpand", JsonValue::CreateBooleanValue(m_clickOnlyExpand));
-            JsonArray arr;
-            for (const auto& f : m_shelvedFiles) {
-                arr.Append(JsonValue::CreateStringValue(f));
-            }
-            obj.SetNamedValue(L"shelvedFiles", arr);
-            const std::string outUtf8 = WideToUtf8(std::wstring(obj.Stringify()));
-            // BUG-P1-35: 原子落盘（写 .tmp.<pid> + MoveFileExW 替换），防止强退/断电产生半截 JSON
-            AtomicWriteFile(path, outUtf8);
+            m_stateDocument.Save(path,[&](JsonObject& obj) {
+                obj.SetNamedValue(L"uiStyleVersion", JsonValue::CreateNumberValue(island_state::kStyleVersion));
+                obj.SetNamedValue(L"anchorDockTop", JsonValue::CreateBooleanValue(m_anchorDockTop));
+                obj.SetNamedValue(L"notchStyle", JsonValue::CreateBooleanValue(m_notchStyle));
+                obj.SetNamedValue(L"compactMode", JsonValue::CreateNumberValue(static_cast<int>(GetCompactMode())));
+                obj.SetNamedValue(L"hasCustomPos", JsonValue::CreateBooleanValue(m_hasCustomPos));
+                obj.SetNamedValue(L"customCenterX", JsonValue::CreateNumberValue(m_customCenterX));
+                obj.SetNamedValue(L"customTopY", JsonValue::CreateNumberValue(m_customTopY));
+                obj.SetNamedValue(L"clickOnlyExpand", JsonValue::CreateBooleanValue(m_clickOnlyExpand));
+                JsonArray arr;
+                for (const auto& f : m_shelvedFiles) {
+                    arr.Append(JsonValue::CreateStringValue(f));
+                }
+                obj.SetNamedValue(L"shelvedFiles", arr);
+                JsonArray likedArr;
+                {
+                    std::lock_guard<std::mutex> lk(m_likedMutex);
+                    for (const auto& tk : m_likedTracksOrder) {
+                        likedArr.Append(JsonValue::CreateStringValue(tk));
+                    }
+                }
+                obj.SetNamedValue(L"likedTracks", likedArr);
+            });
         } catch (...) {
         }
     }
@@ -1997,21 +2587,53 @@ private:
     static constexpr UINT kMsgSyncIslandConfigToMain = WM_APP + 108;
     static constexpr UINT kMsgTriggerSplitScreenToMain = WM_APP + 109;
 
-    static void NotifyMainDockConfigChanged() {
-        if (HWND hMain = FindWindowW(L"MacDockRenderWindow", nullptr)) {
+    HWND HostWindow(const wchar_t* cls) const {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe) return nullptr;
+#endif
+        if (m_managed.parent) {
+            if (!m_managed.Active()) return nullptr;
+            HWND after = nullptr;
+            while ((after = FindWindowExW(nullptr, after, cls, nullptr)) != nullptr) {
+                DWORD owner = 0;
+                if (GetWindowThreadProcessId(after, &owner) && owner == m_managed.hostPid) return after;
+            }
+            return nullptr;
+        }
+        // The standalone app has no inherited relationship. Never send
+        // commands across installation roots or confuse a tagged fixture with the user.
+        const auto window = FindWindowW(cls, nullptr);
+        if (!window || wcscmp(cls, L"MacDockRenderWindow") != 0) return window;
+        if (!island_ipc::GetInstanceTagSuffix().empty()) return nullptr;
+        return island_ipc::MatchPeerWindow(window, island_ipc::WindowPid(window), island_ipc::Image::Host)
+            ? window : nullptr;
+    }
+
+    void NotifyMainDockConfigChanged() const {
+        if (HWND hMain = HostWindow(L"MacDockRenderWindow")) {
             PostMessageW(hMain, kMsgSyncIslandConfigToMain, 0, 0);
         }
     }
 
-    static bool AtomicWriteConfigWithLock(const std::wstring& path, const std::string& outUtf8) {
+    static bool AtomicWriteConfigWithLock(const std::wstring& path, const std::string& outUtf8,
+                                          const config_file::Observation& before) {
         if (path.empty() || outUtf8.size() < 16) return false;
-        if (!AtomicWriteFile(path, outUtf8)) {
-            return false;
-        }
-        AtomicWriteFile(path + L".bak", outUtf8);
-        // BUG-P2-08: 同步更新本地影子备份 config.backup.json，与主进程灾备恢复链保持一致
-        for (const auto& shadowPath : GetLocalConfigBackupPaths()) {
-            AtomicWriteFile(shadowPath, outUtf8);
+        JsonObject next{nullptr};
+        if (config_file::Parse(outUtf8,next)!=config_file::ReadResult::Complete ||
+            !config_file::CanEditIslandSettings(next) ||
+            !before.Commit(path,outUtf8)) return false;
+        // Distinguish a mirror failure from failure of the primary commit:
+        // the host must still learn about a successful primary change.
+        try {
+            const auto mirror=[&](const std::wstring& backup) {
+                config_file::Observation watch;
+                if (!config_file::CanRefreshBackup(backup,next,watch) || !watch.Commit(backup,outUtf8))
+                    OutputDebugStringW(L"MacDockIsland: backup unavailable or newer, kept prior copy.\n");
+            };
+            mirror(path+L".bak");
+            for (const auto& shadowPath:GetLocalConfigBackupPaths()) mirror(shadowPath);
+        } catch (...) {
+            OutputDebugStringW(L"MacDockIsland: primary saved; backup update failed.\n");
         }
         return true;
     }
@@ -2025,31 +2647,16 @@ private:
             (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
         if (!initial && writeTime == m_lastConfigWriteTime) return;
 
-        std::string raw;
-        {
-            HANDLE hMtx = CreateMutexW(nullptr, FALSE, L"Local\\MacDockConfigFileMutex");
-            bool lockOwned = false;
-            if (hMtx) {
-                const DWORD waitRes = WaitForSingleObject(hMtx, 1000);
-                if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED) {
-                    lockOwned = true;
-                } else {
-                    CloseHandle(hMtx);
-                    return;
-                }
-            }
-            std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-            if (ifs.is_open()) {
-                raw.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            }
-            if (hMtx) {
-                if (lockOwned) ReleaseMutex(hMtx);
-                CloseHandle(hMtx);
-            }
-        }
-        StripUtf8Bom(raw);
         JsonObject obj{nullptr};
-        if (raw.empty() || !JsonObject::TryParse(Utf8ToWide(raw), obj)) return;
+        {
+            config_lock::Lease lease;
+            if (!lease) return;  // the next normal poll observes the committed image
+            if (config_file::Read(path,obj)!=config_file::ReadResult::Complete) return;
+            WIN32_FILE_ATTRIBUTE_DATA verified{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &verified) ||
+                CompareFileTime(&fad.ftLastWriteTime,&verified.ftLastWriteTime)!=0 ||
+                fad.nFileSizeHigh!=verified.nFileSizeHigh || fad.nFileSizeLow!=verified.nFileSizeLow) return;
+        }
         m_lastConfigWriteTime = writeTime;
 
         bool visualChanged = false;
@@ -2082,13 +2689,63 @@ private:
                 visualChanged = true;
             }
         }
+        if (obj.HasKey(L"useAppleFont") &&
+            obj.Lookup(L"useAppleFont").ValueType() == JsonValueType::Boolean) {
+            const bool nextApple = obj.Lookup(L"useAppleFont").GetBoolean();
+            if (nextApple != m_useAppleFont) {
+                m_useAppleFont = nextApple;
+                if (!initial) RebuildTextFormats();
+                visualChanged = true;
+            }
+        }
+        // 独立进程的音频、系统通知和卡片回退都遵循主程序的静音设置。
+        {
+            auto readBool = [&](const wchar_t* key) {
+                return obj.HasKey(key) && obj.Lookup(key).ValueType() == JsonValueType::Boolean &&
+                       obj.Lookup(key).GetBoolean();
+            };
+            auto minute = [&](const wchar_t* key, int fallback) {
+                if (!obj.HasKey(key) || obj.Lookup(key).ValueType() != JsonValueType::Number) return fallback;
+                const double n = obj.Lookup(key).GetNumber();
+                return (n >= 0 && n < 1440) ? static_cast<int>(n) : fallback;
+            };
+            std::vector<std::wstring> muted;
+            if (obj.HasKey(L"notificationMutedApps") &&
+                obj.Lookup(L"notificationMutedApps").ValueType() == JsonValueType::Array) {
+                for (const auto& v : obj.Lookup(L"notificationMutedApps").GetArray())
+                    if (v.ValueType() == JsonValueType::String) muted.emplace_back(v.GetString());
+            }
+            bool clear = false;
+            {
+                std::lock_guard<std::mutex> lock(m_hudMutex);
+                m_dnd = readBool(L"notificationDndEnabled");
+                m_quiet = readBool(L"notificationQuietHoursEnabled");
+                m_quietStart = minute(L"notificationQuietStartMin", 1320);
+                m_quietEnd = minute(L"notificationQuietEndMin", 480);
+                clear = m_dnd || m_muted != muted;
+                m_muted = std::move(muted);
+            }
+            if (clear && !initial) ClearDropletForApp(L"");
+        }
         if (obj.HasKey(L"islandWeChatAlert") &&
             obj.Lookup(L"islandWeChatAlert").ValueType() == JsonValueType::Boolean) {
-            m_wechatAlertEnabled.store(obj.Lookup(L"islandWeChatAlert").GetBoolean());
+            const bool enabled = obj.Lookup(L"islandWeChatAlert").GetBoolean();
+            if (m_wechatAlertEnabled.exchange(enabled) && !enabled) ClearDropletForApp(L"");
         }
         if (obj.HasKey(L"gameModeAutoDetect") &&
             obj.Lookup(L"gameModeAutoDetect").ValueType() == JsonValueType::Boolean) {
             m_gameModeAutoDetect = obj.Lookup(L"gameModeAutoDetect").GetBoolean();
+        }
+        {
+            const bool ghOn = obj.HasKey(L"enableGlobalHotkeys") &&
+                              obj.Lookup(L"enableGlobalHotkeys").ValueType() == JsonValueType::Boolean &&
+                              obj.Lookup(L"enableGlobalHotkeys").GetBoolean();
+            std::wstring lpHk = L"ctrl+alt+l";
+            if (obj.HasKey(L"launchpadHotkey") &&
+                obj.Lookup(L"launchpadHotkey").ValueType() == JsonValueType::String) {
+                lpHk = universal_lyrics::ToLowerCopy(std::wstring(obj.Lookup(L"launchpadHotkey").GetString()));
+            }
+            m_macdockOwnsCtrlAltL.store(ghOn && lpHk == L"ctrl+alt+l", std::memory_order_release);
         }
         if (obj.HasKey(L"gameModeApps") &&
             obj.Lookup(L"gameModeApps").ValueType() == JsonValueType::Array) {
@@ -2142,96 +2799,63 @@ private:
         }
     }
 
-    void PersistConfigString(const wchar_t* key, const std::wstring& value) {
-        const std::wstring path = GetConfigFilePath();
-        if (path.empty()) return;
-        HANDLE hMtx = CreateMutexW(nullptr, FALSE, L"Local\\MacDockConfigFileMutex");
-        bool lockOwned = false;
-        if (hMtx) {
-            const DWORD waitRes = WaitForSingleObject(hMtx, 1800);
-            if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED) {
-                lockOwned = true;
-            } else {
-                CloseHandle(hMtx);
-                return;
-            }
-        }
+    bool CommitConfigValue(const wchar_t* key, const winrt::Windows::Data::Json::IJsonValue& value) {
+        const auto path = GetConfigFilePath();
+        if (path.empty()) return false;
         bool wrote = false;
         {
-            std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-            if (ifs.is_open()) {
-                std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                ifs.close();
-                StripUtf8Bom(raw);
-                JsonObject obj{nullptr};
-                if (!raw.empty() && JsonObject::TryParse(Utf8ToWide(raw), obj)) {
-                    const bool same = obj.HasKey(key) &&
-                                      obj.Lookup(key).ValueType() == JsonValueType::String &&
-                                      std::wstring(obj.Lookup(key).GetString()) == value;
-                    if (!same) {
-                        obj.SetNamedValue(key, JsonValue::CreateStringValue(value));
-                        wrote = AtomicWriteConfigWithLock(path, WideToUtf8(std::wstring(obj.Stringify())));
-                    }
-                }
+            config_lock::Lease lease;
+            if (!lease) return false;
+            JsonObject obj{nullptr};
+            config_file::Observation before;
+            if (before.Capture(path,obj)!=config_file::ReadResult::Complete ||
+                !config_file::CanEditIslandSettings(obj)) return false;
+            if (!obj.HasKey(key) || obj.Lookup(key).Stringify()!=value.Stringify()) {
+                obj.SetNamedValue(key,value);
+                if (!AtomicWriteConfigWithLock(path, WideToUtf8(std::wstring(obj.Stringify())),before)) return false;
+                wrote = true;
             }
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-                m_lastConfigWriteTime =
-                    (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                    fad.ftLastWriteTime.dwLowDateTime;
-            }
-        }
-        if (hMtx) {
-            if (lockOwned) ReleaseMutex(hMtx);
-            CloseHandle(hMtx);
+            // The normal poll must consume the entire revision, not just our
+            // own field. Another host setting in this image may still be new.
+            m_lastConfigWriteTime = 0;
         }
         if (wrote) NotifyMainDockConfigChanged();
+        return true;
+    }
+
+    void ReportConfigWriteFailure() {
+        m_lastConfigWriteTime = 0;
+        TriggerHud(HudKind::ShelfAdded, L"设置未保存，请检查配置占用或版本后重试", 0, 3000);
+    }
+
+    void PersistConfigString(const wchar_t* key, const std::wstring& value) {
+        if (!key) return;
+        try {
+            if (SendHostPipeFrame(island_ipc::BuildConfigSetStrFrame(key, value)) ||
+                CommitConfigValue(key, JsonValue::CreateStringValue(value))) return;
+        } catch (const std::exception&) {
+            ReportConfigWriteFailure();
+            return;
+        } catch (const winrt::hresult_error&) {
+            ReportConfigWriteFailure();
+            return;
+        }
+        ReportConfigWriteFailure();
     }
 
     void PersistConfigBool(const wchar_t* key, bool value) {
-        const std::wstring path = GetConfigFilePath();
-        if (path.empty()) return;
-        HANDLE hMtx = CreateMutexW(nullptr, FALSE, L"Local\\MacDockConfigFileMutex");
-        bool lockOwned = false;
-        if (hMtx) {
-            const DWORD waitRes = WaitForSingleObject(hMtx, 1800);
-            if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED) {
-                lockOwned = true;
-            } else {
-                CloseHandle(hMtx);
-                return;
-            }
+        if (!key) return;
+        try {
+            if (SendHostPipeFrame(island_ipc::BuildConfigSetBoolFrame(key, value)) ||
+                CommitConfigValue(key, JsonValue::CreateBooleanValue(value))) return;
+        } catch (const std::exception&) {
+            ReportConfigWriteFailure();
+            return;
+        } catch (const winrt::hresult_error&) {
+            ReportConfigWriteFailure();
+            return;
         }
-        bool wrote = false;
-        {
-            std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-            if (ifs.is_open()) {
-                std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                ifs.close();
-                StripUtf8Bom(raw);
-                JsonObject obj{nullptr};
-                if (!raw.empty() && JsonObject::TryParse(Utf8ToWide(raw), obj)) {
-                    const bool same = obj.HasKey(key) &&
-                                      obj.Lookup(key).ValueType() == JsonValueType::Boolean &&
-                                      obj.Lookup(key).GetBoolean() == value;
-                    if (!same) {
-                        obj.SetNamedValue(key, JsonValue::CreateBooleanValue(value));
-                        wrote = AtomicWriteConfigWithLock(path, WideToUtf8(std::wstring(obj.Stringify())));
-                    }
-                }
-            }
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-                m_lastConfigWriteTime =
-                    (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                    fad.ftLastWriteTime.dwLowDateTime;
-            }
-        }
-        if (hMtx) {
-            if (lockOwned) ReleaseMutex(hMtx);
-            CloseHandle(hMtx);
-        }
-        if (wrote) NotifyMainDockConfigChanged();
+        ReportConfigWriteFailure();
     }
 
     void PersistEnabledToConfig(bool enabled) {
@@ -2240,14 +2864,38 @@ private:
     }
 
     void ApplyGameOrFullscreenState(bool detectedFullOrMaximized, bool isStrictFullscreenOrGame = false) {
+        // Item 6（灵动岛游戏模式自动避让）：
+        // 无论是否开启 m_autoLineMode（自动缩闪光条），只要进入游戏模式（主进程 IPC 通知或本进程全屏/游戏检测），
+        // 必须最高优先级执行 SW_HIDE 完全隐藏避让，退出游戏模式后立即自动恢复显示与置顶！
+        const bool strictGameHide = isStrictFullscreenOrGame || m_hostMode.Active();
+        if (strictGameHide) {
+            m_inGameOrFullscreen = true;
+            m_expanded = false;
+            m_hoverConfirmed = false;
+            if (!m_fullscreenHidden.exchange(true)) {
+                if (m_hwnd) {
+                    ShowWindow(m_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+
+        // 已退出游戏/全屏模式：若此前因游戏模式隐藏，立即无损恢复显示并重绘
+        const bool wasHiddenForGame = m_fullscreenHidden.exchange(false);
+        if (wasHiddenForGame && m_hwnd) {
+            m_inGameOrFullscreen = m_autoLineMode ? detectedFullOrMaximized : false;
+            UpdateTargetDimensions();
+            ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            RenderAndPresent();
+            return;
+        }
+
         if (m_autoLineMode) {
-            // Item 20：仅当应用窗口全屏或最大化时收缩为顶部闪光条防遮挡，非全屏及桌面正常显示！
+            // Item 20：仅当普通应用窗口最大化时收缩为顶部闪光条防遮挡，桌面及非最大化正常显示
             const bool prevState = m_inGameOrFullscreen;
             m_inGameOrFullscreen = detectedFullOrMaximized;
-            if (m_fullscreenHidden.load()) {
-                m_fullscreenHidden.store(false);
-                if (m_hwnd) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
-            }
             if (prevState != m_inGameOrFullscreen && m_hwnd) {
                 if (m_inGameOrFullscreen) {
                     m_expanded = false;
@@ -2260,17 +2908,13 @@ private:
         }
 
         m_inGameOrFullscreen = false;
-        // 关闭“自动缩闪光条”时，仅在真正全屏/游戏时隐藏，普通最大化窗口不强行隐藏
-        const bool shouldHide = isStrictFullscreenOrGame;
-        if (shouldHide != m_fullscreenHidden.load()) {
-            m_fullscreenHidden.store(shouldHide);
-            if (m_hwnd) {
-                ShowWindow(m_hwnd, shouldHide ? SW_HIDE : SW_SHOWNOACTIVATE);
-            }
-        }
     }
 
     void CheckFullscreenGameOrVideo() {
+        if (m_hostMode.Active()) {
+            ApplyGameOrFullscreenState(true, true);
+            return;
+        }
         if (m_gameModeAutoDetect) {
             QUERY_USER_NOTIFICATION_STATE quns{};
             if (SUCCEEDED(SHQueryUserNotificationState(&quns)) && quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
@@ -2282,13 +2926,15 @@ private:
         if (fg == m_hwnd) {
             return;
         }
-        // BUG-P1-35: 退出全屏回到桌面（fg 为空 / Shell / Desktop）时必须恢复灵动岛，不再提前 return 跳过恢复！
-        if (!fg || fg == GetDesktopWindow() || fg == GetShellWindow()) {
+        // BUG-P1-35 / Item 6: 退出全屏/游戏回到桌面或前台窗口进入 DWM Cloaked 关闭过渡态时必须立即解除隐藏恢复灵动岛！
+        if (!fg || !IsWindow(fg) || !IsWindowVisible(fg) || IsIconic(fg) ||
+            fg == GetDesktopWindow() || fg == GetShellWindow()) {
             ApplyGameOrFullscreenState(false, false);
             return;
         }
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            ApplyGameOrFullscreenState(false, false);
             return;
         }
         wchar_t cls[96]{};
@@ -2367,8 +3013,25 @@ private:
             }
         }
 
-        // 标准最大化窗口 -> Item 20：收缩为顶部闪光条防遮挡标题栏/标签页
+        // BUG-4 & BUG-20：先检查从最大化进入 F11 / HTML5 视频全屏的浏览器窗口（此时 IsZoomed 仍为 TRUE，但物理边界已铺满全屏），
+        // 确保视频全屏时灵动岛彻底隐藏避让，仅普通桌面最大化才收缩为顶部闪光条！
         if (IsZoomed(fg)) {
+            RECT zrc{};
+            MONITORINFO zmi{sizeof(zmi)};
+            const LONG_PTR fgStyle = GetWindowLongPtrW(fg, GWL_STYLE);
+            const bool isBrowserCls =
+                (wcscmp(cls, L"Chrome_WidgetWin_1") == 0 || wcscmp(cls, L"MozillaWindowClass") == 0);
+            if (GetWindowRect(fg, &zrc) && GetMonitorInfoW(islMon, &zmi)) {
+                RECT visualRc = zrc;
+                if (!SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &visualRc, sizeof(visualRc)))) {
+                    visualRc = zrc;
+                }
+                if (workarea_logic::IsMaximizedWindowActuallyFullscreen(
+                        true, isBrowserCls, fgStyle, visualRc, zrc, zmi.rcMonitor, zmi.rcWork)) {
+                    ApplyGameOrFullscreenState(true, true);
+                    return;
+                }
+            }
             ApplyGameOrFullscreenState(true, false);
             return;
         }
@@ -2383,9 +3046,7 @@ private:
                 (rc.left <= m_monLeft + 2 && rc.top <= m_monTop + 2 && rc.right >= m_monRight - 2 &&
                  rc.bottom >= m_monBottom - 2) &&
                 ((cliRc.right - cliRc.left) >= monW - 4 && (cliRc.bottom - cliRc.top) >= monH - 4);
-            const LONG style = GetWindowLongW(fg, GWL_STYLE);
-            const bool isBorderlessFull = coversMonitor && ((style & WS_CAPTION) == 0);
-            if (isBorderlessFull) {
+            if (coversMonitor && !IsZoomed(fg)) {
                 ApplyGameOrFullscreenState(true, true);
                 return;
             }
@@ -2401,6 +3062,10 @@ private:
     }
 
     void StartBackgroundMediaWorker() {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        (void)fixture_boundary::BlockExternal();
+        return;
+#else
         m_mediaThread = std::thread([this]() {
             ScopedWinRtApartment winrtApt(winrt::apartment_type::multi_threaded);
 
@@ -2416,8 +3081,23 @@ private:
             winrt::com_ptr<IAudioMeterInformation> consoleMeter;
             std::wstring boundDeviceId;
 
+            auto clearAudioBinding = [&]() {
+                epVol = nullptr;
+                masterMeter = nullptr;
+                device = nullptr;
+                boundDeviceId.clear();
+                m_lastVolPct = -1;
+                m_lastMuted = false;
+                m_audioPeak.store(0.0f);
+                m_musicAudioHoldUntilMs.store(0);
+            };
             auto rebindDefaultAudioEndpoint = [&]() {
-                if (!devEnum) return;
+                if (m_workerStop.load()) return;
+                if (!devEnum && (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                                         IID_PPV_ARGS(devEnum.put()))) || !devEnum)) {
+                    clearAudioBinding();
+                    return;
+                }
                 consoleDevice = nullptr;
                 consoleMeter = nullptr;
                 if (SUCCEEDED(devEnum->GetDefaultAudioEndpoint(eRender, eConsole, consoleDevice.put())) && consoleDevice) {
@@ -2427,15 +3107,21 @@ private:
                 winrt::com_ptr<IMMDevice> curDev;
                 if (FAILED(devEnum->GetDefaultAudioEndpoint(eRender, eMultimedia, curDev.put())) || !curDev) {
                     curDev = consoleDevice;
-                    if (!curDev) return;
+                    if (!curDev) {
+                        clearAudioBinding();
+                        devEnum = nullptr;  // retry after audio-service or device loss
+                        return;
+                    }
                 }
                 LPWSTR rawId = nullptr;
                 std::wstring newId;
-                if (SUCCEEDED(curDev->GetId(&rawId)) && rawId) {
-                    newId = rawId;
-                    CoTaskMemFree(rawId);
-                }
-                if (!newId.empty() && newId == boundDeviceId && epVol) return;
+                const auto idResult = curDev->GetId(&rawId);
+                const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(rawId, &CoTaskMemFree);
+                if (SUCCEEDED(idResult) && id) newId = id.get();
+                const bool same = !newId.empty() && newId == boundDeviceId;
+                if (same && epVol && masterMeter) return;
+                if (!same) clearAudioBinding();
+                else if (!epVol) m_lastVolPct = -1;
 
                 boundDeviceId = newId;
                 device = curDev;
@@ -2445,7 +3131,7 @@ private:
                                  reinterpret_cast<void**>(epVol.put()));
                 device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
                                  reinterpret_cast<void**>(masterMeter.put()));
-                if (epVol) {
+                if (epVol && m_lastVolPct < 0) {
                     float initV = 0.0f;
                     BOOL initM = FALSE;
                     if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&initV)) && SUCCEEDED(epVol->GetMute(&initM))) {
@@ -2516,19 +3202,17 @@ private:
                 return std::clamp(maxPeak, 0.0f, 1.0f);
             };
 
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           IID_PPV_ARGS(devEnum.put()))) &&
-                devEnum) {
-                rebindDefaultAudioEndpoint();
-            }
+            rebindDefaultAudioEndpoint();
+            if (m_workerStop.load()) return;
 
             GlobalSystemMediaTransportControlsSessionManager gsmtcMgr{nullptr};
             try {
-                gsmtcMgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+                gsmtcMgr = media_stop::Await(*m_mediaStop, [] { return GlobalSystemMediaTransportControlsSessionManager::RequestAsync(); });
             } catch (...) {
             }
 
             // BUG-P1-34: 后台线程仅监听 island_live_event.json 写入时间戳，变化时投递 kMsgExternalLiveEvent 交由 UI 线程单线程消费
+            if (m_workerStop.load()) return;
             uint64_t lastSeenLiveEventWriteTime = 0;
             {
                 const std::wstring dir = GetRoamingMacDockDir();
@@ -2543,6 +3227,7 @@ private:
             }
 
             uint64_t lastRebindMs = GetTickCount64();
+            uint64_t lastManagerRetryMs = lastRebindMs;
             uint64_t lastMediaPollMs = 0;
             uint64_t lastMetricsPollMs = 0;
             uint64_t lastLiveEventPollMs = 0;
@@ -2555,16 +3240,23 @@ private:
                 const uint64_t nowMs = GetTickCount64();
                 const bool playingNow = m_mediaPlaying.load();
 
-                if (nowMs - lastRebindMs >= 5000ULL) {
+                // A missing meter/volume may recover without an endpoint ID
+                // change. Do not rebuild COM devices on every frame or tie
+                // manager acquisition frequency to an audio-device failure.
+                const uint64_t rebindPeriod = devEnum && epVol && masterMeter ? 5000ULL : 1500ULL;
+                if (nowMs - lastRebindMs >= rebindPeriod) {
                     lastRebindMs = nowMs;
                     rebindDefaultAudioEndpoint();
-                    if (!gsmtcMgr) {
-                        try {
-                            gsmtcMgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                        } catch (...) {
-                        }
+                }
+                if (!gsmtcMgr && nowMs - lastManagerRetryMs >= 5000ULL) {
+                    lastManagerRetryMs = nowMs;
+                    try {
+                        gsmtcMgr = media_stop::Await(*m_mediaStop, [] { return GlobalSystemMediaTransportControlsSessionManager::RequestAsync(); });
+                    } catch (...) {
+                        gsmtcMgr = nullptr;  // bounded retry during the next manager interval
                     }
                 }
+                if (m_workerStop.load()) break;
 
                 // BUG-11 / BUG-12 核心省电门控：同时读取多媒体与控制台输出端点总峰值，完全静音时 0 次会话枚举、0 次多端点扫描！
                 float masterPeak = 0.0f;
@@ -2575,7 +3267,7 @@ private:
                         anyMeterValid = true;
                         if (masterPeak > 0.002f) hasMasterSound = true;
                     } else {
-                        lastRebindMs = 0;
+                        masterMeter = nullptr;
                     }
                 }
                 if (!hasMasterSound && consoleMeter) {
@@ -2583,11 +3275,13 @@ private:
                     if (SUCCEEDED(consoleMeter->GetPeakValue(&cPeak))) {
                         anyMeterValid = true;
                         if (cPeak > 0.002f) hasMasterSound = true;
+                    } else {
+                        consoleMeter = nullptr;
                     }
                 }
-                if (!anyMeterValid) hasMasterSound = true;
+                if (!anyMeterValid) hasMasterSound = device || consoleDevice;
 
-                if (hasMasterSound || playingNow) {
+                if (!m_fullscreenHidden.load() && (hasMasterSound || playingNow)) {
                     if (nowMs - lastMusicPeakPollMs >= 90ULL) {
                         lastMusicPeakPollMs = nowMs;
                         const float musicPeak = sampleDedicatedMusicPeak(devEnum.get(), device.get(), consoleDevice.get());
@@ -2624,7 +3318,12 @@ private:
                     if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&curV)) && SUCCEEDED(epVol->GetMute(&curM))) {
                         const int vPct = static_cast<int>(std::lround(curV * 100.0f));
                         const bool muted = (curM != FALSE);
-                        if (m_lastVolPct >= 0) {
+                        if (m_lastVolPct < 0) {
+                            // The initial read can fail while the endpoint is
+                            // waking. Seed silently on the first good sample.
+                            m_lastVolPct = vPct;
+                            m_lastMuted = muted;
+                        } else {
                             if (muted != m_lastMuted) {
                                 m_lastMuted = muted;
                                 m_lastVolPct = vPct;
@@ -2639,15 +3338,21 @@ private:
                                 TriggerHud(HudKind::Volume, buf, vPct, 1650);
                             }
                         }
+                    } else {
+                        epVol = nullptr;
+                        m_lastVolPct = -1;
                     }
                 }
 
-                // 播放态每 1600ms 同步 SMTC 校准 + 75ms 纯本地时钟歌词快刷（0 次跨进程 NPSMSvc RPC，彻底杜绝 QQ音乐/NPSMSvc CPU 飙升！）；
-                // 空闲静默态降频至 3200ms 且跳过歌词快刷！
-                const uint64_t mediaPollInterval = playingNow ? 1600ULL : 3200ULL;
-                if (nowMs - lastMediaPollMs >= mediaPollInterval) {
+                // 当 MacDock 主进程通过命名管道持续推送媒体快照时，仅在曲目切换需要刷新封面或主进程断连时才回退本进程 SMTC 查询，消灭双倍轮询！
+                const bool hostMediaFresh =
+                    m_pipeWriter.Connected() &&
+                    (nowMs - m_lastHostMediaMs.load(std::memory_order_acquire) < 6000ULL);
+                const bool forcePollNow = m_forceMediaPoll.exchange(false, std::memory_order_acq_rel);
+                const uint64_t mediaPollInterval = hostMediaFresh ? 12000ULL : (playingNow ? 1600ULL : 3200ULL);
+                if (forcePollNow || (nowMs - lastMediaPollMs >= mediaPollInterval)) {
                     lastMediaPollMs = nowMs;
-                    PollMediaSession(gsmtcMgr, workerWic.get());
+                    PollMediaSession(gsmtcMgr, workerWic.get(), forcePollNow);
                 } else if (playingNow && (nowMs - lastLyricFastMs >= 75ULL)) {
                     lastLyricFastMs = nowMs;
                     FastTickLyricTimeline();
@@ -2678,7 +3383,7 @@ private:
                     PollSystemMetricsAiAndWeChat();
                 }
 
-                const DWORD waitMs = (playingNow || hasMasterSound) ? 45u : 180u;
+                const DWORD waitMs = (playingNow || (hasMasterSound && anyMeterValid)) ? 45u : 180u;
                 if (m_stopEvent) {
                     if (WaitForSingleObject(m_stopEvent, waitMs) == WAIT_OBJECT_0) break;
                 } else {
@@ -2686,6 +3391,7 @@ private:
                 }
             }
         });
+#endif
     }
 
     // 纯本地单调时钟推进歌词时间轴（0 次跨进程 SMTC / NPSMSvc RPC，彻底解决播放 QQ 音乐时服务主机高 CPU！）
@@ -2693,19 +3399,26 @@ private:
         bool wokeUi = false;
         {
             std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-            if (!m_lyricBridge->media.hasSession || !m_lyricBridge->media.playing || m_lyricBridge->lyricLines.empty()) {
+            if (!m_lyricBridge->media.hasSession || !m_lyricBridge->media.playing) {
                 return;
+            }
+            if (m_lyricBridge->media.durationSec <= 1.0 && m_lyricBridge->fallbackLyricsDurationSec > 1.0) {
+                m_lyricBridge->media.durationSec = m_lyricBridge->fallbackLyricsDurationSec;
             }
             m_lyricBridge->media.positionSec = m_lyricBridge->islandTimeline.InterpolateNow(
                 m_lyricBridge->media.playing, m_lyricBridge->media.durationSec, std::chrono::steady_clock::now());
-            std::wstring curL, nextL;
-            // 提前 90ms 预判补偿渲染管线延迟，消除歌词慢半拍感
-            universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, m_lyricBridge->media.positionSec + 0.09,
-                                                curL, nextL);
-            if (!curL.empty() && curL != m_lyricBridge->lastFastRenderedLyric) {
-                m_lyricBridge->lastFastRenderedLyric = curL;
-                m_lyricBridge->mediaUpdated.store(true);
-                wokeUi = true;
+            if (!m_lyricBridge->hostLyricsVisible && !m_lyricBridge->lyricLines.empty()) {
+                std::wstring curL, nextL;
+                // 提前 90ms 预判补偿渲染管线延迟，并写回 media.inlineLyric / nextLyric，彻底根治歌词滞后于实际播放进度！
+                universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, m_lyricBridge->media.positionSec + 0.09,
+                                                    curL, nextL);
+                m_lyricBridge->media.inlineLyric = curL;
+                m_lyricBridge->media.nextLyric = nextL;
+                if (!curL.empty() && curL != m_lyricBridge->lastFastRenderedLyric) {
+                    m_lyricBridge->lastFastRenderedLyric = curL;
+                    m_lyricBridge->mediaUpdated.store(true);
+                    wokeUi = true;
+                }
             }
         }
         if (wokeUi) {
@@ -2870,22 +3583,29 @@ private:
         }
     }
 
-    void PollMediaSession(const GlobalSystemMediaTransportControlsSessionManager& mgr, IWICImagingFactory* workerWic) {
+    void PollMediaSession(const GlobalSystemMediaTransportControlsSessionManager& mgr, IWICImagingFactory* workerWic,
+                          bool forceCoverRefresh = false) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        (void)fixture_boundary::BlockExternal();
+        return;
+#else
+        if (m_workerStop.load()) return;
+        uint64_t observedSequence{},observedRevision{};
+        uint32_t observedArt{};
+        {
+            std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+            if (m_lyricBridge->stop.load()) return;
+            observedSequence=m_lyricBridge->hostSequence;
+            observedRevision=m_lyricBridge->trackRevision;
+            observedArt=m_lastHostArtRev.load(std::memory_order_acquire);
+        }
         MediaSnapshot next;
         double smtcRawPos = 0.0;
         double smtcExtrapPos = 0.0;
-        bool smtcReportedState = false;
         const uint64_t nowMs = GetTickCount64();
         const bool musicAudioLive = (m_audioPeak.load() > 0.008f) || (nowMs < m_musicAudioHoldUntilMs.load());
 
-        static std::wstring s_cachedPropsAppId;
-        static std::wstring s_cachedPropsTitle;
-        static std::wstring s_cachedPropsArtist;
-        static uint64_t s_lastPropsQueryMs = 0;
-        static double s_lastTlDuration = 0.0;
-        static double s_lastTlRawPos = 0.0;
-        static bool s_lastSmtcPlaying = false;
-
+        auto& cache=m_lyricBridge->poll;
         if (mgr) {
             try {
                 auto sess = universal_lyrics::SelectBestMediaSession(mgr);
@@ -2897,7 +3617,6 @@ private:
                     if (pb) {
                         next.playing =
                             (pb.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-                        smtcReportedState = true;
                     }
                     auto tl = sess.GetTimelineProperties();
                     if (tl) {
@@ -2906,122 +3625,110 @@ private:
                         next.positionSec = smtcExtrapPos;
                     }
 
-                    const bool sessionChanged = (appId != s_cachedPropsAppId);
+                    const bool sessionChanged = (appId != cache.appId);
                     const bool tlTrackJump =
-                        (std::fabs(next.durationSec - s_lastTlDuration) > 1.5) ||
-                        (next.durationSec > 5.0 && smtcRawPos + 2.5 < s_lastTlRawPos);
-                    const bool playChanged = (next.playing != s_lastSmtcPlaying);
-                    const bool propsEvent = sessionChanged || tlTrackJump || playChanged || s_cachedPropsTitle.empty();
-                    const bool needPropsQuery = universal_lyrics::ShouldQuerySmtcMediaProperties(
-                        sessionChanged, !s_cachedPropsTitle.empty(), propsEvent, nowMs, s_lastPropsQueryMs);
-                    s_lastTlDuration = next.durationSec;
-                    s_lastTlRawPos = smtcRawPos;
-                    s_lastSmtcPlaying = next.playing;
+                        (std::fabs(next.durationSec - cache.lastDuration) > 1.5) ||
+                        (next.durationSec > 5.0 && smtcRawPos + 2.5 < cache.lastRawPosition);
+                    const bool playChanged = (next.playing != cache.lastPlaying);
+                    const bool propsEvent = sessionChanged || tlTrackJump || playChanged || cache.title.empty();
+                    const bool forceFreshCover =
+                        forceCoverRefresh && (cache.lastQuery == 0 || nowMs - cache.lastQuery >= 200ULL);
+                    const bool needPropsQuery =
+                        forceFreshCover ||
+                        universal_lyrics::ShouldQuerySmtcMediaProperties(
+                            sessionChanged, !cache.title.empty(), propsEvent, nowMs, cache.lastQuery, 260ULL);
+                    cache.lastDuration = next.durationSec;
+                    cache.lastRawPosition = smtcRawPos;
+                    cache.lastPlaying = next.playing;
 
                     if (needPropsQuery) {
-                        s_lastPropsQueryMs = nowMs;
-                        auto props = sess.TryGetMediaPropertiesAsync().get();
+                        cache.lastQuery = nowMs;
+                        auto props = media_stop::Await(*m_mediaStop,[&] { return sess.TryGetMediaPropertiesAsync(); });
                         if (props) {
                             next.title = universal_lyrics::TrimCopy(std::wstring(props.Title()));
                             next.artist = universal_lyrics::TrimCopy(std::wstring(props.Artist()));
                             universal_lyrics::NormalizeMediaMetadataForApp(next.sourceApp, next.title, next.artist);
-                            s_cachedPropsAppId = appId;
-                            s_cachedPropsTitle = next.title;
-                            s_cachedPropsArtist = next.artist;
+                            cache.appId = appId;
+                            cache.title = next.title;
+                            cache.artist = next.artist;
                             if (next.title.empty() && next.artist.empty()) {
                                 next.hasSession = false;
-                                smtcReportedState = false;
-                            } else {
-                                const uint64_t h = std::hash<std::wstring>{}(next.title + L"|" + next.artist);
-                                next.coverHash = h;
-
-                                bool reuseCover = false;
-                                {
-                                    std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-                                    if (h != 0 && h == m_lyricBridge->media.coverHash &&
-                                        !m_lyricBridge->media.coverBgra.empty()) {
-                                        next.coverBgra = m_lyricBridge->media.coverBgra;
-                                        next.coverW = m_lyricBridge->media.coverW;
-                                        next.coverH = m_lyricBridge->media.coverH;
-                                        next.dominantR = m_lyricBridge->media.dominantR;
-                                        next.dominantG = m_lyricBridge->media.dominantG;
-                                        next.dominantB = m_lyricBridge->media.dominantB;
-                                        reuseCover = true;
-                                    }
-                                }
-                                if (!reuseCover && workerWic) {
+                            } else if (workerWic) {
+                                // Hash every byte of a bounded, complete read. A short read or
+                                // a failed decode cannot evict a valid image of the same track.
+                                const auto loadCover = [&] {
                                     auto thumbRef = props.Thumbnail();
-                                    if (thumbRef) {
-                                        auto stream = thumbRef.OpenReadAsync().get();
-                                        if (stream && stream.Size() > 0 && stream.Size() < 4 * 1024 * 1024) {
-                                            const uint32_t sz = static_cast<uint32_t>(stream.Size());
-                                            winrt::Windows::Storage::Streams::Buffer buf(sz);
-                                            auto readBuf = stream
-                                                               .ReadAsync(buf, sz,
-                                                                          winrt::Windows::Storage::Streams::InputStreamOptions::None)
-                                                               .get();
-                                            DecodeCoverAndExtractColor(workerWic, readBuf.data(), readBuf.Length(), next);
-                                        }
+                                    if (!thumbRef) return;
+                                    auto stream = media_stop::Await(*m_mediaStop, [&] { return thumbRef.OpenReadAsync(); });
+                                    if (!stream) return;
+                                    const auto length = stream.Size();
+                                    if (!length || length >= 4 * 1024 * 1024) return;
+                                    const auto sz = static_cast<uint32_t>(length);
+                                    winrt::Windows::Storage::Streams::Buffer buf(sz);
+                                    auto bytes = media_stop::Await(*m_mediaStop, [&] {
+                                        return stream.ReadAsync(buf,sz,winrt::Windows::Storage::Streams::InputStreamOptions::None);
+                                    });
+                                    if (!bytes || bytes.Length()!=sz || !bytes.data() || m_workerStop.load()) return;
+                                    const auto* raw=bytes.data();
+                                    uint64_t hash=(14695981039346656037ULL ^ sz)*1099511628211ULL;
+                                    for (uint32_t i=0;i<sz;++i) hash=(hash ^ raw[i])*1099511628211ULL;
+                                    if (!hash) hash=1;
+                                    {
+                                        std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+                                        if (m_lyricBridge->Matches(next.hasSession,next.title,next.artist,next.sourceApp) &&
+                                            hash==m_lyricBridge->media.coverHash &&
+                                            !m_lyricBridge->media.coverBgra.empty()) return;
                                     }
-                                }
+                                    DecodeCoverAndExtractColor(workerWic,raw,sz,next);
+                                    if (!next.coverBgra.empty()) next.coverHash=hash;
+                                };
+                                loadCover();
                             }
                         }
                     } else {
                         // 节流复用已缓存曲目与专辑封面，避免高频跨进程呼叫 NPSMSvc TryGetMediaPropertiesAsync！
-                        next.title = s_cachedPropsTitle;
-                        next.artist = s_cachedPropsArtist;
+                        next.title = cache.title;
+                        next.artist = cache.artist;
                         if (next.title.empty() && next.artist.empty()) {
                             next.hasSession = false;
-                            smtcReportedState = false;
-                        } else {
-                            const uint64_t h = std::hash<std::wstring>{}(next.title + L"|" + next.artist);
-                            next.coverHash = h;
-                            std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-                            if (h != 0 && h == m_lyricBridge->media.coverHash &&
-                                !m_lyricBridge->media.coverBgra.empty()) {
-                                next.coverBgra = m_lyricBridge->media.coverBgra;
-                                next.coverW = m_lyricBridge->media.coverW;
-                                next.coverH = m_lyricBridge->media.coverH;
-                                next.dominantR = m_lyricBridge->media.dominantR;
-                                next.dominantG = m_lyricBridge->media.dominantG;
-                                next.dominantB = m_lyricBridge->media.dominantB;
-                            }
                         }
                     }
                 } else {
-                    s_cachedPropsAppId.clear();
-                    s_cachedPropsTitle.clear();
-                    s_cachedPropsArtist.clear();
-                    s_lastTlDuration = 0.0;
-                    s_lastTlRawPos = 0.0;
-                    s_lastSmtcPlaying = false;
+                    cache.appId.clear();
+                    cache.title.clear();
+                    cache.artist.clear();
+                    cache.lastDuration = 0.0;
+                    cache.lastRawPosition = 0.0;
+                    cache.lastPlaying = false;
                 }
             } catch (...) {
                 // 若微信视频等抢占导致 SMTC TryGetMediaPropertiesAsync 异常，必须重置 smtcReportedState 允许窗口标题+音乐音频回退接管
                 if (next.title.empty()) {
                     next.hasSession = false;
-                    smtcReportedState = false;
                 }
             }
         }
 
+        if (m_workerStop.load()) return;
         bool hasSyncedLyricsNow = false;
         std::wstring prevInlineLyric;
         {
             std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-            hasSyncedLyricsNow = !m_lyricBridge->lyricLines.empty();
-            prevInlineLyric = m_lyricBridge->media.inlineLyric;
+            if (m_lyricBridge->Matches(next.hasSession,next.title,next.artist,next.sourceApp)) {
+                hasSyncedLyricsNow=!m_lyricBridge->lyricLines.empty();
+                prevInlineLyric=m_lyricBridge->media.inlineLyric;
+            }
         }
-        static uint64_t s_lastIslandWinScanMs = 0;
-        static universal_lyrics::WindowTrackFallback s_cachedWinFallback{};
         if (universal_lyrics::ShouldRunPlayerWindowFallbackScan(
                 next.hasSession && !next.title.empty(), next.playing, hasSyncedLyricsNow, nowMs,
-                s_lastIslandWinScanMs)) {
-            s_lastIslandWinScanMs = nowMs;
-            s_cachedWinFallback = universal_lyrics::ScanRunningMusicPlayerWindows();
+                cache.lastScan)) {
+            cache.lastScan = nowMs;
+            cache.window = universal_lyrics::ScanRunningMusicPlayerWindows();
         }
-        const auto& winFallback = s_cachedWinFallback;
-        if (!winFallback.desktopLyricLine.empty() && (next.playing || musicAudioLive)) {
+        const auto& winFallback = cache.window;
+        const bool sameFallback=!next.hasSession || (next.sourceApp==winFallback.sourceApp &&
+            (winFallback.title.empty() || next.title==winFallback.title));
+        if (sameFallback && !winFallback.desktopLyricLine.empty() && (next.playing || musicAudioLive)) {
             next.inlineLyric = winFallback.desktopLyricLine;
             next.hasSession = true;
         } else if (!hasSyncedLyricsNow && !prevInlineLyric.empty() && next.playing) {
@@ -3038,75 +3745,121 @@ private:
             next.artist = winFallback.artist.empty() ? winFallback.sourceApp : winFallback.artist;
             next.sourceApp = winFallback.sourceApp;
             universal_lyrics::NormalizeMediaMetadataForApp(next.sourceApp, next.title, next.artist);
-            next.coverHash = std::hash<std::wstring>{}(next.title + L"|" + next.artist);
+            next.coverBgra.clear();
+            next.coverHash=0;
+            next.coverW=next.coverH=0;
+            next.inlineLyric=winFallback.desktopLyricLine;
+            smtcRawPos=smtcExtrapPos=0.0;
+            next.durationSec=0.0;
             next.playing = musicAudioLive;
         }
 
         // 严禁在 SMTC 明确上报 Paused 时再用音频峰值覆盖 next.playing = true，彻底消灭 420ms 震荡弹跳！
 
-        const std::wstring trackKey = next.title.empty() ? L"" : (next.title + L"|" + next.artist);
-        bool shouldFetchLyrics = false;
-        std::wstring fetchTitle, fetchArtist, fetchSource;
-        double fetchDuration = 0.0;
+        if (m_workerStop.load()) return;
+        const auto trackKey=SharedLyricBridge::TrackKey(next.hasSession,next.title,next.artist,next.sourceApp);
+        bool shouldFetchLyrics=false;
+        std::wstring fetchTitle,fetchArtist,fetchSource;
+        double fetchDuration=0.0;
+        uint64_t fetchRevision{};
+        auto bridge=m_lyricBridge;
         {
-            std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-            const bool stateChanged =
-                (trackKey != m_lyricBridge->lyricTrackKey) || (next.playing != m_lyricBridge->media.playing) ||
-                (next.inlineLyric != m_lyricBridge->media.inlineLyric) ||
-                (next.hasSession != m_lyricBridge->media.hasSession);
-
-            if (trackKey != m_lyricBridge->lyricTrackKey) {
-                m_lyricBridge->lyricLines.clear();
-                m_lyricBridge->lyricTrackKey = trackKey;
-                m_lyricBridge->lastFastRenderedLyric.clear();
-            }
-            if (next.coverHash != m_lyricBridge->media.coverHash ||
-                next.coverBgra.empty() != m_lyricBridge->media.coverBgra.empty()) {
-                m_lyricBridge->coverBitmapDirty = true;
-            }
-            next.positionSec = m_lyricBridge->islandTimeline.Update(trackKey, next.playing, smtcRawPos, smtcExtrapPos,
-                                                                    next.durationSec, std::chrono::steady_clock::now());
-            m_mediaPlaying.store(next.hasSession && next.playing);
-            m_lyricBridge->media = std::move(next);
-            if (stateChanged) {
-                m_lyricBridge->mediaUpdated.store(true);
-            }
-
-            if (!m_lyricBridge->media.title.empty() && m_lyricBridge->fetchedLyricTrackKey != trackKey) {
-                bool exp = false;
-                if (m_lyricBridge->fetchingLyrics.compare_exchange_strong(exp, true)) {
-                    shouldFetchLyrics = true;
-                    fetchTitle = m_lyricBridge->media.title;
-                    fetchArtist = m_lyricBridge->media.artist;
-                    fetchSource = m_lyricBridge->media.sourceApp;
-                    fetchDuration = m_lyricBridge->media.durationSec;
+            std::lock_guard<std::mutex> lk(bridge->mutex);
+            if (bridge->stop.load() || m_workerStop.load() || bridge->trackRevision!=observedRevision) return;
+            const auto lastHost=m_lastHostMediaMs.load(std::memory_order_acquire);
+            const auto now=GetTickCount64();
+            const bool hostCurrent = observedSequence!=bridge->hostSequence ||
+                (m_pipeWriter.Connected() && lastHost && now>=lastHost && now-lastHost<6000);
+            const bool same=bridge->Matches(next.hasSession,next.title,next.artist,next.sourceApp);
+            auto& current=bridge->media;
+            const bool validArt=!next.coverBgra.empty() && next.coverHash && next.coverW>0 && next.coverH>0;
+            if (hostCurrent) {
+                // A local query is allowed to supply missing pixels, never to
+                // rewind the host's timeline, track, playback state or lyrics.
+                if (!same || observedArt!=m_lastHostArtRev.load(std::memory_order_acquire)) return;
+                if (validArt && (next.coverHash!=current.coverHash || current.coverBgra.empty())) {
+                    SharedLyricBridge::TransferCover(current,next);
+                    bridge->coverBitmapDirty=true;
+                    bridge->mediaUpdated.store(true);
                 }
+            } else {
+                if (!same) bridge->ResetTrack(trackKey);
+                bridge->hostLyricsVisible=false;
+                if (next.durationSec<=1.0 && bridge->fallbackLyricsDurationSec>1.0)
+                    next.durationSec=bridge->fallbackLyricsDurationSec;
+                const bool changedCover=validArt && (next.coverHash!=current.coverHash || current.coverBgra.empty());
+                if (changedCover) bridge->coverBitmapDirty=true;
+                next.positionSec=bridge->islandTimeline.Update(trackKey,next.playing,smtcRawPos,smtcExtrapPos,
+                                                              next.durationSec,std::chrono::steady_clock::now());
+                if (!bridge->lyricLines.empty())
+                    universal_lyrics::PickSyncedLyricAt(bridge->lyricLines,next.positionSec+0.09,
+                                                        next.inlineLyric,next.nextLyric);
+                const bool changed = !same || changedCover || next.playing!=current.playing ||
+                    next.inlineLyric!=current.inlineLyric || next.nextLyric!=current.nextLyric ||
+                    next.durationSec!=current.durationSec || (!next.playing && next.positionSec!=current.positionSec);
+                if (!validArt && same) SharedLyricBridge::TransferCover(next,current);
+                m_mediaPlaying.store(next.hasSession && next.playing);
+                current=std::move(next);
+                if (changed) bridge->mediaUpdated.store(true);
+            }
+            if (current.hasSession && !current.title.empty() && !bridge->hostLyricsVisible &&
+                bridge->fetchedLyricTrackKey!=trackKey && !bridge->fetchingLyrics.load()) {
+                fetchTitle=current.title;
+                fetchArtist=current.artist;
+                fetchSource=current.sourceApp;
+                fetchDuration=current.durationSec;
+                fetchRevision=bridge->trackRevision;
+                shouldFetchLyrics=!bridge->fetchingLyrics.exchange(true);
             }
         }
 
         if (shouldFetchLyrics) {
-            // BUG-P0-07: detached 歌词下载线程严禁捕获裸 this，仅按值持有 shared_ptr<SharedLyricBridge>
-            auto bridge = m_lyricBridge;
-            std::thread([bridge, trackKey, fetchTitle, fetchArtist, fetchSource, fetchDuration]() {
-                try {
-                    auto parsed = universal_lyrics::FetchSyncedLyricsUniversal(fetchTitle, fetchArtist, fetchSource,
-                                                                               fetchDuration);
-                    if (!bridge->stop.load()) {
-                        std::lock_guard<std::mutex> lk(bridge->mutex);
-                        bridge->fetchedLyricTrackKey = trackKey;
-                        if (bridge->lyricTrackKey == trackKey) {
-                            bridge->lyricLines = std::move(parsed);
-                            bridge->mediaUpdated.store(true);
-                            if (HWND hw = bridge->hwnd.load(); hw && !bridge->stop.load()) {
-                                PostMessageW(hw, kMsgLyricUpdated, 0, 0);
-                            }
+            // A detached request owns only the bridge. Failed dispatch and
+            // exceptions must release the ticket, not poison future retries.
+            try {
+                std::thread([bridge,trackKey,fetchRevision,fetchTitle,fetchArtist,fetchSource,fetchDuration]() {
+                    struct Ticket {
+                        SharedLyricBridge& state;
+                        ~Ticket() { state.fetchingLyrics.store(false); }
+                    } ticket{*bridge};
+                    const auto valid=[&] {
+                        return !bridge->stop.load() && !bridge->hostLyricsVisible &&
+                               bridge->trackRevision==fetchRevision && bridge->lyricTrackKey==trackKey;
+                    };
+                    try {
+                        {
+                            std::lock_guard<std::mutex> lk(bridge->mutex);
+                            if (!valid()) return;
                         }
+                        double duration=0.0;
+                        auto lines=universal_lyrics::FetchSyncedLyricsUniversal(fetchTitle,fetchArtist,fetchSource,
+                                                                               fetchDuration,&duration);
+                        std::lock_guard<std::mutex> lk(bridge->mutex);
+                        if (!valid()) return;
+                        bridge->lyricLines=std::move(lines);
+                        if (duration>1.0) {
+                            bridge->fallbackLyricsDurationSec=duration;
+                            if (bridge->media.durationSec<=1.0) bridge->media.durationSec=duration;
+                        }
+                        if (!bridge->lyricLines.empty()) {
+                            const double pos=bridge->islandTimeline.InterpolateNow(
+                                bridge->media.playing,bridge->media.durationSec,std::chrono::steady_clock::now());
+                            universal_lyrics::PickSyncedLyricAt(bridge->lyricLines,pos+0.09,
+                                                                bridge->media.inlineLyric,bridge->media.nextLyric);
+                        }
+                        bridge->fetchedLyricTrackKey=trackKey;
+                        bridge->mediaUpdated.store(true);
+                        if (HWND hw=bridge->hwnd.load(); hw && !bridge->stop.load())
+                            PostMessageW(hw,kMsgLyricUpdated,0,0);
+                    } catch (...) {
+                        // No result committed: the next eligible poll may retry.
                     }
-                } catch (...) {
-                }
+                }).detach();
+            } catch (...) {
                 bridge->fetchingLyrics.store(false);
-            }).detach();
+            }
         }
+#endif
     }
 
     // 解码专辑封面并自动提取高饱和主色调（岛仔 Fly-Star 同款专辑流光氛围色算法）
@@ -3254,7 +4007,7 @@ private:
                     else if (_wcsicmp(fn, L"codex.exe") == 0) appendAi(L"CodeX");
                     else if (_wcsicmp(fn, L"WorkBuddy.exe") == 0) appendAi(L"WorkBuddy");
                     else if (_wcsicmp(fn, L"ChatGPT.exe") == 0) appendAi(L"ChatGPT");
-                    else if (_wcsicmp(fn, L"Doubao.exe") == 0) appendAi(L"豆包");
+                    else if (_wcsicmp(fn, L"Doubao.exe") == 0 || _wcsicmp(fn, L"DoubaoWork.exe") == 0) appendAi(L"豆包");
                     else if (_wcsicmp(fn, L"DeepSeek.exe") == 0) appendAi(L"DeepSeek");
                     else if (_wcsicmp(fn, L"Kimi.exe") == 0) appendAi(L"Kimi");
                     else if (_wcsicmp(fn, L"Yuanbao.exe") == 0) appendAi(L"腾讯元宝");
@@ -3291,7 +4044,8 @@ private:
             [](HWND hwnd, LPARAM lp) -> BOOL {
                 if (!IsWindowVisible(hwnd)) return TRUE;
                 wchar_t title[256]{};
-                if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) <= 0) return TRUE;
+                // Item 3 修复：改用内核直读 InternalGetWindowText，绝不向已最小化/挂起窗口（如 QQNT）跨进程发送同步 WM_GETTEXT！
+                if (InternalGetWindowText(hwnd, title, ARRAYSIZE(title)) <= 0) return TRUE;
                 const std::wstring low = universal_lyrics::ToLowerCopy(title);
                 const wchar_t* hit = nullptr;
                 if (low.find(L"antigravity") != std::wstring::npos) hit = L"Antigravity";
@@ -3359,14 +4113,16 @@ private:
         IncomingAppToast newToast{};
         if (PollNewMessagingWpnToast(m_lastWeChatArrivalFt, newToast)) {
             const uint64_t now = GetTickCount64();
-            if (now - m_lastAlertTriggerMs.load() > 900) {
+            // Item 11A 核心修复：真实 WPN Toast 正文享有更高优先级，允许直接覆写音频脉冲/占位提醒，不受 900ms 冷却吞噬！
+            const bool hasRealDetail = !newToast.body.empty() || (!newToast.title.empty() && newToast.title != newToast.appName);
+            if (hasRealDetail || (now - m_lastAlertTriggerMs.load() > 900)) {
                 m_lastAlertTriggerMs.store(now);
                 const std::wstring prefix = (newToast.appKey == L"mail") ? L"✉️ " : L"💬 ";
                 std::wstring msg = prefix + newToast.appName;
                 if (!newToast.title.empty() && newToast.title != newToast.appName) msg += L" · " + newToast.title;
                 if (!newToast.body.empty()) msg += L": " + newToast.body;
                 TriggerIncomingAppAlert(newToast.appKey, newToast.appName,
-                                        (newToast.appKey == L"wechat") ? wechatExePath : L"", msg, nullptr);
+                                        (newToast.appKey == L"wechat") ? wechatExePath : L"", msg, nullptr, hasRealDetail);
                 return;
             }
         }
@@ -3379,35 +4135,16 @@ private:
         }
 
         HWND fgWnd = GetForegroundWindow();
-        DWORD fgPid = 0;
-        std::wstring fgExeBase;
-        if (fgWnd) {
-            GetWindowThreadProcessId(fgWnd, &fgPid);
-            if (fgPid > 4) {
-                if (HANDLE hfg = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fgPid)) {
-                    wchar_t fbuf[MAX_PATH * 2]{};
-                    DWORD flen = ARRAYSIZE(fbuf);
-                    if (QueryFullProcessImageNameW(hfg, 0, fbuf, &flen) && flen > 0) {
-                        const wchar_t* fn = wcsrchr(fbuf, L'\\');
-                        fgExeBase = universal_lyrics::ToLowerCopy(fn ? (fn + 1) : fbuf);
-                    }
-                    CloseHandle(hfg);
-                }
-            }
-        }
-        // 当微信视频号 / 小程序独立窗口 (WeChatAppEx.exe) 在前台播放视频时，禁止将微信视频音频误报为新消息 HUD 盖掉音乐胶囊！
-        const bool wechatVideoFg = (fgExeBase == L"wechatappex.exe" || fgExeBase == L"weixin.exe" ||
-                                    fgExeBase == L"wechat.exe");
-        const bool fgIsWeChat = wechatVideoFg || (wechatPids.count(fgPid) > 0);
 
         struct WeChatScanCtx {
             const std::unordered_set<DWORD>* pids = nullptr;
             HWND fgWnd = nullptr;
             bool hasToastWnd = false;
+            HWND toastHwnd = nullptr;
             uint64_t qtHoverSig = 0;
             std::vector<std::tuple<HWND, std::wstring, int>> unreadWindows;
             std::unordered_set<uintptr_t> aliveHwnds;
-        } scanCtx{&wechatPids, fgWnd, false, 0, {}, {}};
+        } scanCtx{&wechatPids, fgWnd, false, nullptr, 0, {}, {}};
 
         EnumWindows(
             [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -3421,13 +4158,14 @@ private:
                     (wcscmp(cls, L"ToastWnd") == 0 || wcscmp(cls, L"WeChatNotifyWndForPC") == 0)) {
                     if (sc->pids->empty() || sc->pids->count(pid) > 0) {
                         sc->hasToastWnd = true;
+                        sc->toastHwnd = hwnd;
                     }
                     return TRUE;
                 }
                 if (sc->pids->count(pid) == 0) return TRUE;
 
                 wchar_t ttl[256]{};
-                GetWindowTextW(hwnd, ttl, ARRAYSIZE(ttl));
+                InternalGetWindowText(hwnd, ttl, ARRAYSIZE(ttl));
                 // 严格遵循微信自身提醒策略：不再采集隐藏的 mmui::UnreadMessageHoverWindow 尺寸指纹（消息免打扰会话同样会修改该隐藏窗），
                 // 仅通过微信真实提醒信号（可见 ToastWnd/WeChatNotifyWndForPC、提示音脉冲、窗口标题 (N) 未读增长及主进程托盘真闪烁 IPC）触发！
                 if (!IsWindowVisible(hwnd)) return TRUE;
@@ -3457,8 +4195,14 @@ private:
         if (scanCtx.hasToastWnd && !userInteractingTrayMenu &&
             (nowMs - m_lastAlertTriggerMs.load() > 2200)) {
             m_lastAlertTriggerMs.store(nowMs);
-            TriggerIncomingAppAlert(L"wechat", L"微信", wechatExePath,
-                                    L"💬 微信收到新消息 · 点击立即进入", nullptr);
+            std::wstring toastMsg = L"💬 微信收到新消息 · 点击立即进入";
+            std::wstring uTitle, uBody;
+            if (scanCtx.toastHwnd && message_preview::ReadVisibleCard(scanCtx.toastHwnd, uTitle, uBody) && !uBody.empty()) {
+                toastMsg = L"💬 微信";
+                if (!uTitle.empty()) toastMsg += L" · " + uTitle;
+                toastMsg += L": " + uBody;
+            }
+            TriggerIncomingAppAlert(L"wechat", L"微信", wechatExePath, toastMsg, nullptr, !uBody.empty());
             return;
         }
 
@@ -3500,11 +4244,11 @@ private:
     bool ShouldShowSplitDroplet(uint64_t nowMs) const {
         if (IsMsgDropletAlertActive(nowMs)) return true;
         // 移除常驻右侧 AI 机器人圆形小图标，保持主灵动岛简洁且始终严格居中
-        return m_pomoRunning || !m_shelvedFiles.empty();
+        return m_focus.running || !m_shelvedFiles.empty();
     }
 
     float QueryFinderBarHeightDip() const {
-        HWND hFinder = FindWindowW(L"MacDockMenuBar", nullptr);
+        HWND hFinder = HostWindow(L"MacDockMenuBar");
         RECT rc{};
         if (hFinder && IsWindowVisible(hFinder) && GetWindowRect(hFinder, &rc) &&
             rc.bottom > rc.top && rc.top <= m_monTop + 8 &&
@@ -3514,6 +4258,9 @@ private:
         }
         return 28.0f;
     }
+
+    static constexpr float kPanelWidthDip = 428.0f;
+    static constexpr float kPanelHeightDip = 176.0f;
 
     void UpdateTargetDimensions() {
         const uint64_t now = GetTickCount64();
@@ -3543,13 +4290,14 @@ private:
         if (msgHudActive && !m_expanded) {
             // 需求 9：贴顶刘海态收紧消息 HUD 宽度至 304 DIP（为刘海圆耳与右侧常驻圆形水滴预留充裕屏幕内空间，绝不溢出画布！）
             const bool isTopNotch = (m_notchStyle && !m_anchorDockTop);
-            m_widthSpr.target = isTopNotch ? 304.0f : 326.0f;
-            m_heightSpr.target = isTopNotch ? std::max(30.0f, QueryFinderBarHeightDip() + 4.0f) : 36.0f;
+            m_widthSpr.target = m_pointerInside ? 366.0f : (isTopNotch ? 304.0f : 326.0f);
+            m_heightSpr.target = m_pointerInside ? 64.0f :
+                (isTopNotch ? std::max(30.0f, QueryFinderBarHeightDip() + 4.0f) : 36.0f);
             m_expandSpr.target = 0.0f;
             m_dropletSpr.target = msgDropletActive ? 1.0f : 0.0f;
         } else if (m_expanded || m_hoverConfirmed) {
-            m_widthSpr.target = 428.0f;
-            m_heightSpr.target = 176.0f;
+            m_widthSpr.target = kPanelWidthDip;
+            m_heightSpr.target = kPanelHeightDip;
             m_expandSpr.target = 1.0f;
             m_dropletSpr.target = 0.0f;
         } else if (hudActive) {
@@ -3560,10 +4308,10 @@ private:
         } else {
             const CompactMode cm = GetCompactMode();
             const float notchH = (m_notchStyle && !m_anchorDockTop) ? QueryFinderBarHeightDip() : 34.0f;
-            float targetW = (musicActive || m_pomoRunning || !m_autoCollapse) ? 238.0f : 184.0f;
-            if (cm == CompactMode::AiStatus && !musicActive && !m_pomoRunning) {
+            float targetW = (musicActive || m_focus.running || !m_autoCollapse) ? 238.0f : 184.0f;
+            if (cm == CompactMode::AiStatus && !musicActive && !m_focus.running) {
                 targetW = 212.0f;
-            } else if (cm == CompactMode::SysMetrics && !musicActive && !m_pomoRunning) {
+            } else if (cm == CompactMode::SysMetrics && !musicActive && !m_focus.running) {
                 targetW = 236.0f;
             }
             m_widthSpr.target = targetW;
@@ -3581,7 +4329,8 @@ private:
             return it->second.get();
         }
 
-        std::wstring resolvedExe = exeHint;
+        std::wstring resolvedExe = notification_activation::IsExecutable(exeHint) ? exeHint : L"";
+        if (resolvedExe.empty() && !notification_activation::IsMessenger(appKey)) return nullptr;
         if (resolvedExe.empty() || GetFileAttributesW(resolvedExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if (snap != INVALID_HANDLE_VALUE) {
@@ -3659,7 +4408,11 @@ private:
         m_dibW = std::max(64, targetW);
         m_dibH = std::max(64, targetH);
 
-        HDC screenDc = GetDC(nullptr);
+        HDC screenDc = nullptr;
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (!m_probe)
+#endif
+            screenDc = GetDC(nullptr);
         m_memDc = CreateCompatibleDC(screenDc);
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -3669,30 +4422,46 @@ private:
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         m_dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&m_dibPixels), nullptr, 0);
-        ReleaseDC(nullptr, screenDc);
+        if (screenDc) ReleaseDC(nullptr, screenDc);
 
-        if (m_memDc && m_dib) {
-            m_oldBmp = SelectObject(m_memDc, m_dib);
-            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f * m_dpiScale, 96.0f * m_dpiScale);
-            if (SUCCEEDED(m_d2dFactory->CreateDCRenderTarget(&props, m_dcTarget.put())) && m_dcTarget) {
-                const RECT bindRc{0, 0, m_dibW, m_dibH};
-                m_dcTarget->BindDC(m_memDc, &bindRc);
-            }
-            m_coverGpuBmp = nullptr;
-            m_dropletIconCache.clear();
-            {
-                std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
-                m_lyricBridge->coverBitmapDirty = true;
-            }
+        // A half-bound target is not a canvas. On any failure return to the
+        // empty state; a subsequent frame at the same DPI must retry.
+        if (!m_memDc || !m_dib || !m_dibPixels || !m_d2dFactory) {
+            ReleaseDib();
+            return;
         }
+        m_oldBmp = SelectObject(m_memDc, m_dib);
+        if (!m_oldBmp || m_oldBmp == HGDI_ERROR) {
+            m_oldBmp = nullptr;
+            ReleaseDib();
+            return;
+        }
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f * m_dpiScale, 96.0f * m_dpiScale);
+        if (FAILED(m_d2dFactory->CreateDCRenderTarget(&props, m_dcTarget.put())) || !m_dcTarget) {
+            ReleaseDib();
+            return;
+        }
+        m_dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        const RECT bindRc{0, 0, m_dibW, m_dibH};
+        HRESULT bound = m_dcTarget->BindDC(m_memDc, &bindRc);
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe && m_probe->failCanvasBind) bound = E_FAIL;
+#endif
+        if (FAILED(bound)) {
+            ReleaseDib();
+            return;
+        }
+        std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+        m_lyricBridge->coverBitmapDirty = true;
     }
 
     void ReleaseDib() {
         m_coverGpuBmp = nullptr;
         m_dropletIconCache.clear();
+        LiquidGlass::lens::Clear();
         m_dcTarget = nullptr;
         if (m_memDc && m_oldBmp) {
             SelectObject(m_memDc, m_oldBmp);
@@ -3733,9 +4502,14 @@ private:
     void RenderAndPresent() {
         if (!m_hwnd || m_fullscreenHidden.load()) return;
         EnsureFixedCanvasDib();
-        if (!m_dcTarget || !m_memDc) return;
+        if (!m_dcTarget || !m_memDc) {
+            m_alertPress.Present(m_alertPress.BeginFrame(), false);
+            return;
+        }
 
+        const auto alertFrame = m_alertPress.BeginFrame();
         m_dcTarget->BeginDraw();
+        m_dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
         m_pillRcDip = ComputeMainPillRectDip();
@@ -3746,8 +4520,10 @@ private:
 
         DrawIslandSurface(m_dcTarget.get(), m_pillRcDip, radius);
 
-        if (m_dcTarget->EndDraw() == D2DERR_RECREATE_TARGET) {
-            ReleaseDib();
+        const auto drawResult = m_dcTarget->EndDraw();
+        if (FAILED(drawResult)) {
+            m_alertPress.Present(alertFrame, false);
+            if (drawResult == D2DERR_RECREATE_TARGET) ReleaseDib();
             return;
         }
 
@@ -3758,7 +4534,15 @@ private:
         SIZE szWin{m_dibW, m_dibH};
         POINT ptSrc{0, 0};
         BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(m_hwnd, nullptr, &ptDst, &szWin, m_memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+        const bool shown = UpdateLayeredWindow(m_hwnd, nullptr, &ptDst, &szWin, m_memDc, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
+        m_alertPress.Present(alertFrame, shown);
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe) {
+            if (shown) ++m_probe->presented;
+            else m_probe->unexpected = true;
+            return;
+        }
+#endif
         EnsureTopmostAboveFinder();
     }
 
@@ -3819,11 +4603,20 @@ private:
     }
 
     // 绘制 iOS 26.7 矢量媒体控制图标（上一首 / 播放 / 暂停 / 下一首），支持实时悬停玻璃高光
+    // Keep the button, its hover state and its hit rectangle in the same
+    // coordinate space. The only panel transform is a positive uniform scale.
+    static D2D1_RECT_F PanelHitRect(ID2D1RenderTarget* rt, const D2D1_RECT_F& bounds) {
+        D2D1::Matrix3x2F transform;
+        rt->GetTransform(&transform);
+        const auto a = transform.TransformPoint(D2D1::Point2F(bounds.left, bounds.top));
+        const auto b = transform.TransformPoint(D2D1::Point2F(bounds.right, bounds.bottom));
+        return D2D1::RectF(a.x, a.y, b.x, b.y);
+    }
+
     void DrawVectorMediaBtn(ID2D1RenderTarget* rt, int id, const D2D1_RECT_F& rc, int kind, bool primaryOrb,
                             D2D1_COLOR_F accentCol) {
-        const bool hovered =
-            m_pointerInside && (m_cursorDipX >= rc.left && m_cursorDipX <= rc.right &&
-                                m_cursorDipY >= rc.top && m_cursorDipY <= rc.bottom);
+        const auto hit = PanelHitRect(rt, rc);
+        const bool hovered = m_pointerInside && ContainsPoint(hit, m_cursorDipX, m_cursorDipY);
         const float cx = (rc.left + rc.right) * 0.5f;
         const float cy = (rc.top + rc.bottom) * 0.5f;
         const float r = std::min(rc.right - rc.left, rc.bottom - rc.top) * 0.5f;
@@ -3849,7 +4642,7 @@ private:
         winrt::com_ptr<ID2D1SolidColorBrush> iconB;
         rt->CreateSolidColorBrush(D2D1::ColorF(0.98f, 0.99f, 1.0f, hovered ? 1.0f : 0.92f), iconB.put());
         if (!iconB) {
-            m_hitBtns.push_back({id, rc});
+            m_hitBtns.push_back({id, hit});
             return;
         }
 
@@ -3883,6 +4676,47 @@ private:
             // 播放：饱满右三角（iPhone SF Symbol play.fill）
             drawTriangle(D2D1::Point2F(cx - 4.2f, cy - 6.5f), D2D1::Point2F(cx + 6.8f, cy),
                          D2D1::Point2F(cx - 4.2f, cy + 6.5f));
+        } else if (kind == 4 || kind == 5) {
+            // 需求 18：红心收藏按钮（kind==5 为已收藏实心 Apple Music 宝石红 #FF2D55 + 微光脉冲，kind==4 为未收藏流光描边心形）
+            const bool liked = (kind == 5);
+            const float pulse = std::max(0.85f, m_heartPulseSpr.value);
+            const float s = 6.4f * pulse;
+            const float hy = cy + 0.6f * pulse;
+            winrt::com_ptr<ID2D1PathGeometry> heartGeo;
+            winrt::com_ptr<ID2D1GeometrySink> sink;
+            if (m_d2dFactory && SUCCEEDED(m_d2dFactory->CreatePathGeometry(heartGeo.put())) &&
+                SUCCEEDED(heartGeo->Open(sink.put()))) {
+                sink->BeginFigure(D2D1::Point2F(cx, hy + s * 0.92f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx - s * 0.18f, hy + s * 0.76f),
+                    D2D1::Point2F(cx - s * 1.15f, hy + s * 0.22f),
+                    D2D1::Point2F(cx - s * 1.05f, hy - s * 0.36f)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx - s * 0.96f, hy - s * 0.92f),
+                    D2D1::Point2F(cx - s * 0.22f, hy - s * 0.96f),
+                    D2D1::Point2F(cx, hy - s * 0.42f)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx + s * 0.22f, hy - s * 0.96f),
+                    D2D1::Point2F(cx + s * 0.96f, hy - s * 0.92f),
+                    D2D1::Point2F(cx + s * 1.05f, hy - s * 0.36f)));
+                sink->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(cx + s * 1.15f, hy + s * 0.22f),
+                    D2D1::Point2F(cx + s * 0.18f, hy + s * 0.76f),
+                    D2D1::Point2F(cx, hy + s * 0.92f)));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                if (liked) {
+                    winrt::com_ptr<ID2D1SolidColorBrush> heartGlowB, heartFillB;
+                    rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.176f, 0.333f, 0.24f), heartGlowB.put());
+                    rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.176f, 0.333f, 0.98f), heartFillB.put());
+                    if (heartGlowB) {
+                        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.92f, r * 0.92f), heartGlowB.get());
+                    }
+                    if (heartFillB) rt->FillGeometry(heartGeo.get(), heartFillB.get());
+                } else {
+                    rt->DrawGeometry(heartGeo.get(), iconB.get(), hovered ? 1.75f : 1.55f);
+                }
+            }
         } else {
             // 下一首：双右三角（iPhone SF Symbol forward.fill）
             drawTriangle(D2D1::Point2F(cx - 6.5f, cy - 5.2f), D2D1::Point2F(cx + 0.5f, cy),
@@ -3890,10 +4724,10 @@ private:
             drawTriangle(D2D1::Point2F(cx + 0.5f, cy - 5.2f), D2D1::Point2F(cx + 7.5f, cy),
                          D2D1::Point2F(cx + 0.5f, cy + 5.2f));
         }
-        m_hitBtns.push_back({id, rc});
+        m_hitBtns.push_back({id, hit});
     }
 
-    void DrawIslandSurface(ID2D1RenderTarget* rt, const D2D1_RECT_F& rc, float radius) {
+    void DrawIslandSurface(ID2D1RenderTarget* rt, D2D1_RECT_F rc, float radius) {
         const uint64_t nowMs = GetTickCount64();
         const float tSec = static_cast<float>(nowMs % 1000000ULL) * 0.001f;
         const bool hudActive = (nowMs < m_hudExpireMs.load());
@@ -3912,16 +4746,18 @@ private:
             snap.inlineLyric = src.inlineLyric;
             snap.nextLyric = src.nextLyric;
             snap.positionSec = src.positionSec;
-            snap.durationSec = src.durationSec;
+            snap.durationSec = (src.durationSec > 1.0) ? src.durationSec : m_lyricBridge->fallbackLyricsDurationSec;
             snap.dominantR = src.dominantR;
             snap.dominantG = src.dominantG;
             snap.dominantB = src.dominantB;
 
-            if (snap.inlineLyric.empty() && !m_lyricBridge->lyricLines.empty()) {
-                const double livePos = m_lyricBridge->islandTimeline.InterpolateNow(
+            if (snap.hasSession) {
+                snap.positionSec = m_lyricBridge->islandTimeline.InterpolateNow(
                     snap.playing, snap.durationSec, std::chrono::steady_clock::now());
-                universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, livePos, snap.inlineLyric,
-                                                    snap.nextLyric);
+            }
+            if (!m_lyricBridge->hostLyricsVisible && !m_lyricBridge->lyricLines.empty()) {
+                universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, snap.positionSec + 0.09,
+                                                    snap.inlineLyric, snap.nextLyric);
             }
             // BUG-P2-28: 切歌到无封面曲目时立即清空旧封面，避免残留上一首歌的专辑图
             if (m_lyricBridge->coverBitmapDirty) {
@@ -4106,26 +4942,6 @@ private:
                 rt->DrawRoundedRectangle(rimRR, rimB.get(), 1.0f);
             }
 
-            // 顶部极细镜面反光丝线
-            if ((rc.right - rc.left) > radius * 2.1f + 16.0f) {
-                const float lx0 = rc.left + radius * 0.85f;
-                const float lx1 = rc.right - radius * 0.85f;
-                const D2D1_GRADIENT_STOP topLineStops[3] = {
-                    {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-                    {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.32f)},
-                    {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-                };
-                winrt::com_ptr<ID2D1GradientStopCollection> tlCol;
-                winrt::com_ptr<ID2D1LinearGradientBrush> tlBr;
-                if (SUCCEEDED(rt->CreateGradientStopCollection(topLineStops, 3, tlCol.put())) &&
-                    SUCCEEDED(rt->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(lx0, rc.top + 1.0f),
-                                                            D2D1::Point2F(lx1, rc.top + 1.0f)),
-                        tlCol.get(), tlBr.put()))) {
-                    rt->DrawLine(D2D1::Point2F(lx0, rc.top + 1.0f), D2D1::Point2F(lx1, rc.top + 1.0f), tlBr.get(),
-                                 0.85f);
-                }
-            }
         }
 
         // 1. 绘制「右侧独立圆形图标水滴 (Circular App-Icon / Activity Droplet)」及液态粘连桥
@@ -4215,10 +5031,10 @@ private:
             } else {
                 rt->DrawEllipse(innerEll, rimB.get(), 0.95f);
                 if (dropT > 0.55f && m_fmtTab) {
-                    const wchar_t* badge = !m_shelvedFiles.empty() ? L"📥" : (m_pomoRunning ? L"🍅" : L"🤖");
+                    const wchar_t* badge = !m_shelvedFiles.empty() ? L"📥" : (m_focus.running ? L"🍅" : L"🤖");
                     rt->DrawTextW(badge, static_cast<UINT32>(wcslen(badge)), m_fmtTab.get(), m_dropletRcDip, textB.get());
                     ID2D1Brush* dotB =
-                        !m_shelvedFiles.empty() ? purpleB.get() : (m_pomoRunning ? orangeB.get() : greenB.get());
+                        !m_shelvedFiles.empty() ? purpleB.get() : (m_focus.running ? orangeB.get() : greenB.get());
                     rt->FillEllipse(
                         D2D1::Ellipse(D2D1::Point2F(dropCx + dropR * 0.56f, cy + dropR * 0.56f), 2.5f, 2.5f), dotB);
                 }
@@ -4226,6 +5042,9 @@ private:
         }
 
         m_hitBtns.clear();
+        m_controlsReady = true;
+        m_mediaTrackRcDip = {};
+        m_mediaTrackDurationSec = 0.0;
 
         // 2. iOS 26.7 紧凑胶囊态 & 实时 HUD 态
         if (expAlpha < 0.22f) {
@@ -4264,6 +5083,7 @@ private:
                     if (ringB) {
                         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dotCx, cy), 7.5f, 7.5f), ringB.get(), 1.2f);
                     }
+                    const bool reading = rc.bottom - rc.top >= 54.0f;
                     const float openW = 64.0f;
                     const D2D1_RECT_F openRc{rc.right - openW - 9.0f, cy - 11.5f, rc.right - 9.0f, cy + 11.5f};
                     const D2D1_RECT_F openHitRc{openRc.left - 8.0f, rc.top, rc.right, rc.bottom};
@@ -4291,10 +5111,17 @@ private:
                         const D2D1_RECT_F msgTxtRc =
                             D2D1::RectF(rc.left + 30.0f, rc.top + 1.0f, std::max(rc.left + 40.0f, openRc.left - 8.0f),
                                         rc.bottom - 1.0f);
+                        if (reading) {
+                            m_fmtSub->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                            size_t count = 0;
+                            { std::lock_guard<std::mutex> lk(m_hudMutex); count = m_inbox.Count(); }
+                            if (count > 1) hText = L"[" + std::to_wstring(count) + L" 个应用 · 滚轮切换] " + hText;
+                        }
                         rt->PushAxisAlignedClip(msgTxtRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         rt->DrawTextW(hText.c_str(), static_cast<UINT32>(hText.size()), m_fmtSub.get(), msgTxtRc,
                                       textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         rt->PopAxisAlignedClip();
+                        if (reading) m_fmtSub->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     }
                     if (pushedCompact) rt->PopLayer();
                     return;
@@ -4352,7 +5179,7 @@ private:
             // 中间实时歌词 / 歌名 / 番茄钟 / 自定义紧凑态文案（暂停音乐后不再停留在暂停歌曲，自然回归时钟/状态并允许缩细线）
             const CompactMode compactMode = GetCompactMode();
             std::wstring centerLabel;
-            if (m_pomoRunning && !snap.playing) {
+            if (m_focus.running && !snap.playing) {
                 centerLabel = L"🍅 " + FormatPomodoroClock();
             } else if (snap.playing && !snap.inlineLyric.empty()) {
                 centerLabel = snap.inlineLyric;
@@ -4412,11 +5239,29 @@ private:
             return;
         }
 
-        // 3. iOS 26.7 展开态旗舰 Live Activity 工作台（顺滑透明度渐变入场 + 零遮挡 Z 序）
-        D2D1_LAYER_PARAMETERS expLp = D2D1::LayerParameters(rc, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                                            D2D1::IdentityMatrix(), expAlpha);
-        const bool pushedExp = (expAlpha < 0.99f);
-        if (pushedExp) rt->PushLayer(expLp, nullptr);
+        // Layout the panel once at full size, then fit it into the animated
+        // capsule. Anchoring the tab rail to the shrinking surface used to
+        // move it through the fixed-height buttons on every transition.
+        const float progress = std::clamp((expAlpha - 0.22f) / 0.78f, 0.0f, 1.0f);
+        const float opacity = progress * progress * (3.0f - 2.0f * progress);
+        // At the beginning and end of a fade, buttons are indistinguishable
+        // from the background and must not accept destructive clicks.
+        m_controlsReady = opacity >= 0.12f;
+        const bool pushedExp = opacity < 0.999f;
+        if (pushedExp) {
+            const auto layer = D2D1::LayerParameters(rc, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                     D2D1::IdentityMatrix(), opacity);
+            rt->PushLayer(layer, nullptr);
+        }
+        const auto center = D2D1::Point2F((rc.left + rc.right) * 0.5f, (rc.top + rc.bottom) * 0.5f);
+        const float fit = std::min({1.0f, (rc.right - rc.left) / kPanelWidthDip,
+                                    (rc.bottom - rc.top) / kPanelHeightDip});
+        D2D1::Matrix3x2F previous;
+        rt->GetTransform(&previous);
+        if (fit < 1.0f)
+            rt->SetTransform(D2D1::Matrix3x2F::Scale(fit, fit, center) * previous);
+        rc = D2D1::RectF(center.x - kPanelWidthDip * 0.5f, center.y - kPanelHeightDip * 0.5f,
+                         center.x + kPanelWidthDip * 0.5f, center.y + kPanelHeightDip * 0.5f);
 
         if (m_activeTab == IslandTab::Media) {
             // 顶部信息区：大号圆角专辑封面 (56×56, r=14) + 歌名 + 实时歌词/歌手 + 右侧 6 柱波形 + 顶角锚点微钮
@@ -4441,7 +5286,7 @@ private:
             if (m_fmtTitle) {
                 m_fmtTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 rt->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), m_fmtTitle.get(),
-                              D2D1::RectF(rc.left + 86.0f, rc.top + 20.0f, rc.right - 92.0f, rc.top + 42.0f),
+                              D2D1::RectF(rc.left + 86.0f, rc.top + 20.0f, rc.right - 152.0f, rc.top + 42.0f),
                               textB.get());
             }
             if (m_fmtSub) {
@@ -4468,10 +5313,11 @@ private:
             const float trackX0 = rc.left + 18.0f + timeW;
             const float trackX1 = rc.right - 18.0f - timeW;
             const bool hasDur = (snap.durationSec > 1.0);
-            const double curPos = hasDur ? std::clamp(snap.positionSec, 0.0, snap.durationSec) : 0.0;
+            const double curPos =
+                hasDur ? std::clamp(snap.positionSec, 0.0, snap.durationSec) : std::max(0.0, snap.positionSec);
             const float ratio = hasDur ? static_cast<float>(curPos / snap.durationSec) : 0.0f;
-            const std::wstring leftTime = hasDur ? FormatMediaTime(curPos, false) : L"0:00";
-            const std::wstring rightTime = hasDur ? FormatMediaTime(snap.durationSec - curPos, true) : L"-0:00";
+            const std::wstring leftTime = snap.hasSession ? FormatMediaTime(curPos, false) : L"0:00";
+            const std::wstring rightTime = hasDur ? FormatMediaTime(snap.durationSec - curPos, true) : L"--:--";
 
             if (m_fmtTab) {
                 rt->DrawTextW(leftTime.c_str(), static_cast<UINT32>(leftTime.size()), m_fmtTab.get(),
@@ -4484,7 +5330,7 @@ private:
 
             const float trackH = 4.2f;
             // UX-24：记录音乐进度条点击热区，支持点击进度条直接拖拽/跳转播放进度
-            m_mediaTrackRcDip = D2D1::RectF(trackX0, progY - 7.0f, trackX1, progY + trackH + 7.0f);
+            m_mediaTrackRcDip = PanelHitRect(rt, D2D1::RectF(trackX0, progY - 7.0f, trackX1, progY + trackH + 7.0f));
             m_mediaTrackDurationSec = hasDur ? snap.durationSec : 0.0;
             const D2D1_ROUNDED_RECT pTrack = D2D1::RoundedRect(
                 D2D1::RectF(trackX0, progY, trackX1, progY + trackH), trackH * 0.5f, trackH * 0.5f);
@@ -4510,7 +5356,7 @@ private:
                 }
             }
 
-            // 控制栏：居中原生 iPhone 矢量播放控制（上一首 / 液态玻璃播放暂停圆球 / 下一首）
+            // 控制栏：居中原生 iPhone 矢量播放控制（上一首 / 液态玻璃播放暂停圆球 / 下一首）+ 右侧红心收藏按钮（需求 18）
             const float ctrlCy = rc.top + 114.0f;
             const float midX = (rc.left + rc.right) * 0.5f;
             DrawVectorMediaBtn(rt, 101, D2D1::RectF(midX - 78.0f, ctrlCy - 16.0f, midX - 46.0f, ctrlCy + 16.0f), 0,
@@ -4519,6 +5365,9 @@ private:
                                snap.playing ? 1 : 2, true, accentCol);
             DrawVectorMediaBtn(rt, 103, D2D1::RectF(midX + 46.0f, ctrlCy - 16.0f, midX + 78.0f, ctrlCy + 16.0f), 3,
                                false, accentCol);
+            const bool curLiked = IsCurrentTrackLiked(snap.title, snap.artist);
+            DrawVectorMediaBtn(rt, 104, D2D1::RectF(midX + 98.0f, ctrlCy - 16.0f, midX + 130.0f, ctrlCy + 16.0f),
+                               curLiked ? 5 : 4, false, accentCol);
         } else if (m_activeTab == IslandTab::Shelf) {
             m_mediaTrackRcDip = {};
             // NotchNook 同款「文件引力中转架 (File Drop Shelf)」
@@ -4528,7 +5377,7 @@ private:
                     m_fmtTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     const wchar_t* t1 = L"📥 文件拖拽中转架";
                     rt->DrawTextW(t1, static_cast<UINT32>(wcslen(t1)), m_fmtTitle.get(),
-                                  D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 92.0f, rc.top + 42.0f),
+                                  D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 152.0f, rc.top + 42.0f),
                                   textB.get());
                 }
                 if (m_fmtSub) {
@@ -4547,17 +5396,17 @@ private:
                 const int maxOff = std::max(0, static_cast<int>(m_shelvedFiles.size()) - 2);
                 const int off = std::clamp(m_shelfScrollOffset, 0, maxOff);
                 const size_t showCnt = std::min<size_t>(2, m_shelvedFiles.size() - static_cast<size_t>(off));
-                std::wstring hdr = L"📥 已暂存 " + std::to_wstring(m_shelvedFiles.size()) + L" 个文件";
+                std::wstring hdr = L"暂存架  ";
                 if (m_shelvedFiles.size() > 2) {
-                    hdr += L"（" + std::to_wstring(off + 1) + L"-" + std::to_wstring(off + static_cast<int>(showCnt)) +
-                           L" · 滚轮翻看）";
+                    hdr += std::to_wstring(off + 1) + L"–" + std::to_wstring(off + static_cast<int>(showCnt)) +
+                           L" / " + std::to_wstring(m_shelvedFiles.size()) + L"  ·  滚动翻页，右键管理";
                 } else {
-                    hdr += L"（一键复制可直接 Ctrl+V）";
+                    hdr += L"·  点击复制，右键管理";
                 }
                 if (m_fmtTitle) {
                     m_fmtTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     rt->DrawTextW(hdr.c_str(), static_cast<UINT32>(hdr.size()), m_fmtTitle.get(),
-                                  D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 92.0f, rc.top + 40.0f),
+                                  D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 152.0f, rc.top + 40.0f),
                                   textB.get());
                 }
                 float chipY = rc.top + 48.0f;
@@ -4582,25 +5431,26 @@ private:
             if (m_fmtBigTimer) {
                 rt->DrawTextW(clockStr.c_str(), static_cast<UINT32>(clockStr.size()), m_fmtBigTimer.get(),
                               D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 20.0f, rc.top + 58.0f),
-                              m_pomoRunning ? orangeB.get() : textB.get());
+                              m_focus.running ? orangeB.get() : textB.get());
             }
             if (m_fmtSub) {
                 m_fmtSub->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                const wchar_t* hint = m_pomoRunning ? L"🍅 专注计时中（收起后自动分裂右侧水滴实时显示）"
-                                                    : L"25 分钟番茄工作法 · 独立进程零干扰专注计时";
+                const wchar_t* hint = m_focus.running ? L"专注中 · 收起灵动岛可继续计时"
+                    : (m_focus.active ? L"计时已暂停 · 点继续恢复" : L"在聚焦中输入「专注 15 分钟」自定时长");
                 rt->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), m_fmtSub.get(),
                               D2D1::RectF(rc.left + 44.0f, rc.top + 58.0f, rc.right - 24.0f, rc.top + 78.0f),
                               subB.get());
             }
             const float btnY = rc.top + 88.0f;
             const float btnH = 30.0f;
-            const float btnW = 112.0f;
             const float cx = (rc.left + rc.right) * 0.5f;
-            DrawPillButton(rt, 201, D2D1::RectF(cx - btnW - 6.0f, btnY, cx - 6.0f, btnY + btnH),
-                           m_pomoRunning ? L"⏸ 暂停计时" : L"▶ 开始 25:00", true, glassBtnB.get(), orangeB.get(),
-                           textB.get());
-            DrawPillButton(rt, 202, D2D1::RectF(cx + 6.0f, btnY, cx + btnW + 6.0f, btnY + btnH), L"↺ 重置 25:00",
-                           false, glassBtnB.get(), orangeB.get(), textB.get());
+            DrawPillButton(rt, 201, D2D1::RectF(cx-135,btnY,cx-39,btnY+btnH),
+                           m_focus.running ? L"暂停" : (m_focus.active ? L"继续" : L"开始专注"),
+                           true,glassBtnB.get(),orangeB.get(),textB.get());
+            DrawPillButton(rt, 203, D2D1::RectF(cx-31,btnY,cx+48,btnY+btnH),
+                           L"＋1 分钟",false,glassBtnB.get(),orangeB.get(),textB.get());
+            DrawPillButton(rt, 202, D2D1::RectF(cx+56,btnY,cx+135,btnY+btnH),
+                           L"重置",false,glassBtnB.get(),orangeB.get(),textB.get());
         } else {
             // 系统监控 + AI 编程助手状态看板 + 胶囊显示切换
             std::wstring aiName, allAi;
@@ -4615,7 +5465,7 @@ private:
             if (m_fmtTitle) {
                 m_fmtTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 rt->DrawTextW(headerLine.c_str(), static_cast<UINT32>(headerLine.size()), m_fmtTitle.get(),
-                              D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 92.0f, rc.top + 40.0f),
+                              D2D1::RectF(rc.left + 20.0f, rc.top + 18.0f, rc.right - 152.0f, rc.top + 40.0f),
                               textB.get());
             }
 
@@ -4714,6 +5564,7 @@ private:
                        L"⚡ 状态", m_activeTab == IslandTab::System, clearB.get(), activeSegB.get(),
                        m_activeTab == IslandTab::System ? textB.get() : subB.get());
 
+        if (fit < 1.0f) rt->SetTransform(previous);
         if (pushedExp) rt->PopLayer();
     }
 
@@ -4780,6 +5631,32 @@ private:
         }
     }
 
+    static constexpr int kOutside = -1, kDroplet = -2, kMediaSeek = -3, kBody = 0;
+
+    static bool ContainsPoint(const D2D1_RECT_F& rc, float x, float y) {
+        return rc.right > rc.left && rc.bottom > rc.top && x >= rc.left && x <= rc.right &&
+               y >= rc.top && y <= rc.bottom;
+    }
+    int PressTarget(float x, float y) const {
+        if (ContainsPoint(m_dropletRcDip, x, y)) return kDroplet;
+        if (!ContainsPoint(m_pillRcDip, x, y)) return kOutside;
+        for (const auto& b : m_hitBtns)
+            if (ContainsPoint(b.rc, x, y)) return m_controlsReady ? b.id : kOutside;
+        if ((m_expanded || m_hoverConfirmed) && m_activeTab == IslandTab::Media &&
+            m_mediaTrackDurationSec > 1.0 && ContainsPoint(m_mediaTrackRcDip, x, y))
+            return m_controlsReady ? kMediaSeek : kOutside;
+        return kBody;
+    }
+    static bool UsesShelf(int target) {
+        return target == 401 || target == 402 || target == 410 || target == 411;
+    }
+    bool PressStillValid(float x, float y) const {
+        if (m_downTarget == kOutside || PressTarget(x, y) != m_downTarget) return false;
+        // A wheel event or file drop can replace a row without moving it.
+        return !UsesShelf(m_downTarget) ||
+               (m_shelfScrollOffset == m_downShelfOffset && m_shelvedFiles == m_downShelf);
+    }
+
     struct HitBtn {
         int id = 0;
         D2D1_RECT_F rc{};
@@ -4787,46 +5664,141 @@ private:
 
     void DrawPillButton(ID2D1RenderTarget* rt, int id, const D2D1_RECT_F& rc, const wchar_t* label, bool highlighted,
                         ID2D1Brush* normalB, ID2D1Brush* hiB, ID2D1Brush* textB) {
-        const bool hovered =
-            m_pointerInside && (m_cursorDipX >= rc.left && m_cursorDipX <= rc.right &&
-                                m_cursorDipY >= rc.top && m_cursorDipY <= rc.bottom);
+        const auto hit = PanelHitRect(rt, rc);
+        const bool hovered = m_pointerInside && ContainsPoint(hit, m_cursorDipX, m_cursorDipY);
         const float r = (rc.bottom - rc.top) * 0.5f;
         const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, r, r);
         if (highlighted) {
             rt->FillRoundedRectangle(rr, hiB);
-            winrt::com_ptr<ID2D1SolidColorBrush> hiRim;
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f), hiRim.put());
-            if (hiRim) rt->DrawRoundedRectangle(rr, hiRim.get(), 0.75f);
         } else if (hovered) {
-            winrt::com_ptr<ID2D1SolidColorBrush> hovB, hovRim;
+            winrt::com_ptr<ID2D1SolidColorBrush> hovB;
             rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), hovB.put());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f), hovRim.put());
             if (hovB) rt->FillRoundedRectangle(rr, hovB.get());
-            if (hovRim) rt->DrawRoundedRectangle(rr, hovRim.get(), 0.75f);
         } else {
             rt->FillRoundedRectangle(rr, normalB);
         }
+        LiquidGlass::lens::Rim(rt, rc, r, true, 1.0f, hovered || highlighted ? 0.82f : 0.20f);
         if (m_fmtTab) {
-            rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), m_fmtTab.get(), rc, textB);
+            auto labelRect = rc;
+            if (id == 410 || id == 411) {
+                labelRect.left += 8.0f;
+                labelRect.right -= 8.0f;
+            }
+            rt->DrawTextW(label, static_cast<UINT32>(wcslen(label)), m_fmtTab.get(),
+                          labelRect, textB, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
-        m_hitBtns.push_back({id, rc});
+        m_hitBtns.push_back({id, hit});
     }
 
     std::wstring FormatPomodoroClock() const {
-        int rem = m_pomoRemainingSec;
-        if (m_pomoRunning) {
-            const uint64_t now = GetTickCount64();
-            const int elapsed = static_cast<int>((now - m_pomoStartTickMs) / 1000ULL);
-            rem = std::max(0, m_pomoBaseSec - elapsed);
-        }
+        const int rem = m_focus.Remaining(GetTickCount64());
         wchar_t buf[32]{};
         _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, L"%02d:%02d", rem / 60, rem % 60);
         return buf;
     }
 
+    void SeekAsync(int64_t target100ns) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        (void)target100ns;
+        (void)fixture_boundary::BlockExternal();
+#else
+        auto stop=m_mediaStop;
+        if (stop->IsSet()) return;
+        try {
+            std::thread([target100ns,stop] {
+                if (stop->IsSet()) return;
+                ScopedWinRtApartment apt(winrt::apartment_type::multi_threaded);
+                try {
+                    auto manager=media_stop::Await(*stop, [] {
+                        return GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+                    });
+                    if (manager && !stop->IsSet()) {
+                        if (auto session=universal_lyrics::SelectBestMediaSession(manager))
+                            media_stop::Await(*stop,[&] { return session.TryChangePlaybackPositionAsync(target100ns); });
+                    }
+                } catch (...) {
+                    // The next observed player position supersedes this local preview.
+                }
+            }).detach();
+        } catch (const std::system_error&) {
+            m_forceMediaPoll.store(true,std::memory_order_release);
+        }
+#endif
+    }
+
+    void ControlAsync(int cmdId) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        (void)cmdId;
+        (void)fixture_boundary::BlockExternal();
+#else
+        auto stop=m_mediaStop;
+        if (stop->IsSet()) return;
+        try {
+            std::thread([cmdId,stop] {
+                if (stop->IsSet()) return;
+                ScopedWinRtApartment apt(winrt::apartment_type::multi_threaded);
+                bool submitted=false,handled=false;
+                try {
+                    auto manager=media_stop::Await(*stop, [] {
+                        return GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+                    });
+                    if (manager && !stop->IsSet()) {
+                        if (auto session=universal_lyrics::SelectBestMediaSession(manager)) {
+                            handled=media_stop::Await(*stop,[&] {
+                                auto operation=cmdId==101 ? session.TrySkipPreviousAsync()
+                                    : (cmdId==102 ? session.TryTogglePlayPauseAsync() : session.TrySkipNextAsync());
+                                submitted=true;
+                                return operation;
+                            });
+                        }
+                    }
+                } catch (...) {
+                    // Once dispatched, an unknown completion must not be replayed
+                    // as a second global key (for example, toggling back to pause).
+                    if (submitted) return;
+                }
+                if (!handled && !stop->IsSet())
+                    SendMediaKey(cmdId==101 ? VK_MEDIA_PREV_TRACK :
+                                 (cmdId==102 ? VK_MEDIA_PLAY_PAUSE : VK_MEDIA_NEXT_TRACK));
+            }).detach();
+        } catch (const std::system_error&) {
+            m_forceMediaPoll.store(true,std::memory_order_release);
+        }
+#endif
+    }
+
     static void SendMediaKey(BYTE vk) {
         keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0);
         keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+    }
+
+    void ShowShelfMenu(std::wstring path,POINT pt) {
+        HMENU menu=CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu,MF_STRING,1,L"复制文件");
+        AppendMenuW(menu,MF_STRING,2,L"在资源管理器中显示");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(menu,MF_STRING,3,L"移出暂存架（保留原文件）");
+        SetForegroundWindow(m_hwnd);
+        m_inContextMenu=true;
+        const auto action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,pt.x,pt.y,0,m_hwnd,nullptr);
+        DestroyMenu(menu);
+        m_inContextMenu=false;
+        m_outsideSinceMs=GetTickCount64();
+        if (action == 3) {
+            if (veyrell::RemoveEntry(m_shelvedFiles,path,m_shelfScrollOffset)) SaveIslandStateToDisk();
+        } else if (action == 2) {
+            PIDLIST_ABSOLUTE item=nullptr;
+            const bool shown=SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&item,0,nullptr)) && item &&
+                             SUCCEEDED(SHOpenFolderAndSelectItems(item,0,nullptr,0));
+            CoTaskMemFree(item);
+            if (!shown) TriggerHud(HudKind::ShelfAdded,L"无法定位，请检查原文件是否已移动",0,2000);
+        } else if (action == 1) {
+            const bool copied=CopyFilesToClipboardHdrop(m_hwnd,{path});
+            TriggerHud(HudKind::ShelfAdded,copied ? L"文件已复制" : L"未能复制文件",100,1500);
+        }
+        UpdateTargetDimensions();
+        RenderAndPresent();
     }
 
     void ShowNativeRightClickMenu(int screenX, int screenY) {
@@ -4865,7 +5837,7 @@ private:
         AppendMenuW(hMenu, MF_STRING, 51, L"◨ 快捷分屏：当前窗口贴靠右半屏");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING | (wechatAlertOn ? MF_CHECKED : 0), 40,
-                    L"💬 微信/邮件新消息灵动岛提醒（独立监测、不冲突系统通知）");
+                    L"💬 消息与邮件提醒（滚轮切换未读应用）");
         AppendMenuW(hMenu, MF_STRING | (m_autoLineMode ? MF_CHECKED : 0), 41,
                     L"➖ 窗口全屏 / 最大化时自动缩为顶部闪光条");
         AppendMenuW(hMenu, MF_STRING | (m_clickOnlyExpand ? MF_CHECKED : 0), 42,
@@ -4909,7 +5881,7 @@ private:
                 break;
             case 50:
             case 51:
-                if (HWND hMain = FindWindowW(L"MacDockRenderWindow", nullptr)) {
+                if (HWND hMain = HostWindow(L"MacDockRenderWindow")) {
                     PostMessageW(hMain, kMsgTriggerSplitScreenToMain, (cmd == 50) ? 1u : 2u, 0);
                 }
                 break;
@@ -4962,14 +5934,7 @@ private:
                 const bool nextAlert = !m_wechatAlertEnabled.load();
                 m_wechatAlertEnabled.store(nextAlert);
                 PersistConfigBool(L"islandWeChatAlert", nextAlert);
-                if (!nextAlert) {
-                    std::lock_guard<std::mutex> lk(m_hudMutex);
-                    if (m_hudKind == HudKind::WeChat) {
-                        m_hudExpireMs.store(0);
-                    }
-                    m_msgDropletPending.store(false);
-                    m_msgDropletExpireMs.store(0);
-                }
+                if (!nextAlert) ClearDropletForApp(L"");
                 break;
             }
             case 41:
@@ -4987,12 +5952,7 @@ private:
                 break;
             case 9:
                 PersistEnabledToConfig(false);
-                m_workerStop.store(true);
-                if (m_lyricBridge) {
-                    m_lyricBridge->stop.store(true);
-                    m_lyricBridge->hwnd.store(nullptr);
-                }
-                if (m_stopEvent) SetEvent(m_stopEvent);
+                StopWorkers();
                 PostQuitMessage(0);
                 return;
         }
@@ -5005,6 +5965,25 @@ private:
             case WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE;
 
+            case notification_activation::kFailed:
+                if (!m_fullscreenHidden.load()) {
+                    TriggerHud(HudKind::ShelfAdded, notification_activation::FailureHint(wParam), 0, 3000);
+                }
+                return 0;
+
+            case island_ipc::kStartFocus: {
+                if (!wParam || wParam > 180 || lParam) return 0;
+                const auto now=GetTickCount64();
+                FinishFocusIfDue(now);
+                const bool started=m_focus.Start(static_cast<int>(wParam),now);
+                m_activeTab=IslandTab::Pomodoro;
+                m_expanded=true;
+                m_expandGraceUntilMs=now+3200;
+                m_outsideSinceMs=now;
+                UpdateTargetDimensions();
+                RenderAndPresent();
+                return started ? 1 : 2;
+            }
             case kMsgToggleExpand:
                 // 当用户点击 Dock 栏上的「灵动岛」应用图标时，直接丝滑展开或收起灵动岛面板！
                 m_expanded = !m_expanded;
@@ -5051,13 +6030,19 @@ private:
                 RenderAndPresent();
                 return 0;
 
+            case kMsgHostPipeEvent:
+                DrainHostPipeUiQueue();
+                ApplyPendingUiActions();
+                UpdateTargetDimensions();
+                RenderAndPresent();
+                return 0;
+
             case kMsgExternalClearApp: {
                 const std::wstring dir = GetRoamingMacDockDir();
                 std::wstring clearedKey;
                 if (!dir.empty()) {
-                    std::ifstream ifs(std::filesystem::path(dir + L"\\island_clear_event.txt"), std::ios::binary);
-                    if (ifs.is_open()) {
-                        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    std::string raw;
+                    if (config_file::ReadBytes(dir+L"\\island_clear_event.txt",raw,4096)==config_file::ReadResult::Complete) {
                         StripUtf8Bom(raw);
                         clearedKey = universal_lyrics::TrimCopy(Utf8ToWide(raw));
                     }
@@ -5072,6 +6057,19 @@ private:
                 return 0;
             }
 
+            case WM_APP + 215: {
+                // Item 6：接收 MacDock 主进程 FullscreenDetector 实时游戏模式进入/退出同步信号
+                const bool hostPresent = m_managed.parent != nullptr ||
+                                         m_pipeWriter.Connected();
+                if (!m_hostMode.Apply(wParam != 0, lParam, hostPresent)) return 0;
+                if (m_hostMode.Active()) {
+                    ApplyGameOrFullscreenState(true, true);
+                } else {
+                    CheckFullscreenGameOrVideo();
+                }
+                return 0;
+            }
+
             case WM_DPICHANGED:
             case WM_DISPLAYCHANGE:
                 UpdateMonitorDpi();
@@ -5082,25 +6080,27 @@ private:
                 HDROP hDrop = reinterpret_cast<HDROP>(wParam);
                 const UINT cnt = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
                 size_t added = 0;
-                for (UINT i = 0; i < cnt; ++i) {
-                    wchar_t fBuf[MAX_PATH * 2]{};
-                    if (DragQueryFileW(hDrop, i, fBuf, ARRAYSIZE(fBuf)) > 0) {
-                        const std::wstring fp(fBuf);
-                        if (std::find(m_shelvedFiles.begin(), m_shelvedFiles.end(), fp) == m_shelvedFiles.end()) {
-                            m_shelvedFiles.insert(m_shelvedFiles.begin(), fp);
-                            ++added;
-                        }
-                    }
+                bool overflow=false;
+                for (UINT i=0; i<cnt; ++i) {
+                    const auto len=DragQueryFileW(hDrop,i,nullptr,0);
+                    if (!len || len>32767) continue;
+                    std::wstring path(len+1,L'\0');
+                    if (DragQueryFileW(hDrop,i,path.data(),len+1)!=len) continue;
+                    path.resize(len);
+                    const auto status=veyrell::Shelve(m_shelvedFiles,path);
+                    if (status==veyrell::ShelfResult::Full) { overflow=true; break; }
+                    if (status==veyrell::ShelfResult::Added) ++added;
                 }
                 DragFinish(hDrop);
-                while (m_shelvedFiles.size() > 16) m_shelvedFiles.pop_back();
-                if (added > 0) {
-                    m_activeTab = IslandTab::Shelf;
-                    SaveIslandStateToDisk();
-                    CopyFilesToClipboardHdrop(m_hwnd, m_shelvedFiles);
-                    const std::wstring tip = L"📥 已暂存 " + std::to_wstring(m_shelvedFiles.size()) +
-                                             L" 个文件并复制 · 可直接 Ctrl+V 粘贴";
-                    TriggerHud(HudKind::ShelfAdded, tip, 100, 2600);
+                if (added || overflow) {
+                    m_activeTab=IslandTab::Shelf;
+                    m_shelfScrollOffset=0;
+                    if (added) SaveIslandStateToDisk();
+                    const bool copied=added && CopyFilesToClipboardHdrop(m_hwnd,m_shelvedFiles);
+                    const std::wstring tip = overflow ? L"暂存架已满 · 已保留 16 项，其余未加入"
+                        : L"已暂存 " + std::to_wstring(m_shelvedFiles.size()) +
+                          (copied ? L" 个文件 · 可按 Ctrl+V 粘贴" : L" 个文件 · 未能复制");
+                    TriggerHud(HudKind::ShelfAdded,tip,100,2600);
                     RenderAndPresent();
                 }
                 return 0;
@@ -5147,7 +6147,8 @@ private:
                             dragMonRc.right != m_monRight || dragMonRc.bottom != m_monBottom) {
                             UpdateMonitorDpi();
                         }
-                        m_winXSpr.Snap(static_cast<float>(m_customCenterX - canvasWPx / 2));
+                        const int finalCanvasWPx = static_cast<int>(std::ceil(kCanvasWidthDip * m_dpiScale));
+                        m_winXSpr.Snap(static_cast<float>(m_customCenterX - finalCanvasWPx / 2));
                         m_winYSpr.Snap(static_cast<float>(m_customTopY));
                         RenderAndPresent();
                         return 0;
@@ -5161,6 +6162,17 @@ private:
             }
 
             case WM_MOUSEWHEEL: {
+                if (!m_expanded && !m_hoverConfirmed && m_msgDropletPending.load()) {
+                    {
+                        std::lock_guard<std::mutex> lk(m_hudMutex);
+                        if (!m_inbox.Count()) break;
+                        m_inbox.Rotate(GET_WHEEL_DELTA_WPARAM(wParam) < 0);
+                        PresentInboxLocked();
+                    }
+                    UpdateTargetDimensions();
+                    RenderAndPresent();
+                    return 0;
+                }
                 // UX-24：展开态文件暂存架支持滚轮翻看全部最多 16 个暂存文件
                 if ((m_expanded || m_hoverConfirmed) && m_activeTab == IslandTab::Shelf &&
                     m_shelvedFiles.size() > 2) {
@@ -5183,6 +6195,9 @@ private:
 
             case WM_CAPTURECHANGED:
             case WM_CANCELMODE:
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_probe) m_probe->captured = false;
+#endif
                 // BUG-P1-16: 捕获被系统抢占或模式取消时立刻清理按键与拖拽状态，防止 m_lbtnDown 永久卡死粘鼠
                 if (m_dragging) {
                     SaveIslandStateToDisk();
@@ -5190,20 +6205,24 @@ private:
                 m_lbtnDown = false;
                 m_dragging = false;
                 m_pressedOnActionBtn = false;
+                m_downTarget = kOutside;
+                m_downShelf.clear();
+                if (msg == WM_CANCELMODE && GetCapture() == hwnd) ReleaseCapture();
                 return 0;
 
             case WM_LBUTTONDOWN: {
+                m_alertPress.Down();
                 m_lbtnDown = true;
                 m_dragging = false;
                 m_pressedOnActionBtn = false;
                 const float downDipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
                 const float downDipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
-                for (const auto& b : m_hitBtns) {
-                    if (downDipX >= b.rc.left && downDipX <= b.rc.right &&
-                        downDipY >= b.rc.top && downDipY <= b.rc.bottom) {
-                        m_pressedOnActionBtn = true;
-                        break;
-                    }
+                m_downTarget = PressTarget(downDipX, downDipY);
+                m_pressedOnActionBtn = m_downTarget != kBody;
+                m_downShelf.clear();
+                if (UsesShelf(m_downTarget)) {
+                    m_downShelfOffset = m_shelfScrollOffset;
+                    m_downShelf = m_shelvedFiles;
                 }
                 if ((GetTickCount64() < m_hudExpireMs.load()) &&
                     (static_cast<HudKind>(m_hudKindAtomic.load()) == HudKind::WeChat ||
@@ -5216,6 +6235,9 @@ private:
                     downDipY >= m_dropletRcDip.top - 4.0f && downDipY <= m_dropletRcDip.bottom + 4.0f) {
                     m_pressedOnActionBtn = true;
                 }
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_probe) { m_probe->captured = true; return 0; }
+#endif
                 GetCursorPos(&m_dragStartCursor);
                 const int canvasWPx = static_cast<int>(std::ceil(kCanvasWidthDip * m_dpiScale));
                 m_dragStartCenterX = static_cast<int>(std::lround(m_winXSpr.value)) + canvasWPx / 2;
@@ -5225,43 +6247,60 @@ private:
             }
 
             case WM_LBUTTONUP: {
-                if (GetCapture() == hwnd) ReleaseCapture();
+                bool captured;
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (m_probe) {
+                    captured = m_probe->captured;
+                    m_probe->captured = false;
+                    if (((m_expanded || m_hoverConfirmed) && !(m_probe->focusFixture && m_activeTab == IslandTab::Pomodoro)) ||
+                        m_mediaTrackDurationSec > 1.0) {
+                        m_probe->unexpected = true;
+                        return 0;
+                    }
+                } else
+#endif
+                    captured = GetCapture() == hwnd;
+                const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
+                const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
+                // ReleaseCapture sends WM_CAPTURECHANGED synchronously. Decide
+                // whether to commit the press before clearing its identity.
+                const int target = m_downTarget;
+                const bool validPress = m_lbtnDown && captured && m_alertPress.Matches() &&
+                                        PressStillValid(dipX, dipY);
                 const bool wasDragging = m_dragging;
+#ifdef MACDOCK_INTERNAL_VERIFY
+                if (!m_probe)
+#endif
+                    if (captured) ReleaseCapture();
                 m_lbtnDown = false;
                 m_dragging = false;
                 m_pressedOnActionBtn = false;
-                if (wasDragging) {
-                    SaveIslandStateToDisk();
+                m_downTarget = kOutside;
+                m_downShelf.clear();
+                if (!validPress || wasDragging) {
+                    // ReleaseCapture 触发的 WM_CAPTURECHANGED 已保存位置，不能继续执行点击。
                     return 0;
                 }
 
-                const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
-                const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
                 const uint64_t now = GetTickCount64();
-
-                // 检查是否点击了右侧圆形图标水滴 (Circular App-Icon / Split Droplet)
-                if (m_dropletRcDip.right > m_dropletRcDip.left &&
-                    dipX >= m_dropletRcDip.left && dipX <= m_dropletRcDip.right &&
-                    dipY >= m_dropletRcDip.top && dipY <= m_dropletRcDip.bottom) {
+                if (target == kDroplet) {
                     if (IsMsgDropletAlertActive(now)) {
-                        std::wstring dKey, dExe;
+                        std::wstring dKey, dExe, ticket;
                         HWND dHwnd = nullptr;
                         {
                             std::lock_guard<std::mutex> lk(m_hudMutex);
                             dKey = m_msgDropletAppKey;
-                            dExe = m_msgDropletExePath.empty() ? m_wechatExePath : m_msgDropletExePath;
+                            dExe = (dKey == L"wechat" && m_msgDropletExePath.empty()) ? m_wechatExePath : m_msgDropletExePath;
                             dHwnd = m_msgDropletTargetHwnd;
                         }
-                        m_msgDropletPending.store(false);
-                        m_msgDropletExpireMs.store(0);
-                        m_hudExpireMs.store(0);
+                        if (!ClearDropletForApp(dKey, &ticket)) return 0;
                         m_expanded = false;
                         m_hoverConfirmed = false;
                         m_suppressHoverUntilMs = now + 1000;
-                        ActivateMessagingAppSafely(dKey, dHwnd, dExe);
+                        ActivateAppFromIsland(dKey, dHwnd, dExe, ticket);
                     } else {
                         if (!m_shelvedFiles.empty()) m_activeTab = IslandTab::Shelf;
-                        else if (m_pomoRunning) m_activeTab = IslandTab::Pomodoro;
+                        else if (m_focus.running) m_activeTab = IslandTab::Pomodoro;
                         else m_activeTab = IslandTab::System;
                         m_expanded = true;
                     }
@@ -5270,62 +6309,66 @@ private:
                     return 0;
                 }
 
-                for (const auto& b : m_hitBtns) {
-                    if (dipX >= b.rc.left && dipX <= b.rc.right && dipY >= b.rc.top && dipY <= b.rc.bottom) {
-                        HandleButtonClick(b.id);
-                        return 0;
-                    }
+                if (target > 0) {
+                    HandleButtonClick(target);
+                    return 0;
                 }
 
                 // UX-24：点击音乐进度条直接按比例跳转播放进度（SMTC TryChangePlaybackPositionAsync）
-                if ((m_expanded || m_hoverConfirmed) && m_activeTab == IslandTab::Media &&
-                    m_mediaTrackDurationSec > 1.0 && m_mediaTrackRcDip.right > m_mediaTrackRcDip.left &&
-                    dipX >= m_mediaTrackRcDip.left && dipX <= m_mediaTrackRcDip.right &&
-                    dipY >= m_mediaTrackRcDip.top && dipY <= m_mediaTrackRcDip.bottom) {
+                if (target == kMediaSeek) {
                     const double ratio = std::clamp(
                         static_cast<double>(dipX - m_mediaTrackRcDip.left) /
                             static_cast<double>(m_mediaTrackRcDip.right - m_mediaTrackRcDip.left),
                         0.0, 1.0);
-                    const int64_t target100ns = static_cast<int64_t>(std::llround(ratio * m_mediaTrackDurationSec * 10000000.0));
-                    std::thread([target100ns]() {
-                        ScopedWinRtApartment winrtApt(winrt::apartment_type::multi_threaded);
-                        try {
-                            if (auto mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get()) {
-                                if (auto sess = universal_lyrics::SelectBestMediaSession(mgr)) {
-                                    sess.TryChangePlaybackPositionAsync(target100ns).get();
-                                }
+                    const double targetSec = ratio * m_mediaTrackDurationSec;
+                    const int64_t target100ns = static_cast<int64_t>(std::llround(targetSec * 10000000.0));
+                    {
+                        std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+                        if (!m_lyricBridge->lyricTrackKey.empty()) {
+                            m_lyricBridge->media.positionSec = m_lyricBridge->islandTimeline.SyncExternal(
+                                m_lyricBridge->lyricTrackKey, m_lyricBridge->media.playing, targetSec,
+                                m_mediaTrackDurationSec, std::chrono::steady_clock::now());
+                            if (!m_lyricBridge->hostLyricsVisible && !m_lyricBridge->lyricLines.empty()) {
+                                universal_lyrics::PickSyncedLyricAt(m_lyricBridge->lyricLines, targetSec + 0.09,
+                                                                    m_lyricBridge->media.inlineLyric,
+                                                                    m_lyricBridge->media.nextLyric);
                             }
-                        } catch (...) {
+                            m_lyricBridge->mediaUpdated.store(true);
                         }
-                    }).detach();
+                    }
+                    RenderAndPresent();
+                    SeekAsync(target100ns);
                     return 0;
                 }
 
                 if (now < m_hudExpireMs.load()) {
                     HudKind hk = HudKind::None;
                     HWND targetHwnd = nullptr;
-                    std::wstring hKey, hExe;
+                    std::wstring hKey, hExe, ticket;
                     {
                         std::lock_guard<std::mutex> lk(m_hudMutex);
                         hk = m_hudKind;
                         targetHwnd = m_hudTargetHwnd;
                         hKey = m_hudAppKey;
-                        hExe = m_hudAppExePath.empty() ? m_wechatExePath : m_hudAppExePath;
+                        hExe = (hKey == L"wechat" && m_hudAppExePath.empty()) ? m_wechatExePath : m_hudAppExePath;
                     }
-                    m_hudExpireMs.store(0);
-                    m_msgDropletPending.store(false);
-                    m_msgDropletExpireMs.store(0);
+                    if (hk == HudKind::WeChat || hk == HudKind::NewEmail) {
+                        if (!ClearDropletForApp(hKey, &ticket)) return 0;
+                    } else m_hudExpireMs.store(0);
                     m_expanded = false;
                     m_hoverConfirmed = false;
                     m_hoverEnterTickMs = 0;
                     m_suppressHoverUntilMs = now + 1000;
                     if (hk == HudKind::WeChat || hk == HudKind::NewEmail) {
-                        ActivateMessagingAppSafely(
+                        ActivateAppFromIsland(
                             hKey.empty() ? ((hk == HudKind::NewEmail) ? L"mail" : L"wechat") : hKey,
-                            targetHwnd, hExe);
+                            targetHwnd, hExe, ticket);
                     }
                 } else {
                     m_expanded = !m_expanded;
+                    m_hoverConfirmed = false;
+                    m_hoverEnterTickMs = 0;
+                    if (!m_expanded) m_suppressHoverUntilMs = now + 900;
                 }
                 UpdateTargetDimensions();
                 RenderAndPresent();
@@ -5335,6 +6378,16 @@ private:
             case WM_RBUTTONUP: {
                 POINT pt{};
                 GetCursorPos(&pt);
+                const float x=GET_X_LPARAM(lParam)/m_dpiScale, y=GET_Y_LPARAM(lParam)/m_dpiScale;
+                for (const auto& hit : m_hitBtns) {
+                    if (m_controlsReady && (hit.id==410 || hit.id==411) && x>=hit.rc.left && x<=hit.rc.right &&
+                        y>=hit.rc.top && y<=hit.rc.bottom) {
+                        const auto off=std::clamp(m_shelfScrollOffset,0,std::max(0,static_cast<int>(m_shelvedFiles.size())-2));
+                        const size_t idx=static_cast<size_t>(off+hit.id-410);
+                        if (idx<m_shelvedFiles.size()) ShowShelfMenu(m_shelvedFiles[idx],pt);
+                        return 0;
+                    }
+                }
                 ShowNativeRightClickMenu(pt.x, pt.y);
                 return 0;
             }
@@ -5348,22 +6401,12 @@ private:
                 return 0;
 
             case WM_CLOSE:
-                m_workerStop.store(true);
-                if (m_lyricBridge) {
-                    m_lyricBridge->stop.store(true);
-                    m_lyricBridge->hwnd.store(nullptr);
-                }
-                if (m_stopEvent) SetEvent(m_stopEvent);
+                StopWorkers();
                 DestroyWindow(hwnd);
                 return 0;
 
             case WM_DESTROY:
-                m_workerStop.store(true);
-                if (m_lyricBridge) {
-                    m_lyricBridge->stop.store(true);
-                    m_lyricBridge->hwnd.store(nullptr);
-                }
-                if (m_stopEvent) SetEvent(m_stopEvent);
+                StopWorkers();
                 SaveShutdownStateOnce();
                 m_hwnd = nullptr;
                 PostQuitMessage(0);
@@ -5373,6 +6416,9 @@ private:
     }
 
     void HandleButtonClick(int id) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe && id != 501 && id != 201 && id != 202 && id != 203) { m_probe->unexpected = true; return; }
+#endif
         switch (id) {
             case 10:
                 m_activeTab = IslandTab::Media;
@@ -5400,7 +6446,7 @@ private:
             case 91:
             case 92:
                 // Item 1：灵动岛快捷分屏按钮（因本窗 WS_EX_NOACTIVATE，不抢前台应用焦点，主进程直接对当前前台窗分屏）
-                if (HWND hMain = FindWindowW(L"MacDockRenderWindow", nullptr)) {
+                if (HWND hMain = HostWindow(L"MacDockRenderWindow")) {
                     PostMessageW(hMain, kMsgTriggerSplitScreenToMain, (id == 91) ? 1u : 2u, 0);
                 }
                 m_expanded = false;
@@ -5410,25 +6456,60 @@ private:
             case 102:
             case 103: {
                 const int cmdId = id;
-                std::thread([cmdId]() {
-                    bool handled = false;
-                    {
-                        ScopedWinRtApartment winrtApt(winrt::apartment_type::multi_threaded);
-                        try {
-                            auto mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                            if (mgr) {
-                                if (auto sess = universal_lyrics::SelectBestMediaSession(mgr)) {
-                                    if (cmdId == 101) handled = sess.TrySkipPreviousAsync().get();
-                                    else if (cmdId == 102) handled = sess.TryTogglePlayPauseAsync().get();
-                                    else handled = sess.TrySkipNextAsync().get();
-                                }
-                            }
-                        } catch (...) {
-                        }
+                ControlAsync(cmdId);
+                m_forceMediaPoll.store(true, std::memory_order_release);
+                break;
+            }
+            case 104: {
+                // 需求 18：灵动岛音乐红心收藏一键联动（零抢焦点后台联动网易云 Ctrl+Alt+L / QQ音乐 Ctrl+Alt+V / UIA 播放栏红心）
+                std::wstring curTitle, curArtist, curSource;
+                {
+                    std::lock_guard<std::mutex> lk(m_lyricBridge->mutex);
+                    curTitle = m_lyricBridge->media.title;
+                    curArtist = m_lyricBridge->media.artist;
+                    curSource = m_lyricBridge->media.sourceApp;
+                }
+                if (curTitle.empty()) {
+                    TriggerHud(HudKind::MusicFavorite, L"🎵 当前暂无正在播放的歌曲", 0, 2000);
+                    break;
+                }
+                m_heartPulseSpr.target = 1.28f;
+                const bool prevLiked = IsCurrentTrackLiked(curTitle, curArtist);
+                const bool ownsCtrlAltL = m_macdockOwnsCtrlAltL.load(std::memory_order_acquire);
+                auto bridge = m_lyricBridge;
+                if (!bridge) break;
+                std::thread([bridge, curTitle, curArtist, curSource, prevLiked, ownsCtrlAltL]() {
+                    ScopedWinRtApartment winrtApt(winrt::apartment_type::multi_threaded);
+                    const auto res =
+                        music_favorite::TriggerMusicFavoriteToggle(curSource, prevLiked, ownsCtrlAltL);
+                    if (bridge->stop.load(std::memory_order_acquire)) return;
+                    SharedLyricBridge::PendingFavoriteResult out;
+                    if (res.status == music_favorite::FavoriteTriggerStatus::TriggeredViaGlobalHotkey ||
+                        res.status == music_favorite::FavoriteTriggerStatus::TriggeredViaUiaControl) {
+                        const bool nowLiked = res.knownLikedState ? res.isNowLiked : !prevLiked;
+                        out.updateLiked = true;
+                        out.title = curTitle;
+                        out.artist = curArtist;
+                        out.nowLiked = nowLiked;
+                        out.tip = (nowLiked ? L"❤️ 已喜欢 · " : L"🤍 已取消喜欢 · ") + curTitle;
+                        out.durationMs = 2100;
+                    } else if (res.player == music_favorite::MusicPlayerKind::NetEaseCloudMusic) {
+                        out.tip = L"💡 请在网易云设置开启「全局快捷键」(Ctrl+Alt+L) 或保留主窗最小化";
+                        out.durationMs = 3000;
+                    } else if (res.player == music_favorite::MusicPlayerKind::QQMusic) {
+                        out.tip = L"💡 请在 QQ 音乐设置开启「全局热键」(Ctrl+Alt+V) 或保留主窗最小化";
+                        out.durationMs = 3000;
+                    } else {
+                        out.tip = L"💡 请将音乐播放器保持窗口最小化（勿彻底隐藏）以支持后台红心";
+                        out.durationMs = 2800;
                     }
-                    if (!handled) {
-                        SendMediaKey(cmdId == 101 ? VK_MEDIA_PREV_TRACK
-                                                  : (cmdId == 102 ? VK_MEDIA_PLAY_PAUSE : VK_MEDIA_NEXT_TRACK));
+                    {
+                        std::lock_guard<std::mutex> lk(bridge->favMutex);
+                        bridge->pendingFavorites.push_back(std::move(out));
+                    }
+                    bridge->mediaUpdated.store(true);
+                    if (HWND hw = bridge->hwnd.load(); hw && !bridge->stop.load(std::memory_order_acquire)) {
+                        PostMessageW(hw, kMsgLyricUpdated, 0, 0);
                     }
                 }).detach();
                 break;
@@ -5436,42 +6517,35 @@ private:
             case 501: {
                 // 点击来消息 / 新邮件「查看 ↗」胶囊：立即收起提醒与右侧圆形图标，精准唤醒目标软件！
                 HWND targetHwnd = nullptr;
-                std::wstring hKey, hExe;
+                std::wstring hKey, hExe, ticket;
                 {
                     std::lock_guard<std::mutex> lk(m_hudMutex);
                     targetHwnd = m_hudTargetHwnd;
                     hKey = m_hudAppKey;
-                    hExe = m_hudAppExePath.empty() ? m_wechatExePath : m_hudAppExePath;
+                    hExe = (hKey == L"wechat" && m_hudAppExePath.empty()) ? m_wechatExePath : m_hudAppExePath;
                 }
-                m_hudExpireMs.store(0);
-                m_msgDropletPending.store(false);
-                m_msgDropletExpireMs.store(0);
+                if (!ClearDropletForApp(hKey, &ticket)) break;
                 m_expanded = false;
                 m_hoverConfirmed = false;
                 m_hoverEnterTickMs = 0;
                 m_suppressHoverUntilMs = GetTickCount64() + 1000;
-                ActivateMessagingAppSafely(hKey.empty() ? L"wechat" : hKey, targetHwnd, hExe);
+                ActivateAppFromIsland(hKey.empty() ? L"wechat" : hKey, targetHwnd, hExe, ticket);
                 break;
             }
-            case 201:
-                if (m_pomoRunning) {
-                    const uint64_t now = GetTickCount64();
-                    const int elapsed = static_cast<int>((now - m_pomoStartTickMs) / 1000ULL);
-                    m_pomoRemainingSec = std::max(0, m_pomoBaseSec - elapsed);
-                    m_pomoBaseSec = m_pomoRemainingSec;
-                    m_pomoRunning = false;
-                } else {
-                    if (m_pomoRemainingSec <= 0) m_pomoRemainingSec = 25 * 60;
-                    m_pomoBaseSec = m_pomoRemainingSec;
-                    m_pomoStartTickMs = GetTickCount64();
-                    m_pomoRunning = true;
-                }
+            case 201: {
+                const auto now=GetTickCount64();
+                if (!FinishFocusIfDue(now)) m_focus.Toggle(now);
                 break;
+            }
             case 202:
-                m_pomoRunning = false;
-                m_pomoRemainingSec = 25 * 60;
-                m_pomoBaseSec = 25 * 60;
+                m_focus.Reset();
                 break;
+            case 203: {
+                const auto now=GetTickCount64();
+                if (!FinishFocusIfDue(now) && !m_focus.AddMinute(now))
+                    TriggerHud(HudKind::ShelfAdded,L"计时最长为 180 分钟",100,1500);
+                break;
+            }
             case 301:
                 ResetCustomPosition();
                 UpdateMonitorDpi();
@@ -5479,12 +6553,7 @@ private:
                 break;
             case 302:
                 PersistEnabledToConfig(false);
-                m_workerStop.store(true);
-                if (m_lyricBridge) {
-                    m_lyricBridge->stop.store(true);
-                    m_lyricBridge->hwnd.store(nullptr);
-                }
-                if (m_stopEvent) SetEvent(m_stopEvent);
+                StopWorkers();
                 PostQuitMessage(0);
                 return;
             case 303:
@@ -5510,8 +6579,8 @@ private:
                 const size_t idx = static_cast<size_t>(std::clamp(m_shelfScrollOffset, 0, maxOff)) +
                                    static_cast<size_t>(id - 410);
                 if (idx < m_shelvedFiles.size()) {
-                    CopyFilesToClipboardHdrop(m_hwnd, {m_shelvedFiles[idx]});
-                    TriggerHud(HudKind::ShelfAdded, L"📋 已复制该文件到剪贴板 (Ctrl+V)", 100, 1800);
+                    const bool copied=CopyFilesToClipboardHdrop(m_hwnd, {m_shelvedFiles[idx]});
+                    TriggerHud(HudKind::ShelfAdded, copied ? L"文件已复制 · Ctrl+V 粘贴" : L"未能复制文件", 100, 1800);
                 }
                 break;
             }
@@ -5520,8 +6589,77 @@ private:
         RenderAndPresent();
     }
 
+    static std::wstring BuildLikedTrackKey(const std::wstring& title, const std::wstring& artist) {
+        const std::wstring t = universal_lyrics::ToLowerCopy(universal_lyrics::TrimCopy(title));
+        const std::wstring a = universal_lyrics::ToLowerCopy(universal_lyrics::TrimCopy(artist));
+        return t.empty() ? L"" : (t + L"|" + a);
+    }
+
+    bool IsCurrentTrackLiked(const std::wstring& title, const std::wstring& artist) const {
+        const std::wstring k = BuildLikedTrackKey(title, artist);
+        if (k.empty()) return false;
+        std::lock_guard<std::mutex> lk(m_likedMutex);
+        return m_likedTracks.find(k) != m_likedTracks.end();
+    }
+
+    void SetCurrentTrackLiked(const std::wstring& title, const std::wstring& artist, bool liked) {
+        const std::wstring k = BuildLikedTrackKey(title, artist);
+        if (k.empty()) return;
+        std::lock_guard<std::mutex> lk(m_likedMutex);
+        if (liked) {
+            if (m_likedTracks.insert(k).second) {
+                m_likedTracksOrder.push_back(k);
+                while (m_likedTracksOrder.size() > 400) {
+                    m_likedTracks.erase(m_likedTracksOrder.front());
+                    m_likedTracksOrder.erase(m_likedTracksOrder.begin());
+                }
+            }
+        } else {
+            m_likedTracks.erase(k);
+            m_likedTracksOrder.erase(
+                std::remove(m_likedTracksOrder.begin(), m_likedTracksOrder.end(), k),
+                m_likedTracksOrder.end());
+        }
+    }
+
+    void ActivateAppFromIsland(const std::wstring& appKey, HWND preferredHwnd, const std::wstring& exePathFallback,
+                               const std::wstring& ticket) {
+        namespace na = notification_activation;
+        auto source = na::Source(exePathFallback);
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (m_probe) {
+            if (preferredHwnd) m_probe->unexpected = true;
+            ++m_probe->requests;
+            m_probe->key = appKey;
+            m_probe->ticket = ticket;
+            m_probe->route = na::ChooseRoute(appKey, source, false);
+            m_probe->source = std::move(source);
+            return;  // no Shell, desktop, pipe, notification or application operation
+        }
+#endif
+        const bool matched = source.kind == na::Kind::Executable && na::MatchesWindow(preferredHwnd, source.value);
+        auto route = na::ChooseRoute(appKey, source, matched);
+        if (route == na::Route::Relay) {
+            // A host ticket with no independently verified window must not become a local launch.
+            if (!ticket.empty()) {
+                if (!SendHostPipeFrame(island_ipc::BuildConfigSetStrFrame(L"wakeTrayApp", ticket))) {
+                    TriggerHud(HudKind::ShelfAdded, L"通知操作未送达，请从应用打开", 0, 3000);
+                }
+                return;
+            }
+            route = na::IsMessenger(appKey) ? na::Route::Messenger : na::Route::Direct;
+        }
+        if (route == na::Route::Direct) {
+            na::OpenAsync(m_hwnd, std::move(source));
+            return;
+        }
+        ActivateMessagingAppSafely(m_hwnd, appKey, matched ? preferredHwnd : nullptr,
+                                     source.kind == na::Kind::Executable ? source.value : L"");
+    }
+
     HINSTANCE m_hInst = nullptr;
     HWND m_hwnd = nullptr;
+    island_ipc::ManagedLaunch m_managed{};
     HANDLE m_stopEvent = nullptr;
     HANDLE m_highResTimer = nullptr;
     LARGE_INTEGER m_qpcFreq{};
@@ -5558,6 +6696,10 @@ private:
     bool m_lbtnDown = false;
     bool m_dragging = false;
     bool m_pressedOnActionBtn = false;
+    bool m_controlsReady = false;
+    int m_downTarget = kOutside;
+    int m_downShelfOffset = 0;
+    std::vector<std::wstring> m_downShelf;
     float m_cursorDipX = -100.0f;
     float m_cursorDipY = -100.0f;
     uint64_t m_suppressHoverUntilMs = 0;
@@ -5581,8 +6723,9 @@ private:
     std::atomic<int> m_compactMode{static_cast<int>(CompactMode::TimeCpu)};
     bool m_autoCollapse = true;
     bool m_autoLineMode = true;
-    bool m_clickOnlyExpand = true;  // 需求 9：默认仅点击展开，鼠标悬停不再自动爆展灵动岛干扰稳定点击！
+    bool m_clickOnlyExpand = false;  // 保留用户已保存的仅点击展开偏好。
     bool m_inGameOrFullscreen = false;
+    island_ipc::HostFullscreen m_hostMode;
     uint64_t m_idleSinceMs = 0;
     std::atomic<bool> m_wechatAlertEnabled{true};
     bool m_gameModeAutoDetect = true;
@@ -5596,6 +6739,7 @@ private:
     Spring1D m_expandSpr;
     Spring1D m_dropletSpr;
     Spring1D m_lineSpr;
+    Spring1D m_heartPulseSpr{1.0f, 0.0f, 1.0f};
     Spring1D m_winXSpr;
     Spring1D m_winYSpr;
     D2D1_RECT_F m_pillRcDip{};
@@ -5609,12 +6753,10 @@ private:
     std::vector<std::wstring> m_shelvedFiles;
     int m_shelfScrollOffset = 0;
 
-    bool m_pomoRunning = false;
-    int m_pomoRemainingSec = 25 * 60;
-    int m_pomoBaseSec = 25 * 60;
-    uint64_t m_pomoStartTickMs = 0;
+    veyrell::FocusTimer m_focus;
 
     std::atomic<bool> m_workerStop{false};
+    std::shared_ptr<media_stop::Event> m_mediaStop=std::make_shared<media_stop::Event>();
     std::thread m_mediaThread;
     std::shared_ptr<SharedLyricBridge> m_lyricBridge = std::make_shared<SharedLyricBridge>();
     std::atomic<bool> m_mediaPlaying{false};
@@ -5650,6 +6792,11 @@ private:
     };
     std::unordered_map<std::wstring, ImAudioState> m_imAudioStates;
 
+    island_inbox::Inbox m_inbox;
+    bool m_dnd = false, m_quiet = false;
+    int m_quietStart = 1320, m_quietEnd = 480;
+    std::vector<std::wstring> m_muted;
+    notification_activation::AlertPress m_alertPress;
     std::mutex m_hudMutex;
     HudKind m_hudKind = HudKind::None;
     std::atomic<int> m_hudKindAtomic{0};
@@ -5664,7 +6811,6 @@ private:
     std::wstring m_msgDropletAppName;
     std::wstring m_msgDropletExePath;
     HWND m_msgDropletTargetHwnd = nullptr;
-    bool m_dropletIconDirty = false;
     std::atomic<bool> m_msgDropletPending{false};
     std::atomic<uint64_t> m_msgDropletExpireMs{0};
 
@@ -5676,8 +6822,48 @@ private:
     std::unordered_map<uintptr_t, int> m_lastWeChatWinUnread;
     std::atomic<uint64_t> m_lastAlertTriggerMs{0};
     std::atomic<uint64_t> m_hudExpireMs{0};
+    mutable island_state::Document m_stateDocument;
     bool m_shutdownStateSaved = false;
+    bool m_useAppleFont = true;
+    std::thread m_pipeThread;
+    island_ipc::ClientWriter m_pipeWriter;
+    std::atomic<uint64_t> m_lastHostMediaMs{0};
+    std::atomic<uint32_t> m_lastHostArtRev{0};
+    std::atomic<bool> m_forceMediaPoll{false};
+    std::atomic<bool> m_macdockOwnsCtrlAltL{false};
+    bool m_screenshotPassThrough = false;
+    mutable std::mutex m_likedMutex;
+    std::unordered_set<std::wstring> m_likedTracks;
+    std::vector<std::wstring> m_likedTracksOrder;
+    island_inbox::PendingFrames m_pipeActions;
 };
+
+#ifdef MACDOCK_INTERNAL_VERIFY
+#include "../../tests/IslandClientProbe.inl"
+#endif
+
+void PruneOldIslandCrashDumps(const std::wstring& crashDir, size_t maxKeep = 5) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((crashDir + L"\\island_crash_*.dmp").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    struct DmpItem {
+        std::wstring path;
+        uint64_t ft = 0;
+    };
+    std::vector<DmpItem> files;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const uint64_t ft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            fd.ftLastWriteTime.dwLowDateTime;
+        files.push_back({crashDir + L"\\" + fd.cFileName, ft});
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    if (files.size() <= maxKeep) return;
+    std::sort(files.begin(), files.end(), [](const DmpItem& a, const DmpItem& b) { return a.ft > b.ft; });
+    for (size_t i = maxKeep; i < files.size(); ++i) {
+        DeleteFileW(files[i].path.c_str());
+    }
+}
 
 LONG WINAPI IslandCrashFilter(EXCEPTION_POINTERS* ep) {
     struct IslandMinidumpExcParam {
@@ -5686,16 +6872,23 @@ LONG WINAPI IslandCrashFilter(EXCEPTION_POINTERS* ep) {
         BOOL clientPointers;
     };
     using MiniDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, const IslandMinidumpExcParam*, const void*, const void*);
-    PWSTR localRaw = nullptr;
     std::wstring crashDir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &localRaw)) && localRaw) {
-        crashDir = std::wstring(localRaw) + L"\\MacDock\\crashes";
+    wchar_t overrideDir[MAX_PATH * 2]{};
+    const DWORD ovLen = GetEnvironmentVariableW(L"MACDOCK_DATA_DIR", overrideDir, ARRAYSIZE(overrideDir));
+    if (ovLen > 0 && ovLen < ARRAYSIZE(overrideDir)) {
+        crashDir = std::wstring(overrideDir, ovLen) + L"\\crashes";
+    } else {
+        PWSTR localRaw = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &localRaw)) && localRaw) {
+            crashDir = std::wstring(localRaw) + L"\\MacDock\\crashes";
+        }
+        if (localRaw) CoTaskMemFree(localRaw);
     }
-    if (localRaw) CoTaskMemFree(localRaw);
     if (crashDir.empty()) return EXCEPTION_CONTINUE_SEARCH;
 
     SHCreateDirectoryExW(nullptr, crashDir.c_str(), nullptr);
-    HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
+    PruneOldIslandCrashDumps(crashDir, 5);
+    HMODULE hDbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hDbg) return EXCEPTION_CONTINUE_SEARCH;
     auto pWrite = reinterpret_cast<MiniDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
     if (pWrite) {
@@ -5720,34 +6913,64 @@ LONG WINAPI IslandCrashFilter(EXCEPTION_POINTERS* ep) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    // 进程级 CWE-427 DLL 劫持防护：仅信任 System32 解析隐式/显式系统 DLL
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (cmdLine && wcsstr(cmdLine, L"--macdock-island-offline-verify") != nullptr) {
+#ifdef MACDOCK_INTERNAL_VERIFY
+        if (wcscmp(cmdLine, L"--macdock-island-offline-verify") == 0) {
+            fixture_boundary::Seal();
+            return VerifyIslandOffline(hInst);
+        }
+#endif
+        return ERROR_INVALID_PARAMETER;
+    }
+#ifdef MACDOCK_INTERNAL_VERIFY
+    // An offline diagnostic binary is never an alternative entry point to
+    // the real desktop. Even a malformed or missing switch must fail closed.
+    return ERROR_INVALID_PARAMETER;
+#else
+    // A fixture must never fall back to production when the switch is missing or misspelled.
+    if (GetEnvironmentVariableW(L"MACDOCK_ISOLATED_FIXTURE", nullptr, 0)) return ERROR_ACCESS_DENIED;
     SetUnhandledExceptionFilter(&IslandCrashFilter);
-    if (cmdLine && wcsstr(cmdLine, L"--stop") != nullptr) {
-        if (HANDLE hEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, kStopEventName)) {
-            SetEvent(hEv);
-            CloseHandle(hEv);
+    session_shutdown::Configure(session_shutdown::kIsland);
+    const std::wstring_view command = cmdLine ? cmdLine : L"";
+    island_ipc::ManagedLaunch managed;
+    island_ipc::NativeHandle owner, stop;
+    if (command.starts_with(island_ipc::ManagedLaunch::kPrefix)) {
+        if (!island_ipc::ManagedLaunch::Parse(command, managed)) return ERROR_INVALID_PARAMETER;
+        DWORD flags = 0;
+        for (const auto handle : {managed.parent, managed.stop}) {
+            if (!GetHandleInformation(handle, &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
+                !SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0)) return ERROR_INVALID_HANDLE;
         }
-        if (HWND hExisting = FindWindowW(kIslandWndClass, nullptr)) {
-            PostMessageW(hExisting, WM_CLOSE, 0, 0);
-        }
+        owner.reset(managed.parent);
+        stop.reset(managed.stop);
+        if (!managed.Active()) return 0;
+    } else if (command == L"--stop") {
+        const HWND existing = MatchingManualIsland();
+        if (existing) PostMessageW(existing, WM_CLOSE, 0, 0);
         return 0;
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        // 当用户点击固定在 Dock 栏上的「灵动岛」应用图标时，若灵动岛已在运行，则直接通知它丝滑展开 / 收起面板！
-        if (HWND hExisting = FindWindowW(kIslandWndClass, nullptr)) {
-            if (cmdLine && wcsstr(cmdLine, L"--anchor-dock") != nullptr) {
-                PostMessageW(hExisting, kMsgSwitchAnchor, 1, 0);
-            } else if (cmdLine && wcsstr(cmdLine, L"--anchor-top") != nullptr) {
-                PostMessageW(hExisting, kMsgSwitchAnchor, 0, 0);
-            } else {
-                PostMessageW(hExisting, kMsgToggleExpand, 0, 0);
+    const auto mutexName = island_ipc::ResolveMutexName();
+    island_ipc::NativeHandle mutex(CreateMutexW(nullptr, TRUE, mutexName.c_str()));
+    if (!mutex) return ERROR_OPEN_FAILED;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (!managed.parent) {
+            if (HWND existing = MatchingManualIsland()) {
+                if (command == L"--anchor-dock") PostMessageW(existing, kMsgSwitchAnchor, 1, 0);
+                else if (command == L"--anchor-top") PostMessageW(existing, kMsgSwitchAnchor, 0, 0);
+                else PostMessageW(existing, kMsgToggleExpand, 0, 0);
             }
+            return 0;
         }
-        CloseHandle(hMutex);
-        return 0;
+        // A previous host may be exiting. Do not toggle or kill the existing
+        // instance. Only proceed after receiving mutex ownership ourselves.
+        HANDLE handles[] = {managed.stop, managed.parent, mutex.get()};
+        const auto ready = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 1200);
+        if ((ready != WAIT_OBJECT_0 + 2 && ready != WAIT_ABANDONED_0 + 2) || !managed.Active()) return 0;
     }
 
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -5755,12 +6978,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     int code = 0;
     {
         StandaloneIslandApp app;
-        if (app.Initialize(hInst)) {
+        if (app.Initialize(hInst, managed)) {
             code = app.RunMessageLoop();
         }
     }
 
     if (SUCCEEDED(hr)) CoUninitialize();
-    if (hMutex) CloseHandle(hMutex);
+    ReleaseMutex(mutex.get());
     return code;
+#endif
 }

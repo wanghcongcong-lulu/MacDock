@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "app/Config.h"
+#include "ui/DockLooks.h"
+#include "render/GlassOptics.h"
 #include "app/Theme.h"
 #include "render/GlassSurfaceWindow.h"
 #include "shell/BugReportService.h"
@@ -62,6 +64,14 @@ struct SettingsCallbacks {
 
     // v3.6.1 读取近期发送过通知的应用名称列表（供「按应用静默」黑名单一键勾选）
     std::function<std::vector<std::wstring>()> onQueryKnownNotifApps;
+
+    // Item 26 重新打开交互式核心功能引导（含「偏好设置」入口位置与开启方式指引）
+    std::function<void()> onOpenOnboarding;
+    // 导入预设需要明确的同步保存结果，普通实时预览仍走 onConfigChanged。
+    std::function<bool(const DockConfig&)> onImportPreset;
+    // 仅设置页主动编辑热键时，注册与写盘均成功才返回空串。
+    std::function<std::wstring(const DockConfig&)> onCommitHotkeys;
+    std::function<std::wstring()> onQueryHotkeyWarning;
 };
 
 // MacDock v3.5.1 旗舰 10 分栏系统偏好设置中心（开发者：爱运动的Cc）：
@@ -80,10 +90,13 @@ public:
     void Minimize();
     void Hide();
     void ReleaseSurfaces();
+    void RebuildAfterDeviceLoss(const Theme& theme);
     void ApplyTheme(const Theme& theme);
     void SyncConfig(const DockConfig& config);
     void RefreshDynamicPanels();
+    void PollInstallerStatus();
     bool IsVisible() const { return m_visible; }
+    bool NotifyHotkeyCollision();
     bool IsWindowMinimized() const { return m_hwnd && ::IsIconic(m_hwnd) != FALSE; }
     HWND Hwnd() const { return m_hwnd; }
 
@@ -126,6 +139,7 @@ private:
         bool secretMask = false;
         bool multiline = false;
         std::wstring payload;
+        bool disabled = false;
     };
 
     struct InfoLine {
@@ -135,7 +149,7 @@ private:
         bool insideCard = false;
     };
 
-    struct CardDivider {
+    struct RowDivider {
         float x1 = 0.0f;
         float x2 = 0.0f;
         float yDip = 0.0f;
@@ -161,6 +175,7 @@ private:
     void BuildLayout();
     bool UpdatePanelHeightForMonitor(HMONITOR mon);
     void RecreateTextFormats();
+    void RebuildPresentation(HMONITOR targetMon);
     void CenterOnCurrentMonitor();
     void RedrawContent();
     void LoadDonationQrBitmaps();
@@ -187,15 +202,19 @@ private:
     std::wstring FormatSliderValue(int id, float value) const;
     std::wstring GetTextInputValue(int id) const;
     void SetTextInputValue(int id, const std::wstring& val, bool persist);
-    std::wstring* HotkeyFieldForSlot(int slot);
-    const std::wstring* HotkeyFieldForSlot(int slot) const;
+    static std::wstring* HotkeyFieldForSlot(DockConfig& config, int slot);
+    void CommitHotkeyEdit(DockConfig proposed, std::wstring success = {}, int slot = -1);
     bool HandleHotkeyRecordKey(WPARAM wParam);
     void UpdateSliderFromDipX(int controlIdx, float dipX, bool persist);
     int HitTestControl(float dipX, float dipY) const;
 
     void LoadEmailDraftFromSelection();
     void ApplyWeatherCitySearch(const std::wstring& rawCity);
-    void JumpToSearchResult(const SettingsSearchHit& hit);
+    void JumpToSearchResult(SettingsSearchHit hit);
+    void NavigateSettings(int tab, float scroll=0.f, bool remember=true);
+    void BrowseSettings(bool forward);
+    void EndSettingsSearch();
+    void HighlightSearchResult(int index);
     std::vector<SettingsSearchHit> QuerySettingsSearch(const std::wstring& query) const;
 
     HWND m_hwnd = nullptr;
@@ -215,7 +234,7 @@ private:
     winrt::com_ptr<IDWriteTextFormat> m_subFmt;
     winrt::com_ptr<IDWriteTextFormat> m_valueFmt;
     winrt::com_ptr<IDWriteTextFormat> m_centerFmt;
-    winrt::com_ptr<IDWriteTextFormat> m_tabFmt;
+    winrt::com_ptr<IDWriteTextFormat> m_tabFmt, m_selectedTabFmt;
     winrt::com_ptr<IDWriteTextFormat> m_smallCenterFmt;
 
     IconBitmap m_wechatQrBmp;
@@ -227,6 +246,8 @@ private:
     bool m_visible = false;
     bool m_autoStart = false;
     int m_activeTab = 0;  // 0..9 十大分栏
+    bool m_awaitingInstallerStatus = false;
+    ULONGLONG m_lastInstallerStatusPoll = 0;
     int m_selectedAiIdx = 0;
     std::wstring m_draftAiTotal;
     std::wstring m_draftAiUsed;
@@ -244,6 +265,12 @@ private:
     std::wstring m_weatherCityDraft;
     std::wstring m_weatherSearchHint;
     std::vector<SettingsSearchHit> m_searchHits;
+    int m_searchSelection=0;
+    float m_beforeSearchScroll=0.f;
+    struct Location { int tab; float scroll; };
+    std::deque<Location> m_back, m_forward;
+    struct Press { int id=-1, segment=-1; std::wstring payload, label; };
+    Press m_press, m_rightPress;
     bool m_showAdminLoginBox = false;
     std::wstring m_bugLocalHint;
     std::vector<BugImageAttachment> m_bugAttachments;
@@ -252,6 +279,7 @@ private:
     int m_focusedInputId = 0;
     int m_recordingHotkeySlot = -1;
     std::wstring m_hotkeyRecordHint;
+    int m_hotkeyFeedbackSlot = -1;
     text_edit::TextEditState m_editState;
     text_edit::DrawEditResult m_lastCaretRes{};
     bool m_caretBlinkOn = true;
@@ -264,6 +292,7 @@ private:
 
     Theme m_theme{};
     DockConfig m_config{};
+    dock_looks::History m_lookHistory;
     float m_dpiScale = 1.0f;
 
     float m_panelW = 890.0f;
@@ -273,13 +302,14 @@ private:
     float m_scrollDip = 0.0f;
     float m_maxScrollDip = 0.0f;
 
-    std::vector<RectF> m_cardRects;
-    std::vector<CardDivider> m_cardDividers;
+    std::vector<RowDivider> m_rowDividers;
     std::vector<std::pair<std::wstring, float>> m_sectionHeaders;
     std::vector<InfoLine> m_infoLines;
     std::vector<ControlItem> m_controls;
 
     int m_hoverCtrl = -1;
+    LiquidGlass::optics::Transition m_lensTravel;
+    bool m_lensIsTab = false;
     bool m_hoverTrafficGroup = false;
     int m_activeSliderCtrl = -1;
     bool m_draggingWindow = false;

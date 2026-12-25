@@ -36,7 +36,7 @@ public:
     void Toggle(const DockConfig& cfg, HMONITOR monitor, float dpiScale, const Theme& theme);
     void ApplyTheme(const Theme& theme);
     void SyncConfig(const DockConfig& cfg);
-    void ReleaseSurfaces() { m_glass.ReleaseSurfaces(); }
+    void ReleaseSurfaces();
 
     bool IsVisible() const { return m_visible; }
     bool IsEngineRunning() const;
@@ -80,6 +80,10 @@ private:
         AndroidNavHome,
         AndroidNavRecents,
         AndroidNavPower,
+        AndroidDirectTextInput,
+        AndroidDirectTextSendBtn,
+        AndroidKeyboardModeBtn,
+        AndroidFoldKeyboardBtn,
     };
 
     struct BtnZone {
@@ -108,12 +112,16 @@ private:
     void ConnectAndroidWirelessAsync(const std::wstring& rawAddr);
     void PairAndroidWirelessAsync(const std::wstring& rawPairAddr, const std::wstring& rawPairCode);
     void SendAndroidKeyEventAsync(int androidKeyCode);
+    void SendAndroidDirectTextAsync(const std::wstring& rawText);
+    HWND FindActiveVideoWindowHwnd() const;
+    void SyncDirectInputImePosition();
     void SetFoldedState(bool folded, bool byUser);
     void ReconfigureCardGeometry(bool preserveTopRight = true);
     void Redraw();
     void ApplyVideoWindowStayOnTop(bool stayOnTop);
-    bool ConfigureFirewallRuleElevated(HWND ownerHwnd, const std::wstring& exePath);
+    void ConfigureFirewallRuleElevatedAsync(HWND ownerHwnd, const std::wstring& exePath);
     void EnsureFirewallRuleAsync(const std::wstring& exePath);
+    std::wstring BestDeviceLabelForUi() const;
 
     HWND m_hwnd = nullptr;
     GlassSurfaceWindow m_glass;
@@ -134,10 +142,13 @@ private:
     bool m_folded = false;
     bool m_userExpandedOverride = false;
     bool m_editingAndroidIp = false;
-    int m_editingAndroidField = 0;  // 0=无, 1=连接 IP:端口, 2=配对 IP:端口, 3=6位配对码
+    int m_editingAndroidField = 0;  // 0=无, 1=连接 IP:端口, 2=配对 IP:端口, 3=6位配对码, 4=电脑键盘中英文直输栏
     bool m_editSelectAll = false;
     std::wstring m_androidPairAddr;
     std::wstring m_androidPairCode;
+    std::wstring m_directInputText;
+    std::wstring m_directInputImeComp;
+    D2D1_RECT_F m_directInputDipRect{18.0f, 412.0f, 304.0f, 442.0f};
     std::wstring m_preferredWirelessEndpoint;
     HitId m_hoverId = HitId::None;
     std::vector<BtnZone> m_zones;
@@ -158,5 +169,7 @@ private:
     DWORD m_enginePid = 0;
     MirrorPlatform m_runningPlatform = MirrorPlatform::IPhone;
     bool m_firewallConfigured = false;
+    bool m_adbUsed = false;
     int m_lastAdaptedVideoOrientation = 0;  // 0: unknown, 1: portrait, 2: landscape
+    std::shared_ptr<std::atomic<bool>> m_firewallBusy = std::make_shared<std::atomic<bool>>(false);
 };

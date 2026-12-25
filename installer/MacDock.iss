@@ -1,6 +1,7 @@
 ; MacDock for Windows - Inno Setup 安装包脚本（需 Inno Setup 6+ 编译）
 #define MyAppName "MacDock"
-#define MyAppVersion "3.4.2"
+; 仅供历史 Inno 兼容；本轮安装包必须由 setup_main.cpp + 内嵌载荷构建。
+#define MyAppVersion "4.3.1"
 #define MyAppPublisher "爱运动的Cc"
 #define MyAppExeName "MacDock.exe"
 

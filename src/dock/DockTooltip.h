@@ -37,7 +37,8 @@ class GraphicsDevice;
 class DockTooltip {
 public:
     void Initialize(CompositionHost& host, GraphicsDevice& gfx,
-                    const wuc::CompositionBackdropBrush& hostBackdrop, bool backdropSupported);
+                    const wuc::CompositionBackdropBrush& hostBackdrop, bool backdropSupported,
+                    const Theme* initialTheme = nullptr);
     void RebuildResources(float dpiScale, const Theme& theme,
                           const wuc::CompositionBackdropBrush& hostBackdrop, bool backdropSupported);
     void ApplyTheme(const Theme& theme);

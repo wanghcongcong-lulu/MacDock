@@ -663,13 +663,107 @@
   renderMusic();
   applyDisplayVisuals();
 
-  /* ---------------- 5. 唯一版本清单 /version.json 动态强一致同步 ---------------- */
-  let currentQuarkUrl = "https://pan.quark.cn/s/5cda6f6ae11d";
+  /* ---------------- 5. 唯一版本清单 /version.json 动态强一致同步 + WorkBuddy 风格多平台下载浮层 ---------------- */
+  let currentQuarkUrl = "https://pan.quark.cn/s/0ad379d5001c";
   let currentQuarkCode = "";
   let currentQuarkToken = "";
-  let currentBaiduUrl = "https://pan.baidu.com/s/17rabgHIWMRt87PayMdm5WA?pwd=985q";
-  let currentBaiduCode = "985q";
-  let currentSetupPkgName = "MacDock-Setup-4.0.2-x64.exe";
+  let currentBaiduUrl = "https://pan.baidu.com/s/1L8-0u0ly9YJyd0B-lbi1iA?pwd=6yhe";
+  let currentBaiduCode = "6yhe";
+  let currentLinuxQuarkUrl = "https://pan.quark.cn/s/3a7f7feee5af";
+  let currentLinuxBaiduUrl = "https://pan.baidu.com/s/1mpPsZjQTjxiyIziqaCB8iQ?pwd=sh4q";
+  let currentLinuxBaiduCode = "sh4q";
+  let currentSetupPkgName = "MacDock-Setup-4.3.1-x64.exe";
+
+  // 自动识别当前访客桌面操作系统（Windows / Linux），高亮「当前设备」并默认展开对应平台
+  const ua = (navigator.userAgent || "").toLowerCase();
+  const detectedOs = ua.includes("linux") && !ua.includes("android") ? "linux" : "windows";
+  document.querySelectorAll("[data-current-os]").forEach((badge) => {
+    badge.hidden = badge.getAttribute("data-current-os") !== detectedOs;
+  });
+
+  // WorkBuddy 风格悬浮平台选择器交互（支持悬停打开 + 点击切换 + 平台二级手风琴展开）
+  document.querySelectorAll("[data-dl-picker]").forEach((anchor) => {
+    const trigger = anchor.querySelector(".dl-picker-trigger");
+    const groups = anchor.querySelectorAll(".dpp-platform-group");
+    let closeTimer = null;
+
+    const setOpen = (open) => {
+      clearTimeout(closeTimer);
+      anchor.classList.toggle("is-open", open);
+      if (trigger) trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+
+    // 默认展开当前设备所属平台
+    groups.forEach((g) => {
+      g.classList.toggle("is-open", g.getAttribute("data-platform") === detectedOs);
+    });
+
+    anchor.addEventListener("mouseenter", () => {
+      if (window.innerWidth > 860) setOpen(true);
+    });
+    anchor.addEventListener("mouseleave", () => {
+      if (window.innerWidth > 860) {
+        clearTimeout(closeTimer);
+        closeTimer = setTimeout(() => setOpen(false), 180);
+      }
+    });
+
+    if (trigger) {
+      trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !anchor.classList.contains("is-open");
+        document.querySelectorAll("[data-dl-picker]").forEach((other) => {
+          if (other !== anchor) other.classList.remove("is-open");
+        });
+        setOpen(willOpen);
+      });
+    }
+
+    anchor.querySelectorAll("[data-platform-toggle]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const targetPlat = btn.getAttribute("data-platform-toggle");
+        groups.forEach((g) => {
+          if (g.getAttribute("data-platform") === targetPlat) {
+            g.classList.toggle("is-open");
+          } else {
+            g.classList.remove("is-open");
+          }
+        });
+      });
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("[data-dl-picker]")) {
+      document.querySelectorAll("[data-dl-picker]").forEach((a) => {
+        a.classList.remove("is-open");
+        const t = a.querySelector(".dl-picker-trigger");
+        if (t) t.setAttribute("aria-expanded", "false");
+      });
+    }
+  });
+
+  // 复制 Linux 夸克 / 百度分享链接按钮
+  document.addEventListener("click", (e) => {
+    const lqBtn = e.target.closest("[data-copy-linux-quark]");
+    if (lqBtn) {
+      const txt = `MacDock for Linux v4.1.0 夸克网盘（免提取码）：${currentLinuxQuarkUrl}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+      showQuarkToast("已复制 MacDock Linux 夸克网盘链接（免提取码）");
+      return;
+    }
+    const lbBtn = e.target.closest("[data-copy-linux-baidu]");
+    if (lbBtn) {
+      const txt = `MacDock for Linux v4.1.0 百度网盘：${currentLinuxBaiduUrl}（提取码：${currentLinuxBaiduCode}）`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+      showQuarkToast(`已复制 MacDock Linux 百度网盘链接（提取码：${currentLinuxBaiduCode}）`);
+    }
+  });
 
   function showQuarkToast(msg) {
     let el = document.getElementById("quarkGlobalToast");
@@ -691,11 +785,23 @@
       if (!info || !info.version) return;
       const v = String(info.version).replace(/^v/i, "");
       currentSetupPkgName = `MacDock-Setup-${v}-x64.exe`;
-      if (info.quark_url) currentQuarkUrl = info.quark_url;
+      const directDlUrl = info.download_url || `/downloads/MacDock-Setup-${v}-x64.exe`;
+      const hasQuark = typeof info.quark_url === "string" && info.quark_url.trim().length > 0;
+      const hasBaidu = typeof info.baidu_url === "string" && info.baidu_url.trim().length > 0;
+      if (hasQuark) currentQuarkUrl = info.quark_url.trim();
       if (typeof info.quark_code === "string") currentQuarkCode = info.quark_code.trim();
       if (typeof info.quark_token === "string") currentQuarkToken = info.quark_token.trim();
-      if (info.baidu_url) currentBaiduUrl = info.baidu_url;
+      if (hasBaidu) currentBaiduUrl = info.baidu_url.trim();
       if (typeof info.baidu_code === "string") currentBaiduCode = info.baidu_code.trim();
+      if (info.linux_quark_url) currentLinuxQuarkUrl = info.linux_quark_url;
+      if (info.linux_baidu_url) currentLinuxBaiduUrl = info.linux_baidu_url;
+      if (typeof info.linux_baidu_code === "string") currentLinuxBaiduCode = info.linux_baidu_code.trim();
+
+      document.querySelectorAll("[data-win-baidu]").forEach((a) => {
+        if (hasBaidu) { a.href = currentBaiduUrl; a.dataset.baiduDl = currentBaiduCode; }
+      });
+      document.querySelectorAll("[data-linux-quark]").forEach((a) => { a.href = currentLinuxQuarkUrl; });
+      document.querySelectorAll("[data-linux-baidu]").forEach((a) => { a.href = currentLinuxBaiduUrl; });
 
       const fmtSize = (bytes, suffix = "") => {
         if (!bytes || bytes <= 0) return "";
@@ -719,21 +825,37 @@
       ["navSetupBtn", "heroSetupBtn", "dlSetupBtn", "dlZipBtn"].forEach((id) => {
         const btn = document.getElementById(id);
         if (btn) {
-          btn.href = currentQuarkUrl;
-          btn.dataset.quarkDl = currentQuarkCode;
-          btn.removeAttribute("download");
-          btn.target = "_blank";
-          btn.rel = "noopener";
+          if (hasQuark) {
+            btn.href = currentQuarkUrl;
+            btn.dataset.quarkDl = currentQuarkCode;
+            btn.removeAttribute("download");
+            btn.target = "_blank";
+            btn.rel = "noopener";
+          } else {
+            btn.href = directDlUrl;
+            btn.removeAttribute("data-quark-dl");
+            btn.setAttribute("download", currentSetupPkgName);
+            btn.removeAttribute("target");
+            btn.removeAttribute("rel");
+          }
         }
       });
       ["heroBaiduBtn", "dlSetupBaiduBtn", "dlBaiduBtn"].forEach((id) => {
         const btn = document.getElementById(id);
         if (btn) {
-          btn.href = currentBaiduUrl;
-          btn.dataset.baiduDl = currentBaiduCode;
-          btn.removeAttribute("download");
-          btn.target = "_blank";
-          btn.rel = "noopener";
+          if (hasBaidu) {
+            btn.href = currentBaiduUrl;
+            btn.dataset.baiduDl = currentBaiduCode;
+            btn.removeAttribute("download");
+            btn.target = "_blank";
+            btn.rel = "noopener";
+          } else {
+            btn.href = directDlUrl;
+            btn.removeAttribute("data-baidu-dl");
+            btn.setAttribute("download", currentSetupPkgName);
+            btn.removeAttribute("target");
+            btn.removeAttribute("rel");
+          }
         }
       });
 
@@ -759,17 +881,30 @@
       }
 
       const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
-      setTxt("heroSetupMeta", currentQuarkCode ? `v${v} 最终正式版 · 提取码：${currentQuarkCode}` : `v${v} 最终正式版 · 免提取码直达`);
-      setTxt("heroBaiduMeta", currentBaiduCode ? `v${v} 最终正式版 · 提取码 ${currentBaiduCode}` : `v${v} 最终正式版 · 免提取码直达`);
+      if (hasQuark) {
+        setTxt("heroSetupMeta", currentQuarkCode ? `v${v} 最终正式版 · 提取码：${currentQuarkCode}` : `v${v} 最终正式版 · 免提取码直达`);
+        setTxt("dlSetupBtnText", `前往夸克网盘下载 v${v} 官方安装包`);
+        setTxt("dlZipBtnText", currentQuarkCode ? `跳转夸克网盘获取 v${v}（提取码 ${currentQuarkCode}）` : `跳转夸克网盘获取 v${v}（免提取码直达）`);
+      } else {
+        const mbStr = setupSizeVal ? `${(setupSizeVal / (1024 * 1024)).toFixed(2)} MB` : "";
+        setTxt("heroSetupMeta", `v${v} 最终正式版 · ${mbStr ? mbStr + " " : ""}官网直链免登录`);
+        setTxt("dlSetupBtnText", `官网极速直链下载 v${v} 官方安装包${mbStr ? `（${mbStr}）` : ""}`);
+        setTxt("dlZipBtnText", `官网直链下载 v${v} 安装包（免提取码直达）`);
+      }
+      if (hasBaidu) {
+        setTxt("heroBaiduMeta", currentBaiduCode ? `v${v} 最终正式版 · 提取码 ${currentBaiduCode}` : `v${v} 最终正式版 · 免提取码直达`);
+        setTxt("dlSetupBaiduBtnText", currentBaiduCode ? `前往百度网盘下载 v${v} 官方安装包（提取码 ${currentBaiduCode}）` : `前往百度网盘下载 v${v} 官方安装包`);
+        setTxt("dlBaiduBtnText", currentBaiduCode ? `跳转百度网盘获取 v${v}（提取码 ${currentBaiduCode}）` : `跳转百度网盘获取 v${v}（免提取码直达）`);
+      } else {
+        setTxt("heroBaiduMeta", `v${v} 官网极速直链 · 免登录直接下载`);
+        setTxt("dlSetupBaiduBtnText", `官网极速直链下载 v${v} 官方安装包（免登录）`);
+        setTxt("dlBaiduBtnText", `官网极速直链下载 v${v}（免提取码直下）`);
+      }
       setTxt("heroZipMeta", `v${v} · 旗舰图形向导 · 无损升级`);
       setTxt("dlSectionTitle", `立即获取 MacDock v${v} 官方安装包`);
       setTxt("dlSetupTitle", `MacDock v${v} 旗舰图形安装包`);
       setTxt("dlZipTitle", `MacDock v${v} 镜像直链与完整套件说明`);
       setTxt("dlSetupFile", `MacDock-Setup-${v}-x64.exe`);
-      setTxt("dlSetupBtnText", `前往夸克网盘下载 v${v} 官方安装包`);
-      setTxt("dlSetupBaiduBtnText", currentBaiduCode ? `前往百度网盘下载 v${v} 官方安装包（提取码 ${currentBaiduCode}）` : `前往百度网盘下载 v${v} 官方安装包`);
-      setTxt("dlZipBtnText", currentQuarkCode ? `跳转夸克网盘获取 v${v}（提取码 ${currentQuarkCode}）` : `跳转夸克网盘获取 v${v}（免提取码直达）`);
-      setTxt("dlBaiduBtnText", currentBaiduCode ? `跳转百度网盘获取 v${v}（提取码 ${currentBaiduCode}）` : `跳转百度网盘获取 v${v}（免提取码直达）`);
       setTxt("navSetupBtnText", `立即下载 ${v}`);
       setTxt("navVerChip", `v${v}`);
       setTxt("heroVerText", `MacDock v${v}`);
@@ -780,6 +915,126 @@
       setTxt("footerVersionText", `MacDock v${v}`);
     })
     .catch(() => {});
+
+  /* ---------------- 6. 官网版本更新日志时间线 & 跨版本差异筛选器 (/releases.json) ---------------- */
+  const clTimeline = document.getElementById("clTimeline");
+  const clSelect = document.getElementById("clCurrentVerSelect");
+  const clSummary = document.getElementById("clCompareSummary");
+  const clMoreWrap = document.getElementById("clMoreWrap");
+  const clToggleMoreBtn = document.getElementById("clToggleMoreBtn");
+
+  if (clTimeline && clSelect) {
+    let allReleases = [];
+    let showAllHistory = false;
+
+    const cmpSemver = (a, b) => {
+      const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+      const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+      const len = Math.max(pa.length, pb.length, 3);
+      for (let i = 0; i < len; i++) {
+        const va = pa[i] || 0;
+        const vb = pb[i] || 0;
+        if (va !== vb) return va < vb ? -1 : 1;
+      }
+      return 0;
+    };
+
+    const escHtml = (str) =>
+      String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const renderTimeline = () => {
+      if (!allReleases.length) return;
+      const selectedCur = clSelect.value;
+      const latestVer = allReleases[0].version;
+      let list = allReleases;
+      if (selectedCur) {
+        list = allReleases.filter((r) => cmpSemver(selectedCur, r.version) < 0);
+      }
+
+      if (clSummary) {
+        if (!selectedCur) {
+          clSummary.textContent = `当前最新 v${latestVer} · 共收录最近 ${allReleases.length} 个正式版本`;
+        } else if (list.length === 0) {
+          clSummary.textContent = `你当前的 v${selectedCur} 已是官方最新版本，无需重复安装`;
+        } else {
+          clSummary.textContent = `从 v${selectedCur} 升级到 v${latestVer}，将累计获得以下 ${list.length} 个版本的全部改动`;
+        }
+      }
+
+      if (!list.length) {
+        clTimeline.innerHTML = `<div class="cl-up-to-date"><strong>✨ 当前已是最新版 v${escHtml(latestVer)}</strong><p>你的 MacDock 已包含以下全部修复与体验优化，无需再次升级。</p></div>`;
+        if (clMoreWrap) clMoreWrap.hidden = true;
+        return;
+      }
+
+      const defaultVisible = selectedCur ? 15 : 3;
+      const visibleList = showAllHistory ? list : list.slice(0, defaultVisible);
+
+      clTimeline.innerHTML = visibleList
+        .map((r, idx) => {
+          const isLatest = r.version === latestVer;
+          const items = (r.highlights || [])
+            .map((h) => `<li>${escHtml(h)}</li>`)
+            .join("");
+          return `
+            <article class="cl-card${isLatest ? " is-latest" : ""}${selectedCur ? " is-delta" : ""}">
+              <div class="cl-card-head">
+                <div class="cl-ver-group">
+                  <span class="cl-ver-badge">v${escHtml(r.version)}</span>
+                  ${r.tag ? `<span class="cl-tag-pill">${escHtml(r.tag)}</span>` : ""}
+                  ${isLatest ? `<span class="cl-latest-pill">当前最新</span>` : ""}
+                  ${selectedCur && idx === 0 ? `<span class="cl-delta-pill">相对 v${escHtml(selectedCur)} 新增</span>` : ""}
+                </div>
+                ${r.date ? `<time class="cl-date">${escHtml(r.date)}</time>` : ""}
+              </div>
+              ${r.title ? `<h3 class="cl-card-title">${escHtml(r.title)}</h3>` : ""}
+              <ul class="cl-highlights">${items}</ul>
+            </article>
+          `;
+        })
+        .join("");
+
+      if (clMoreWrap && clToggleMoreBtn) {
+        if (list.length > defaultVisible) {
+          clMoreWrap.hidden = false;
+          clToggleMoreBtn.textContent = showAllHistory
+            ? "收起历史版本"
+            : `展开其余 ${list.length - defaultVisible} 个历史版本`;
+        } else {
+          clMoreWrap.hidden = true;
+        }
+      }
+    };
+
+    clSelect.addEventListener("change", () => {
+      showAllHistory = false;
+      renderTimeline();
+    });
+    if (clToggleMoreBtn) {
+      clToggleMoreBtn.addEventListener("click", () => {
+        showAllHistory = !showAllHistory;
+        renderTimeline();
+      });
+    }
+
+    fetch(`/releases.json?t=${Date.now()}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || !Array.isArray(data.releases) || !data.releases.length) return;
+        allReleases = data.releases.slice().sort((a, b) => cmpSemver(b.version, a.version));
+        const opts = ['<option value="">查看全部版本时间线</option>']
+          .concat(allReleases.map((r) => `<option value="${escHtml(r.version)}">我当前是 v${escHtml(r.version)}${r.date ? `（${escHtml(r.date)}）` : ""}</option>`));
+        clSelect.innerHTML = opts.join("");
+        renderTimeline();
+      })
+      .catch(() => {
+        if (clSummary) clSummary.textContent = "已展示当前最新版本更新摘要";
+      });
+  }
 })();
 
-/* v4.0.2-quark-sync */
+/* v4.3.1-quark-sync */

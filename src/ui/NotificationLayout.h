@@ -10,6 +10,11 @@
 
 namespace notif_layout {
 
+// 便签至少留出 100 DIP。空间不足时上方月历和仪表区域可独立滚动。
+inline float NoteCardTop(float panelHeight) {
+    return std::clamp(panelHeight - 100.0f, 132.0f, 472.0f);
+}
+
 struct CardMeasureInput {
     uint64_t id = 0;
     size_t itemIndex = 0;
@@ -271,9 +276,10 @@ inline bool FeedWindowShakeSample(WindowShakeSampleState& st, int left, int top,
 }
 
 inline bool IsWeChatProcessPath(const std::wstring& exeLower) {
-    return exeLower.find(L"weixin.exe") != std::wstring::npos ||
-           exeLower.find(L"wechat.exe") != std::wstring::npos ||
-           exeLower.find(L"wechatappex.exe") != std::wstring::npos;
+    const auto slash = exeLower.find_last_of(L"\\/");
+    const auto name = exeLower.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    return _wcsicmp(name.c_str(), L"weixin.exe") == 0 || _wcsicmp(name.c_str(), L"wechat.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"wechatappex.exe") == 0;
 }
 
 // 判断某个窗口类名与标题是否属于后台托盘回调窗、自绘右键菜单窗、提示气泡或隐藏辅助窗：
@@ -319,7 +325,7 @@ inline void FormatWeChatWindowNotification(const std::wstring& rawWindowTitle, b
     if (isGenericMain) {
         outAppName = L"微信";
         outTitle = isShake ? L"💬 微信主窗口抖动新消息提醒" : L"💬 微信主窗口收到新消息";
-        outBody = L"来自微信主窗口的新消息提醒，点击立即定位并前置该窗口";
+        outBody = L"微信未提供消息预览，点击查看";
     } else {
         outAppName = L"微信 · 独立聊天窗";
         outTitle = L"💬 [" + clean + (isShake ? L"] 窗口抖动提醒" : L"] 发来新消息");
@@ -690,6 +696,28 @@ inline std::wstring NormalizeMuteAppToken(const std::wstring& raw) {
     return s;
 }
 
+inline bool ContainsTokenSegmentExact(const std::wstring& hayLower, const std::wstring& needleLower) {
+    if (hayLower.empty() || needleLower.empty()) return false;
+    auto isSep = [](wchar_t c) {
+        return c == L'.' || c == L'_' || c == L'-' || c == L'!' || c == L'\\' || c == L'/' ||
+               c == L' ' || c == L'\t' || c == L':';
+    };
+    size_t i = 0;
+    const size_t n = hayLower.size();
+    while (i < n) {
+        while (i < n && isSep(hayLower[i])) ++i;
+        const size_t start = i;
+        while (i < n && !isSep(hayLower[i])) ++i;
+        if (i > start) {
+            const size_t segLen = i - start;
+            if (segLen == needleLower.size() && hayLower.compare(start, segLen, needleLower) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline bool MatchesMutedNotificationApp(const std::wstring& appName, const std::wstring& appId,
                                         const std::wstring& exePath,
                                         const std::vector<std::wstring>& mutedApps) {
@@ -699,19 +727,17 @@ inline bool MatchesMutedNotificationApp(const std::wstring& appName, const std::
     const std::wstring tExe = NormalizeMuteAppToken(exePath);
     const std::wstring rawNameLow = NormalizeNotificationLower(appName);
     const std::wstring rawIdLow = NormalizeNotificationLower(appId);
-    const std::wstring rawExeLow = NormalizeNotificationLower(exePath);
 
     for (const auto& entry : mutedApps) {
         const std::wstring mTok = NormalizeMuteAppToken(entry);
         const std::wstring mLow = NormalizeNotificationLower(entry);
         if (mTok.empty() && mLow.empty()) continue;
+        // 1. 规范化应用令牌精确匹配（覆盖坚果云/Nutstore、微信/Weixin、QQ/QQNT 等内置别名与 EXE 文件名）
         if (!mTok.empty() && (tName == mTok || tId == mTok || tExe == mTok)) return true;
         if (!mLow.empty()) {
-            if (rawNameLow == mLow || rawIdLow == mLow || rawExeLow == mLow) return true;
-            if (mLow.size() >= 2 &&
-                (rawNameLow.find(mLow) != std::wstring::npos ||
-                 rawIdLow.find(mLow) != std::wstring::npos ||
-                 rawExeLow.find(mLow) != std::wstring::npos)) {
+            // 2. 原始应用名/AUMID 精确匹配，或按分词边界精确匹配（绝不做任意子串匹配或路径目录匹配，防止 "QQ" 误杀 QQMusic/QQBrowser 或 C:\Users\qq\...）
+            if (rawNameLow == mLow || rawIdLow == mLow || tExe == mLow) return true;
+            if (ContainsTokenSegmentExact(rawNameLow, mLow) || ContainsTokenSegmentExact(rawIdLow, mLow)) {
                 return true;
             }
         }
@@ -755,10 +781,11 @@ inline NotificationSilenceDecision EvaluateNotificationSilence(const std::wstrin
                                                                const std::vector<std::wstring>& mutedApps,
                                                                bool dndEnabled, bool quietHoursEnabled,
                                                                int quietStartMin, int quietEndMin,
-                                                               int currentMinuteOfDay) {
+                                                               int currentMinuteOfDay,
+                                                               bool quietHoursOverridden = false) {
     NotificationSilenceDecision dec{};
-    dec.quietHoursActive =
-        quietHoursEnabled && IsTimeInQuietHours(currentMinuteOfDay, quietStartMin, quietEndMin);
+    dec.quietHoursActive = !quietHoursOverridden && quietHoursEnabled &&
+                           IsTimeInQuietHours(currentMinuteOfDay, quietStartMin, quietEndMin);
     if (MatchesMutedNotificationApp(appName, appId, exePath, mutedApps)) {
         dec.silencedByBlacklist = true;
         dec.suppressBanner = true;

@@ -1,4 +1,9 @@
 #include "pch.h"
+#include "ui/QueryIme.h"
+#include "ui/PanelFit.h"
+#include "ui/LookPreview.h"
+#include "app/DesignTokens.h"
+#include "shell/ClipboardIO.h"
 
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
@@ -17,6 +22,7 @@
 #include "shell/WeatherService.h"
 #include "shell/WorkAreaLogic.h"
 #include "ui/IPhoneMirrorWindow.h"
+#include "ui/MenuBarClockLogic.h"
 #include "ui/NotificationLayout.h"
 #include "ui/SearchMatchLogic.h"
 #include "ui/SettingsWindow.h"
@@ -30,7 +36,9 @@ namespace {
 
 constexpr wchar_t kSettingsClass[] = L"MacDockSettingsWindow";
 constexpr int kTabCount = 10;
-constexpr float kSettingsHeaderH = 54.0f;
+constexpr float kSettingsHeaderH = 58.0f;
+constexpr float kSettingsCorner = 15.0f;
+constexpr UINT_PTR kTimerLensTravel = 813;
 constexpr UINT_PTR kTimerSettingsCaret = 811;
 constexpr UINT_PTR kTimerTextCommitDebounce = 812;
 constexpr UINT kTextCommitDebounceMs = 450;
@@ -40,6 +48,8 @@ constexpr UINT kMsgSettingsAsyncResult = WM_APP + 83;
 constexpr int kCtrlClose = 1;
 constexpr int kCtrlMinimize = 2;
 constexpr int kCtrlZoomCenter = 3;
+constexpr int kCtrlNavBack = 4;
+constexpr int kCtrlNavForward = 5;
 constexpr int kCtrlTabBase = 10;
 
 // Sliders
@@ -57,6 +67,8 @@ constexpr int kCtrlLaunchpadBlur = 112;
 constexpr int kCtrlMenuBarScale = 113;
 constexpr int kCtrlGenieDuration = 114;
 constexpr int kCtrlWidgetOpacity = 115;
+constexpr int kCtrlMenuBarBlur = 116;
+constexpr int kCtrlMenuBarBorderOpacity = 117;
 
 // Segments
 constexpr int kCtrlDockPosition = 201;
@@ -64,6 +76,7 @@ constexpr int kCtrlTaskbarMode = 202;
 constexpr int kCtrlStageShortcut = 203;
 constexpr int kCtrlWeatherCity = 204;
 constexpr int kCtrlDockTheme = 205;
+constexpr int kCtrlLooks = 475;
 constexpr int kCtrlIndicatorStyle = 206;
 constexpr int kCtrlIslandStyle = 207;
 constexpr int kCtrlLaunchpadMode = 210;
@@ -86,6 +99,13 @@ constexpr int kCtrlMenuBarPosition = 226;
 constexpr int kCtrlBugCategory = 227;
 constexpr int kCtrlHarmonyMode = 228;
 constexpr int kCtrlNotifQuietPreset = 229;
+constexpr int kCtrlMenuBarTextColorMode = 230;
+constexpr int kCtrlWidgetSizePreset = 231;
+constexpr int kCtrlDockHidePreset = 232;
+constexpr int kCtrlMbClockDateStyle = 233;
+constexpr int kCtrlMbClockWeekdayStyle = 234;
+constexpr int kCtrlMbClockAmPmStyle = 235;
+constexpr int kCtrlAndroidKeyboardMode = 236;
 
 // Toggles
 constexpr int kCtrlSmartHide = 302;
@@ -124,6 +144,7 @@ constexpr int kCtrlWidgetPomodoro = 337;
 constexpr int kCtrlIslandEnabled = 340;
 constexpr int kCtrlSuppressNativeToast = 342;
 constexpr int kCtrlDockReserveWorkArea = 343;
+constexpr int kCtrlDockPerMonitorApps = 399;
 constexpr int kCtrlIconReflections = 344;
 constexpr int kCtrlAttentionBounce = 345;
 constexpr int kCtrlRelocateThirdParty = 346;
@@ -179,6 +200,8 @@ constexpr int kCtrlWidgetAviation = 395;
 constexpr int kCtrlLaunchpadHideNames = 396;
 constexpr int kCtrlMbShowExternalDrive = 397;
 constexpr int kCtrlWidgetTransparent = 398;
+constexpr int kCtrlMbClock24Hour = 400;
+constexpr int kCtrlMbClockShowSeconds = 499;
 
 // Action buttons
 constexpr int kCtrlOpenControlCenter = 401;
@@ -247,6 +270,12 @@ constexpr int kCtrlApplyWeatherCity = 464;
 constexpr int kCtrlAutoWeatherCity = 465;
 constexpr int kCtrlResetQuickSearchDoubleCtrl = 466;
 constexpr int kCtrlClearSettingsSearch = 467;
+constexpr int kCtrlExportPreset = 468;
+constexpr int kCtrlImportPreset = 469;
+constexpr int kCtrlOpenGitHubIssues = 470;
+constexpr int kCtrlOpenBaiduDownload = 471;
+constexpr int kCtrlOpenOnboarding = 472;
+constexpr int kCtrlResetMbClockFmt = 473;
 
 // Text inputs
 constexpr int kCtrlInputAiEndpoint = 501;
@@ -266,6 +295,8 @@ constexpr int kCtrlInputHarmonyAddr = 514;
 constexpr int kCtrlInputMuteApp = 515;
 constexpr int kCtrlInputSettingsSearch = 516;
 constexpr int kCtrlInputWeatherCity = 517;
+constexpr int kCtrlInputMenuBarCustomColor = 518;
+constexpr int kCtrlInputMbClockCustomFmt = 519;
 
 // Wallpaper tiles & Admin Bug Action buttons
 constexpr int kCtrlWallpaperTileBase = 600;
@@ -361,25 +392,25 @@ struct TabVisualMeta {
 
 const TabVisualMeta& GetTabMeta(int tabIndex) {
     static const TabVisualMeta kMeta[kTabCount] = {
-        {L"程序坞外观", L"液态玻璃材质、尺寸比例、音乐胶囊与苹果字体",
+        {L"程序坞外观", L"调整图标、材质、尺寸和音乐控件",
          D2D1::ColorF(0.10f, 0.56f, 1.00f, 1.0f), D2D1::ColorF(0.32f, 0.34f, 0.94f, 1.0f)},
         {L"行为与游戏模式", L"停靠位置、自动隐藏、游戏防打扰、最小化与台前调度",
          D2D1::ColorF(0.42f, 0.36f, 0.96f, 1.0f), D2D1::ColorF(0.68f, 0.28f, 0.88f, 1.0f)},
-        {L"菜单栏与通知", L"Finder 栏网速/外接存储、通知免打扰、灵动岛与邮箱",
+        {L"菜单栏与通知", L"自定菜单栏、灵动岛、通知和邮箱",
          D2D1::ColorF(1.00f, 0.30f, 0.28f, 1.0f), D2D1::ColorF(0.96f, 0.20f, 0.42f, 1.0f)},
-        {L"超清壁纸中心", L"44 款真 4K 云端原画、实时动态渲染与勾选轮播",
+        {L"壁纸", L"浏览本地与在线壁纸，设置自动轮换",
          D2D1::ColorF(0.14f, 0.72f, 0.96f, 1.0f), D2D1::ColorF(0.18f, 0.80f, 0.48f, 1.0f)},
-        {L"收纳框与小组件", L"毛玻璃桌面收纳筐、12 款桌面小组件与天气城市定位",
+        {L"收纳框与小组件", L"整理桌面文件，添加小组件和天气城市",
          D2D1::ColorF(1.00f, 0.62f, 0.08f, 1.0f), D2D1::ColorF(0.98f, 0.38f, 0.16f, 1.0f)},
-        {L"手机屏幕镜像", L"iPhone · 安卓 120Hz 无线调试 · 鸿蒙三生态投屏",
+        {L"手机屏幕镜像", L"连接 iPhone、安卓或鸿蒙设备",
          D2D1::ColorF(0.06f, 0.52f, 1.00f, 1.0f), D2D1::ColorF(0.16f, 0.74f, 0.92f, 1.0f)},
-        {L"启动台与快捷键", L"液态玻璃启动台、全局索引算式与零占用快捷键定制",
+        {L"启动台与快捷键", L"管理应用、文件搜索、剪贴板和快捷键",
          D2D1::ColorF(0.44f, 0.46f, 0.52f, 1.0f), D2D1::ColorF(0.28f, 0.30f, 0.36f, 1.0f)},
-        {L"版本更新与日志", L"官方在线检查更新、高速分流下载与开发者更新日志",
+        {L"版本更新与日志", L"查看当前版本、更新选项和版本记录",
          D2D1::ColorF(0.20f, 0.78f, 0.36f, 1.0f), D2D1::ColorF(0.14f, 0.66f, 0.72f, 1.0f)},
-        {L"赞助打赏支持", L"支持独立开发者 爱运动的Cc 持续维护与迭代 MacDock",
+        {L"支持开发者", L"支持爱运动的Cc 持续开发 MacDock",
          D2D1::ColorF(1.00f, 0.22f, 0.42f, 1.0f), D2D1::ColorF(0.96f, 0.42f, 0.56f, 1.0f)},
-        {L"问题反馈与建议", L"附带截图直达开发者看板，实时同步修复进度",
+        {L"问题反馈", L"描述问题、附上截图或查看处理进度",
          D2D1::ColorF(1.00f, 0.68f, 0.06f, 1.0f), D2D1::ColorF(0.96f, 0.50f, 0.04f, 1.0f)},
     };
     return kMeta[std::clamp(tabIndex, 0, kTabCount - 1)];
@@ -454,7 +485,7 @@ void DrawMacSettingsBadgeIcon(ID2D1DeviceContext* ctx, int tabIndex, const D2D1_
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 5.2f * u), 1.4f * u, 1.4f * u), fgB.get());
             break;
         }
-        case 3: {  // 超清壁纸中心：画框 + 山峰 + 太阳
+        case 3: {  // 壁纸：画框 + 山峰 + 太阳
             ctx->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(cx - 6.5f * u, cy - 5.2f * u, cx + 6.5f * u, cy + 5.2f * u),
                                   2.0f * u, 2.0f * u),
@@ -522,7 +553,7 @@ void DrawMacSettingsBadgeIcon(ID2D1DeviceContext* ctx, int tabIndex, const D2D1_
                           softFgB.get(), 1.3f * u);
             break;
         }
-        case 8: {  // 赞助打赏支持：简洁心形
+        case 8: {  // 支持开发者：简洁心形
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.6f * u, cy - 1.6f * u), 3.0f * u, 3.0f * u),
                              fgB.get());
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.6f * u, cy - 1.6f * u), 3.0f * u, 3.0f * u),
@@ -543,7 +574,7 @@ void DrawMacSettingsBadgeIcon(ID2D1DeviceContext* ctx, int tabIndex, const D2D1_
             }
             break;
         }
-        default: {  // 问题反馈与建议：对话气泡 + 感叹点
+        default: {  // 问题反馈：对话气泡 + 感叹点
             ctx->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(cx - 6.0f * u, cy - 5.0f * u, cx + 6.0f * u, cy + 3.2f * u),
                                   3.2f * u, 3.2f * u),
@@ -580,6 +611,7 @@ SettingsWindow::~SettingsWindow() {
     }
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerSettingsCaret);
+        KillTimer(m_hwnd, kTimerLensTravel);
         KillTimer(m_hwnd, kTimerTextCommitDebounce);
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -850,59 +882,82 @@ std::vector<SettingsWindow::SettingsSearchHit> SettingsWindow::QuerySettingsSear
         const wchar_t* sectionKeyword;
     };
     static const CatalogItem kCatalog[] = {
-        {0, L"开机自动启动与常规系统行为", L"一键开关随 Windows 登录自动启动 MacDock",
+        {0, L"开机自动启动", L"选择登录 Windows 时是否打开 MacDock",
          L"开机 自启 启动 登录 autostart startup boot", L"开机自动启动"},
-        {0, L"毛玻璃透明与纯液态玻璃材质", L"纯液态玻璃 (Lumedesktop)、底托样式、色调倾向、图标倒影、macOS 图标替换",
-         L"外观 毛玻璃 透明 纯液态玻璃 液态玻璃 主题 色调 倒影 图标 材质 lume liquid glass theme dock", L"外观与液态玻璃"},
-        {0, L"图标大小、鱼眼放大与模糊半径", L"图标基础大小、屏幕边缘间距、圆角与底色浓度",
+        {0, L"程序坞方案", L"晨曦、夜航与专注，可撤销上一次切换",
+         L"外观 主题 方案 晨曦 夜航 专注 微澜 Veyrell", L"程序坞方案"},
+        {0, L"液态玻璃与图标外观", L"切换程序坞材质、色调、图标样式和倒影",
+         L"外观 毛玻璃 透明 纯液态玻璃 液态玻璃 主题 色调 倒影 图标 材质 预设 导出 导入 备份 迁移 lume liquid glass theme preset export import dock", L"外观与液态玻璃"},
+        {0, L"图标大小与放大效果", L"调整放大幅度、间距、圆角、模糊和透明度",
          L"尺寸 大小 放大 鱼眼 圆角 模糊 透明度 浓度 间距 size magnification blur opacity", L"尺寸与光学缩放"},
-        {0, L"Dock 音乐胶囊与实时歌词", L"播放器皮肤、歌词配色、宽窄胶囊、音柱与关联播放器",
+        {0, L"音乐胶囊与歌词", L"调整播放器外观、歌词配色和音柱",
          L"音乐 歌词 胶囊 网易云 qq音乐 apple music spotify 音柱 播放器", L"音乐胶囊与歌词"},
-        {0, L"苹果字体引擎 (SF Pro / 苹方)", L"导入苹果字体包、同步系统字体度量与一键还原",
+        {0, L"字体与系统显示", L"导入字体、同步系统字体设置或还原",
          L"字体 苹果 苹方 sf pro 鸿蒙 渲染 font", L"苹果字体渲染"},
-        {1, L"程序坞位置、多屏与自动隐藏", L"底部/左右/顶部停靠、工作区预留、最大化隐藏、原生任务栏",
-         L"位置 停靠 隐藏 自动隐藏 多屏 副屏 任务栏 工作区 position hide taskbar monitor", L"停靠位置与自动隐藏"},
-        {1, L"游戏模式与自定义游戏名单", L"自动防打扰、全屏隐藏、自定义 .exe 窗口化游戏名单",
+        {1, L"Windows 原生任务栏", L"选择保留、避让工作区或隐藏原生任务栏",
+         L"任务栏 taskbar appbar 避让 隐藏", L"停靠位置与自动隐藏"},
+        {1, L"程序坞位置与自动隐藏", L"选择停靠边缘、显示器和自动隐藏条件",
+         L"位置 停靠 隐藏 自动隐藏 多屏 副屏 工作区 position hide monitor", L"停靠位置与自动隐藏"},
+        {1, L"游戏模式与全屏保护", L"控制全屏隐藏和游戏期间的提醒",
          L"游戏 防打扰 全屏 名单 lol 原神 预览 弹跳 气泡 game fullscreen", L"游戏模式与全屏保护"},
-        {1, L"程序坞模块开关（时间日历 / 启动台 / 托盘 / 电源 / 废纸篓）", L"控制时间日期农历日历、未固定运行应用、下载堆栈、托盘抽屉与镜像入口",
+        {1, L"程序坞显示模块", L"选择启动台、时间、下载、托盘、电源和废纸篓",
          L"模块 时间 日期 农历 日历 时钟 未固定 启动台 下载 托盘 电源 废纸篓 回收站 clock calendar lunar", L"程序坞显示模块"},
-        {1, L"最小化到应用图标、神奇沙漏与台前调度", L"零重复图标最小化、Genie 沙漏动效时长、Stage Manager 与 Alt+Tab",
+        {1, L"最小化动画与台前调度", L"调整窗口收纳位置和动画时长",
          L"最小化 沙漏 动画 genie 台前调度 stage alt tab 调度中心", L"最小化动效与台前调度"},
-        {2, L"Finder 顶部菜单栏外观与固定位置", L"顶部/左右侧固定、大小比例、透明度、自动隐藏与工作区预留",
-         L"finder 菜单栏 顶栏 透明 比例 缩放 侧边 menubar", L"Finder 菜单栏"},
-        {2, L"菜单栏实时网速排行与 U 盘外接存储弹出", L"点击流量查看各软件流量排行、U 盘安全弹出、Wi-Fi、蓝牙、音量、电量、输入法",
-         L"网速 流量 排行 速度 上传 下载 u盘 外接 存储 弹出 wifi 蓝牙 亮度 音量 电池 输入法 时间 时钟 speed usb eject",
-         L"菜单栏右侧系统图标"},
-        {2, L"通知横幅、免打扰与按应用静默", L"拦截原生通知、定时静默时段、屏蔽特定应用通知",
-         L"通知 横幅 免打扰 dnd 静默 黑名单 弹窗 角标 弹跳 notification", L"免打扰与按应用静默"},
-        {2, L"独立灵动岛与贴顶刘海岛", L"灵动胶囊 / 刘海岛切换、空闲收缩、全屏闪光条、微信新消息提醒",
+        {0, L"恢复原生任务栏、重置与引导", L"立即恢复 Windows 任务栏，重播引导或重置偏好",
+         L"恢复默认 重置 还原 默认设置 引导 新手 教程 偏好设置入口 任务栏 reset default onboarding guide taskbar", L"引导、恢复原生任务栏与重置"},
+        {2, L"菜单栏外观", L"调整位置、文字颜色、背景模糊和工作区",
+         L"finder 菜单栏 顶栏 字体颜色 字色 模糊度 描边 浅色壁纸 透明 比例 缩放 侧边 menubar blur color", L"Finder 菜单栏"},
+        {2, L"菜单栏系统图标", L"管理网速、外接存储、无线网络、音量和电池",
+         L"网速 流量 排行 速度 上传 下载 u盘 外接 存储 弹出 wifi 蓝牙 亮度 音量 电池 输入法 时间 时钟 speed usb eject", L"菜单栏右侧系统图标"},
+        {2, L"菜单栏日期与时间", L"设置日期格式、星期、秒钟和时制",
+         L"时间 日期 格式 自定义 秒 秒数 星期 周 12小时 24小时 上午 下午 clock date time format seconds", L"菜单栏日期与时间格式"},
+        {2, L"免打扰与应用静默", L"设置免打扰时段或静音特定应用",
+         L"免打扰 dnd 静默 黑名单 勿扰 静音 时段 通知", L"免打扰与按应用静默"},
+        {2, L"灵动岛与消息提醒", L"选择胶囊或刘海样式，设置收起行为和微信提醒",
          L"灵动岛 刘海 微信 qq 消息 提醒 悬浮 island notch", L"独立灵动岛"},
-        {2, L"AI 助手额度管家与多邮箱 IMAP 提醒", L"配置 AI 额度预警与 QQ/163 等多邮箱新邮件监听",
-         L"ai 额度 openai deepseek 邮箱 邮件 imap qq邮箱 163 email", L"AI 助手额度管家"},
-        {3, L"4K 超清壁纸与动态壁纸轮播", L"44 款真 4K 云端壁纸、勾选轮播、导入本地壁纸与重载动态引擎",
-         L"壁纸 4k 动态 轮播 换壁纸 导入 海滩 wallpaper", L"壁纸模式与轮换"},
-        {4, L"桌面毛玻璃文件收纳筐", L"新建收纳筐、一键归类桌面文件、安全解散收纳筐",
+        {2, L"AI 助手额度提醒", L"设置服务商、余额和额度预警",
+         L"ai 额度 openai deepseek 余额 提醒", L"AI 助手额度管家"},
+        {3, L"壁纸与轮播", L"选择壁纸、设置轮换方式或导入本地图片",
+         L"壁纸 4k 新 轮播 换壁纸 导入 海滩 伦敦 风景 wallpaper", L"壁纸模式与轮换"},
+        {4, L"桌面收纳筐", L"创建收纳筐、整理桌面文件或解散分组",
          L"收纳筐 收纳 整理 桌面 文件夹 归类 毛玻璃 box", L"桌面文件收纳筐"},
-        {4, L"桌面小组件（支持无底色透明显示 / 航空仪表盘 / 12 款组件）", L"小组件透明显示、背景浓度调节、航空硬件遥测表盘、堆叠/平铺与文档映射目录",
+        {4, L"桌面小组件", L"调整透明度、排列方式和组件内容",
          L"小组件 透明 无底色 背景浓度 航空 仪表盘 温度 频率 显卡 功耗 内存 时钟 日历 监控 便签 电池 黑胶 番茄钟 提示音 文档 映射 粘贴板 剪贴板 widget aviation transparent", L"桌面小组件库"},
-        {4, L"天气组件自动定位与城市搜索", L"搜索并自动切换任意城市天气、一键恢复精准定位与刷新",
+        {4, L"天气与城市定位", L"自动定位或搜索要显示天气的城市",
          L"天气 城市 定位 搜索 温度 北京 上海 深圳 广州 杭州 weather city location", L"天气定位与城市搜索"},
-        {5, L"安卓 120Hz 无线调试与 USB 投屏", L"配置无线调试 IP:端口、配对码直连、画质帧率与熄屏操控",
-         L"安卓 android 投屏 镜像 无线 调试 ip 端口 配对 scrcpy adb", L"安卓 120Hz"},
-        {5, L"鸿蒙 HarmonyOS 与 iPhone 屏幕镜像", L"纯血鸿蒙无线投屏接收、iPhone AirPlay 镜像与 USB 驱动",
-         L"鸿蒙 harmony iphone ios 苹果 投屏 镜像 airplay", L"三生态镜像入口"},
-        {6, L"液态玻璃启动台外观、双栏与隐藏软件名称", L"悬浮玻璃框 / 全屏切换、隐藏应用名称仅显图标、透明浓度与自定义应用",
+        {5, L"安卓投屏", L"连接 USB 或无线调试，设置电脑键盘输入",
+         L"安卓 android 投屏 镜像 无线 调试 ip 端口 配对 键盘 打字 输入 中文 scrcpy adb uhid keyboard", L"安卓 120Hz"},
+        {5, L"手机屏幕镜像", L"选择安卓、鸿蒙或 iPhone 的连接方式",
+         L"手机 投屏 镜像 连接 phone mirror", L"三生态镜像入口"},
+        {6, L"启动台外观与应用", L"选择窗口或全屏、双栏布局和图标名称",
          L"启动台 launchpad 玻璃 透明 双栏 隐藏 名称 纯图标 无字 应用", L"液态玻璃启动台"},
-        {6, L"全局索引自定义快捷键与算式计算", L"自定义唤起快捷键（不再限定双击 Ctrl）、全盘秒搜、剪贴板与计算器",
-         L"全局 索引 搜索 快捷键 双击 ctrl 计算 算式 listary 剪贴板 quicksearch calc", L"全局索引"},
-        {6, L"开机自启、系统热键与零钩子保护", L"总开关、Win+1~9、鼠标侧键分屏、热角、逐项录制与一键清空",
-         L"快捷键 热键 录制 禁用 开机 自启 分屏 热角 恢复默认 任务栏 hotkey autostart", L"全局快捷键开关"},
-        {7, L"检查在线更新与开发者日志", L"连接官网检查新版本、夸克/官网下载与完整历史更新日志",
-         L"更新 版本 升级 日志 夸克 官网 update changelog", L"版本与在线更新"},
-        {8, L"赞赏支持独立开发者", L"微信支付 / 支付宝赞赏码与官方宣传网站",
+        {6, L"文件快搜、剪贴板与计算器", L"设置双击 Ctrl 或其他唤起方式，管理文件索引",
+         L"全局 索引 文件 搜索 快捷键 双击 ctrl 计算 算式 换算 单位 listary 剪贴板 快搜 quicksearch calc", L"全局索引"},
+        {6, L"全局快捷键与鼠标操作", L"管理快捷键总开关、Win 数字键、侧键和热角",
+         L"快捷键 热键 分屏 热角 总开关 鼠标 hotkey", L"全局快捷键开关"},
+        {7, L"版本与在线更新", L"查看当前版本，检查可用更新",
+         L"更新 版本 升级 夸克 百度 官网 github update", L"版本与在线更新"},
+        {8, L"支持开发者", L"查看赞赏方式与官方网站",
          L"赞助 打赏 微信 支付宝 开发者 爱运动的cc donate", L"赞赏支持"},
-        {9, L"问题反馈、附带截图与修复进度", L"提交 Bug 或功能建议、Ctrl+V 粘贴截图与查看开发者回复",
-         L"反馈 bug 建议 截图 工单 管理员 feedback", L"提交问题与建议"},
+        {9, L"问题反馈与建议", L"附上截图或前往 GitHub 查看公开问题",
+         L"反馈 bug 建议 截图 工单 github issues feedback", L"提交问题与建议"},
+        {1, L"自定义游戏名单", L"手动添加需要启用游戏模式的程序",
+         L"游戏 白名单 应用 exe game", L"自定义游戏模式名单"},
+        {2, L"通知横幅与角标", L"选择通知显示方式、角标和提醒效果",
+         L"通知 横幅 弹窗 角标 弹跳 notification", L"通知横幅与角标"},
+        {2, L"多邮箱 IMAP 提醒", L"管理邮箱账户和新邮件通知",
+         L"邮箱 邮件 imap qq邮箱 163 email", L"多邮箱 IMAP 提醒"},
+        {5, L"鸿蒙 HarmonyOS 镜像", L"查看鸿蒙设备的无线连接方式",
+         L"鸿蒙 harmony 投屏 镜像", L"鸿蒙 HarmonyOS 镜像"},
+        {5, L"iPhone 屏幕镜像", L"查看 AirPlay 和 USB 连接方式",
+         L"iphone ios 苹果 投屏 镜像 airplay", L"iPhone (iOS) 屏幕镜像"},
+        {6, L"自定义全局快捷键", L"录制聚焦、调度中心、控制中心和显隐任务栏的快捷键",
+         L"快捷键 热键 录制 聚焦 调度中心 控制中心 任务栏 spotlight mission control", L"自定义全局快捷键"},
+        {0, L"导入或导出配置预设", L"备份外观偏好或从文件恢复设置",
+         L"导入 导出 备份 预设 还原 preset backup", L"外观与液态玻璃"},
+        {7, L"更新日志", L"查看各版本的新增功能和修复",
+         L"版本 历史 更新 记录 日志 changelog", L"开发者更新日志"},
     };
 
     struct ScoredHit {
@@ -931,20 +986,66 @@ std::vector<SettingsWindow::SettingsSearchHit> SettingsWindow::QuerySettingsSear
     return out;
 }
 
-void SettingsWindow::JumpToSearchResult(const SettingsSearchHit& hit) {
+void SettingsWindow::EndSettingsSearch() {
+    const bool searching=!m_settingsSearchDraft.empty();
+    BlurTextInput();
     m_settingsSearchDraft.clear();
     m_searchHits.clear();
-    BlurTextInput();
-    m_activeTab = std::clamp(hit.tabIndex, 0, kTabCount - 1);
-    m_scrollDip = 0.0f;
-    m_hoverCtrl = -1;
-    m_recordingHotkeySlot = -1;
+    m_searchSelection=0;
+    if (searching) m_scrollDip=m_beforeSearchScroll;
+}
+
+void SettingsWindow::NavigateSettings(int tab, float scroll, bool remember) {
+    const bool fromSearch=!m_settingsSearchDraft.empty();
+    EndSettingsSearch();
+    tab=std::clamp(tab,0,kTabCount-1);
+    if (remember && (tab!=m_activeTab || fromSearch || std::abs(m_scrollDip-scroll)>1.f)) {
+        if (m_back.size()>=32) m_back.pop_front();
+        m_back.push_back({m_activeTab,m_scrollDip});
+        m_forward.clear();
+    }
+    m_activeTab=tab;
+    m_scrollDip=scroll;
+    m_hoverCtrl=-1;
+    m_lensTravel={};
+    m_recordingHotkeySlot=-1;
     m_hotkeyRecordHint.clear();
-    if (m_activeTab == 9 && m_bugService) {
+    if (tab==3 && m_wallpaperMgr) m_wallpaperMgr->RequestCatalog(m_config.customWallpaperDir,true);
+    if (tab==9 && m_bugService) {
         m_bugService->RefreshMyBugsAsync();
         if (m_bugService->IsAdminUnlocked()) m_bugService->RefreshAdminListAsync();
     }
     BuildLayout();
+    RedrawContent();
+}
+
+void SettingsWindow::BrowseSettings(bool forward) {
+    if (!m_settingsSearchDraft.empty()) {
+        if (!forward) { EndSettingsSearch(); BuildLayout(); RedrawContent(); }
+        return;
+    }
+    auto& source=forward?m_forward:m_back;
+    auto& destination=forward?m_back:m_forward;
+    if (source.empty()) return;
+    const auto location=source.back();
+    source.pop_back();
+    destination.push_back({m_activeTab,m_scrollDip});
+    NavigateSettings(location.tab,location.scroll,false);
+}
+
+void SettingsWindow::HighlightSearchResult(int index) {
+    if (m_searchHits.empty()) return;
+    m_searchSelection=std::clamp(index,0,static_cast<int>(m_searchHits.size())-1);
+    if (const auto* row=FindControlById(kCtrlSearchHitBase+m_searchSelection)) {
+        const float low=row->rect.y+row->rect.h-m_panelH+12.f;
+        const float high=row->rect.y-kSettingsHeaderH-6.f;
+        m_scrollDip=std::clamp(std::clamp(m_scrollDip,low,std::max(low,high)),0.f,m_maxScrollDip);
+    }
+    RedrawContent();
+}
+
+void SettingsWindow::JumpToSearchResult(SettingsSearchHit hit) {
+    NavigateSettings(hit.tabIndex);
     if (!hit.sectionKeyword.empty()) {
         for (const auto& [secTitle, yDip] : m_sectionHeaders) {
             if (secTitle.find(hit.sectionKeyword) != std::wstring::npos) {
@@ -957,9 +1058,9 @@ void SettingsWindow::JumpToSearchResult(const SettingsSearchHit& hit) {
 }
 
 void SettingsWindow::BuildLayout() {
+    m_awaitingInstallerStatus = false;
     m_controls.clear();
-    m_cardRects.clear();
-    m_cardDividers.clear();
+    m_rowDividers.clear();
     m_sectionHeaders.clear();
     m_infoLines.clear();
     m_searchHits.clear();
@@ -981,6 +1082,15 @@ void SettingsWindow::BuildLayout() {
     m_controls.push_back({ControlKind::TrafficBtn, kCtrlZoomCenter, L"居中", L"", L"", {56.0f, 16.0f, 12.5f, 12.5f},
                           {52.0f, 12.0f, 20.0f, 20.0f}, 0, 0, 0, 2, false, true});
 
+    for (int n=0;n<2;++n) {
+        RectF bounds{m_sidebarW+15.f+32.f*n,14.f,30.f,30.f};
+        ControlItem item{ControlKind::ActionBtn,n?kCtrlNavForward:kCtrlNavBack,n?L"前进":L"后退",
+                         L"",L"",bounds,bounds,0,0,0,0,false,true};
+        item.disabled=n ? (m_forward.empty() || !m_settingsSearchDraft.empty())
+                        : (m_back.empty() && m_settingsSearchDraft.empty());
+        m_controls.push_back(std::move(item));
+    }
+
     // 左侧栏顶部 macOS 原生搜索框（支持中文 / 拼音首字母快速定位设置）
     {
         const bool hasQuery = !m_settingsSearchDraft.empty();
@@ -989,7 +1099,7 @@ void SettingsWindow::BuildLayout() {
         ControlItem si;
         si.kind = ControlKind::TextInput;
         si.id = kCtrlInputSettingsSearch;
-        si.placeholder = L"搜索设置…";
+        si.placeholder = L"搜索设置";
         si.rect = searchRc;
         si.interactiveRect = searchBox;
         si.fixedSidebar = true;
@@ -1001,7 +1111,7 @@ void SettingsWindow::BuildLayout() {
         }
     }
 
-    std::wstring bugTabTitle = L"问题反馈与建议";
+    std::wstring bugTabTitle = L"问题反馈";
     if (bugSnap.isAdmin) {
         bugTabTitle = (bugSnap.openCount > 0)
                           ? (L"问题反馈 (" + std::to_wstring(bugSnap.openCount) + L")")
@@ -1012,12 +1122,12 @@ void SettingsWindow::BuildLayout() {
         L"程序坞外观",
         L"行为与游戏模式",
         L"菜单栏与通知",
-        L"超清壁纸中心",
+        L"壁纸",
         L"收纳框与小组件",
         L"手机屏幕镜像",
         L"启动台与快捷键",
         L"版本更新与日志",
-        L"赞助打赏支持",
+        L"支持开发者",
         bugTabTitle,
     };
     float ty = 84.0f;
@@ -1034,56 +1144,55 @@ void SettingsWindow::BuildLayout() {
     const float contentX = m_sidebarW + 22.0f;
     const float contentW = m_panelW - contentX - 24.0f;
     const float rowPad = 14.0f;
-    float y = kSettingsHeaderH + 14.0f;
+    float y = kSettingsHeaderH + 17.0f;
 
-    bool inCard = false;
-    bool cardHasRow = false;
+    bool inGroup = false;
+    bool groupHasRow = false;
     bool prevWasSubLabel = false;
 
-    auto pushCardDividerIfNeeded = [&]() {
-        if (inCard && cardHasRow && !prevWasSubLabel) {
-            m_cardDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
+    auto pushRowDividerIfNeeded = [&]() {
+        if (inGroup && groupHasRow && !prevWasSubLabel) {
+            m_rowDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
         }
-        if (inCard) {
-            cardHasRow = true;
+        if (inGroup) {
+            groupHasRow = true;
             prevWasSubLabel = false;
         }
     };
 
     auto addSection = [&](const wchar_t* title) {
         m_sectionHeaders.push_back({title, y});
-        y += 22.0f;
+        y += 25.0f;
     };
 
-    auto beginCard = [&]() -> float {
-        inCard = true;
-        cardHasRow = false;
+    // Sections live on one continuous surface. Preserve the original row
+    // geometry, scroll offsets and hit targets when separating groups.
+    auto beginGroup = [&]() {
+        inGroup = true;
+        groupHasRow = false;
         prevWasSubLabel = false;
-        return y + 4.0f;
     };
-    auto endCard = [&](float startY) {
-        inCard = false;
-        cardHasRow = false;
+    auto endGroup = [&]() {
+        inGroup = false;
+        groupHasRow = false;
         prevWasSubLabel = false;
-        y += 4.0f;
-        m_cardRects.push_back({contentX, startY - 4.0f, contentW, y - startY + 4.0f});
-        y += 14.0f;
+        y += 18.0f;
     };
 
     auto addSubLabel = [&](const wchar_t* text) {
-        if (inCard && cardHasRow) {
-            m_cardDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
+        if (inGroup && groupHasRow) {
+            m_rowDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
         }
         m_infoLines.push_back({text, y + 5.0f, true, true});
         y += 23.0f;
-        if (inCard) {
-            cardHasRow = true;
+        if (inGroup) {
+            groupHasRow = true;
             prevWasSubLabel = true;
         }
     };
 
     auto addSlider = [&](int id, const wchar_t* label, float lo, float hi, float step) {
-        pushCardDividerIfNeeded();
+        pushRowDividerIfNeeded();
         const float rowH = 38.0f;
         const RectF row{contentX, y, contentW, rowH};
         const float trackX = contentX + 206.0f;
@@ -1094,7 +1203,7 @@ void SettingsWindow::BuildLayout() {
     };
 
     auto addToggle = [&](int id, const wchar_t* label, const wchar_t* subtitle = L"") {
-        pushCardDividerIfNeeded();
+        pushRowDividerIfNeeded();
         const bool hasSub = (subtitle && subtitle[0] != L'\0');
         const float rowH = hasSub ? 48.0f : 38.0f;
         const RectF row{contentX, y, contentW, rowH};
@@ -1104,7 +1213,7 @@ void SettingsWindow::BuildLayout() {
     };
 
     auto addSegments = [&](int id, const std::vector<const wchar_t*>& labels) {
-        pushCardDividerIfNeeded();
+        pushRowDividerIfNeeded();
         const float rowH = 38.0f;
         const float segPad = 12.0f;
         const float segW = (contentW - segPad * 2.0f) / static_cast<float>(labels.size());
@@ -1118,7 +1227,7 @@ void SettingsWindow::BuildLayout() {
 
     auto addTextInput = [&](int id, const wchar_t* label, const wchar_t* placeholder, bool secret = false,
                             bool multiline = false) {
-        pushCardDividerIfNeeded();
+        pushRowDividerIfNeeded();
         const float rowH = multiline ? 104.0f : 40.0f;
         const RectF row{contentX, y, contentW, rowH};
         const RectF box{contentX + 132.0f, y + 5.0f, contentW - 146.0f, rowH - 10.0f};
@@ -1160,7 +1269,7 @@ void SettingsWindow::BuildLayout() {
 
     auto addSegmentsMultiRow = [&](int id, const std::vector<std::wstring>& labels, size_t maxCols) {
         if (labels.empty()) return;
-        pushCardDividerIfNeeded();
+        pushRowDividerIfNeeded();
         const float rowH = 35.0f;
         const float segPad = 12.0f;
         size_t idx = 0;
@@ -1180,22 +1289,24 @@ void SettingsWindow::BuildLayout() {
     // 搜索模式：输入关键词时右侧立即呈现 macOS 风格搜索结果直达卡片
     if (!Str::Trim(m_settingsSearchDraft).empty()) {
         m_searchHits = QuerySettingsSearch(m_settingsSearchDraft);
-        const std::wstring hdr = L"匹配到的设置项（共 " + std::to_wstring(m_searchHits.size()) + L" 项 · 点击直达）";
+        m_searchSelection=std::clamp(m_searchSelection,0,std::max(0,static_cast<int>(m_searchHits.size())-1));
+        const std::wstring hdr = m_searchHits.empty() ? L"没有找到匹配的设置" :
+            std::to_wstring(m_searchHits.size()) + L" 项结果";
         addSection(hdr.c_str());
         if (m_searchHits.empty()) {
-            float cEmpty = beginCard();
+            beginGroup();
             y += 10.0f;
             m_infoLines.push_back(
                 {L"未找到与「" + Str::Trim(m_settingsSearchDraft) +
                      L"」匹配的设置项，可尝试搜索：网速、U盘、天气、快捷键、算式、灵动岛、投屏、壁纸、游戏模式。",
                  y, true, true});
             y += 28.0f;
-            endCard(cEmpty);
+            endGroup();
         } else {
-            float cHits = beginCard();
+            beginGroup();
             for (size_t hi = 0; hi < m_searchHits.size(); ++hi) {
                 if (hi > 0) {
-                    m_cardDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
+                    m_rowDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
                 }
                 const auto& h = m_searchHits[hi];
                 const auto& tabMeta = GetTabMeta(h.tabIndex);
@@ -1206,7 +1317,7 @@ void SettingsWindow::BuildLayout() {
                 m_controls.push_back(std::move(ci));
                 y += 52.0f;
             }
-            endCard(cHits);
+            endGroup();
         }
         m_maxScrollDip = std::max(0.0f, (y + 24.0f) - m_panelH);
         m_scrollDip = mathx::Clamp(m_scrollDip, 0.0f, m_maxScrollDip);
@@ -1215,45 +1326,60 @@ void SettingsWindow::BuildLayout() {
 
     if (m_activeTab == 0) {
         // ---- Tab 0: 开机自启、程序坞视觉外观、尺寸比例、Dock 音乐与苹果字体 ----
-        addSection(L"开机自动启动");
-        float cBoot = beginCard();
-        addToggle(kCtrlAutoStart, L"开机自动启动 MacDock（随 Windows 登录自动启动）",
-                  L"实时同步系统计划任务与启动项状态，切换后即时生效");
-        endCard(cBoot);
-
+        addSection(L"程序坞方案");
+        {
+            const float width=contentW/3.f;
+            for (int idx=0;idx<3;++idx) {
+                const RectF rect{contentX+idx*width,y, width,105.f};
+                m_controls.push_back({ControlKind::Segment,kCtrlLooks,dock_looks::names[idx],
+                                      L"",L"",rect,rect,0,0,0,idx});
+            }
+            if (m_lookHistory.before) {
+                const RectF undo{contentX+contentW-88.f,y-26.f,84.f,24.f};
+                m_controls.push_back({ControlKind::Segment,kCtrlLooks,L"撤销切换",L"",L"",undo,undo,0,0,0,3});
+            }
+            y+=115.f;
+        }
         addSection(L"外观与液态玻璃");
-        float cTheme = beginCard();
-        addToggle(kCtrlDockGlassEnabled, L"开启程序坞实时毛玻璃透明效果",
-                  L"关闭后切换为无模糊扁平底托，低配或核显设备上更省功耗");
-        addSubLabel(L"色调倾向");
+        beginGroup();
+        addToggle(kCtrlDockGlassEnabled, L"液态玻璃",
+                  L"关闭后使用纯色背景，减少图形处理负担");
+        addSubLabel(L"色调");
         addSegments(kCtrlDockTintStyle,
                     {L"冰晶亮透", L"凝霜纯白", L"极光冰蓝", L"星光樱粉", L"深空暗晶", L"跟随系统"});
-        addSubLabel(L"底托样式");
+        addSubLabel(L"程序坞样式");
         addSegmentsMultiRow(kCtrlDockTheme,
                             {L"冰晶玻璃", L"纯液态玻璃", L"黑曜石", L"凝霜白", L"赛博极光", L"无底托悬浮"}, 3);
-        addSubLabel(L"运行指示器外观");
+        addSubLabel(L"运行指示器");
         addSegments(kCtrlIndicatorStyle, {L"经典圆点", L"流光胶囊", L"隐藏指示点"});
-        addToggle(kCtrlIconReflections, L"开启图标底部玻璃镜面倒影", L"呈现 macOS 经典桌面反射层次感");
-        addToggle(kCtrlUseMacIcons, L"自动替换为 1:1 macOS 高清系统图标",
-                  L"智能映射访达、设置、终端、计算器与废纸篓等图标");
-        endCard(cTheme);
+        addToggle(kCtrlIconReflections, L"显示图标倒影", L"在程序坞底部显示柔和反射");
+        addToggle(kCtrlUseMacIcons, L"使用 Mac 风格图标",
+                  L"适用于文件管理器、设置、终端和回收站等应用");
+        endGroup();
 
-        addActionPair(kCtrlAddDockItem, L"+ 添加应用或文件到 Dock…", true, kCtrlOpenLaunchpad,
-                      L"打开启动台管理应用", false);
+        addActionPair(kCtrlAddDockItem, L"＋  添加应用或文件…", true, kCtrlOpenLaunchpad,
+                      L"在启动台中管理", false);
+        addActionPair(kCtrlExportPreset, L"导出外观预设…", false, kCtrlImportPreset,
+                      L"导入外观预设…", false);
 
         addSection(L"尺寸与光学缩放");
-        float c0 = beginCard();
-        addSlider(kCtrlIconSize, L"图标基础大小", 32.0f, 76.0f, 1.0f);
+        beginGroup();
+        addSlider(kCtrlIconSize, L"图标大小", 32.0f, 76.0f, 1.0f);
         addSlider(kCtrlBottomMargin, L"屏幕边缘间距", 0.0f, 64.0f, 1.0f);
-        addSlider(kCtrlMagnification, L"悬停鱼眼放大倍率", 1.0f, 2.2f, 0.05f);
+        addSlider(kCtrlMagnification, L"悬停放大倍数", 1.0f, 2.2f, 0.05f);
         addSlider(kCtrlCornerRadius, L"底托圆角半径", 6.0f, 30.0f, 1.0f);
-        addSlider(kCtrlBlurRadius, L"毛玻璃模糊半径", 8.0f, 40.0f, 1.0f);
-        addSlider(kCtrlGlassOpacity, L"程序坞玻璃底色浓度", 0.00f, 0.92f, 0.01f);
-        endCard(c0);
+        addSlider(kCtrlBlurRadius, L"背景模糊", 8.0f, 40.0f, 1.0f);
+        addSlider(kCtrlGlassOpacity, L"玻璃色调浓度", 0.00f, 0.92f, 0.01f);
+        endGroup();
+
+        addSection(L"开机自动启动");
+        beginGroup();
+        addToggle(kCtrlAutoStart,L"登录 Windows 时启动 MacDock",L"与本机当前账户的启动项同步");
+        endGroup();
 
         addSection(L"音乐胶囊与歌词");
-        float cMus = beginCard();
-        addToggle(kCtrlShowDockMusic, L"在程序坞显示内置音乐胶囊",
+        beginGroup();
+        addToggle(kCtrlShowDockMusic, L"在程序坞显示音乐控件",
                   L"支持 Apple Music、网易云音乐、QQ 音乐、酷狗、汽水音乐、Spotify 等同步歌词");
         addSubLabel(L"播放器皮肤与歌词配色");
         addSegments(kCtrlMusicSkin,
@@ -1261,15 +1387,15 @@ void SettingsWindow::BuildLayout() {
         addSegments(kCtrlMusicAccent, {L"冰蓝歌词", L"翡翠绿", L"霓虹樱粉", L"流金琥珀", L"纯净雪白"});
         addSubLabel(L"胶囊宽度规格");
         addSegments(kCtrlMusicSize, {L"紧凑窄版", L"标准胶囊", L"宽屏歌词版"});
-        addToggle(kCtrlMusicLyrics, L"在胶囊中显示实时滚动歌词", L"自动跳过片头作词/作曲冗余信息，毫秒级精准追词");
-        addToggle(kCtrlMusicEq, L"在右侧展示实时音频律动音柱");
-        endCard(cMus);
+        addToggle(kCtrlMusicLyrics, L"在胶囊中显示实时滚动歌词", L"随播放进度滚动，自动跳过开头的词曲署名");
+        addToggle(kCtrlMusicEq, L"在右侧显示音频动效");
+        endGroup();
 
-        addActionPair(kCtrlChooseMusicApp, L"关联指定音乐播放器 (.exe)…", true, kCtrlResetMusicApp,
-                      L"恢复自动识别 (含 Apple Music)", false);
+        addActionPair(kCtrlChooseMusicApp, L"选择音乐播放器…", true, kCtrlResetMusicApp,
+                      L"自动识别播放器", false);
 
         addSection(L"苹果字体渲染");
-        float cFont = beginCard();
+        beginGroup();
         addToggle(kCtrlUseAppleFont, L"启用苹果级混排字体 (SF Pro + 苹方 / 鸿蒙黑体)",
                   L"统一优化程序坞、收纳框、菜单栏与通知中心清晰度");
         addToggle(kCtrlSyncSysFont, L"同步优化当前用户桌面与窗口标题字体度量",
@@ -1281,43 +1407,59 @@ void SettingsWindow::BuildLayout() {
             L"（私有字体包 " + std::to_wstring(FontManager::CustomFontFileCount()) + L" 个）";
         m_infoLines.push_back({fontStatus, y, true, true});
         y += 22.0f;
-        endCard(cFont);
+        endGroup();
 
         addActionPair(kCtrlImportAppleFont, L"+ 导入苹果字体包 (.ttf/.ttc/.otf)…", true,
                       kCtrlRestoreWinFont, L"↺ 一键还原 Windows 默认字体", false);
+
+        addSection(L"引导、恢复原生任务栏与重置");
+        beginGroup();
+        y += 6.0f;
+        m_infoLines.push_back(
+            {L"可随时恢复 Windows 任务栏。恢复默认设置会保留收纳筐内的文件。",
+             y, true, true});
+        y += 23.0f;
+        endGroup();
+        addActionPair(kCtrlRestoreTaskbar, L"恢复 Windows 任务栏", true,
+                      kCtrlOpenOnboarding, L"重新观看使用引导", false);
+        addSingleAction(kCtrlRestoreDefaults, L"恢复默认设置…", false);
     } else if (m_activeTab == 1) {
         // ---- Tab 1: 停靠行为、工作区预留、全屏游戏模式、Dock 功能模块与 3D 台前调度 ----
         addSection(L"停靠位置与自动隐藏");
-        float cPos = beginCard();
+        beginGroup();
         addSubLabel(L"程序坞停靠方向");
         addSegments(kCtrlDockPosition, {L"底部停靠", L"左侧停靠", L"右侧停靠", L"顶部停靠"});
         addSubLabel(L"多显示器程序坞显示");
-        addSegments(kCtrlDockMonitorMode, {L"仅主屏幕", L"仅副屏幕", L"主副屏都显示"});
-        addSubLabel(L"Windows 原生任务栏处理");
-        addSegments(kCtrlTaskbarMode, {L"保留原任务栏", L"避让工作区 (AppBar)", L"彻底隐藏防唤起"});
-        addToggle(kCtrlDockReserveWorkArea, L"开启工作区预留（默认开启）",
-                  L"最大化浏览器或软件时自动留出 Dock 空间，绝不遮挡底栏");
-        addToggle(kCtrlDockHideOnMaximized, L"窗口最大化时仅自动隐藏程序坞（保留顶部菜单栏）",
-                  L"窗口最大化时底部铺满并收起程序坞，顶部 Finder 菜单栏保持常驻显示并预留工作区");
-        addToggle(kCtrlHideOnMaximized, L"窗口最大化时同时隐藏程序坞与 Finder 菜单栏",
-                  L"默认关闭；开启后窗口最大化铺满全屏并自动收起双栏，鼠标触碰屏幕边缘随时滑出");
+        addSegments(kCtrlDockMonitorMode, {L"仅主屏幕", L"仅副屏幕", L"所有屏幕"});
+        addToggle(kCtrlDockPerMonitorApps, L"只显示当前屏幕上的应用",
+                  L"窗口移到另一台显示器后，运行指示器和预览会随之移动");
+        addSubLabel(L"Windows 任务栏");
+        addSegments(kCtrlTaskbarMode, {L"保留原任务栏", L"为任务栏留出空间", L"隐藏并阻止唤起"});
+        addSubLabel(L"自动隐藏");
+        addSegments(kCtrlDockHidePreset, {L"常驻显示", L"始终自动隐藏", L"智能避让窗口", L"仅最大化隐藏"});
+        addToggle(kCtrlDockReserveWorkArea, L"为程序坞留出空间",
+                  L"窗口最大化时，底边停在程序坞上方");
+        addToggle(kCtrlDockHideOnMaximized, L"窗口最大化时隐藏程序坞",
+                  L"菜单栏保持可见，窗口可以使用程序坞原有的空间");
+        addToggle(kCtrlHideOnMaximized, L"窗口最大化时隐藏程序坞和菜单栏",
+                  L"将指针移到相应的屏幕边缘即可再次显示");
         addToggle(kCtrlAlwaysAutoHide, L"总是自动隐藏程序坞",
-                  L"鼠标贴边滑出后享充裕停留缓冲期，从容点击图标不秒收");
-        addToggle(kCtrlSmartHide, L"仅当窗口靠近或遮挡 Dock 时智能隐藏");
-        endCard(cPos);
+                  L"将指针移到屏幕边缘可显示程序坞，移开后稍作停留再隐藏");
+        addToggle(kCtrlSmartHide, L"窗口靠近或遮挡程序坞时隐藏");
+        endGroup();
 
         addSection(L"游戏模式与全屏保护");
-        float cGame = beginCard();
-        addToggle(kCtrlGameMode, L"开启游戏模式自动防打扰（默认开启）",
-                  L"自动识别全屏/无边框游戏，冻结边缘鼠标唤醒、热角与通知，杜绝游戏全屏时 Dock 无故弹出");
-        addToggle(kCtrlHideFullscreen, L"全屏视频或应用时自动隐藏 Dock 与 Finder 栏");
-        addToggle(kCtrlWindowPreview, L"悬停应用图标弹出 DWM 实时窗口缩略图");
-        addToggle(kCtrlBounce, L"点击启动应用时启用弹性跳动动画");
-        addToggle(kCtrlTooltip, L"悬停图标时显示名称毛玻璃气泡");
-        endCard(cGame);
+        beginGroup();
+        addToggle(kCtrlGameMode, L"游戏期间减少干扰",
+                  L"检测到全屏或无边框游戏时，暂停边缘唤醒、热角和通知");
+        addToggle(kCtrlHideFullscreen, L"全屏时隐藏程序坞和菜单栏");
+        addToggle(kCtrlWindowPreview, L"指针悬停时预览窗口");
+        addToggle(kCtrlBounce, L"打开应用时让图标跳动");
+        addToggle(kCtrlTooltip, L"指针悬停时显示应用名称");
+        endGroup();
 
         addSection(L"自定义游戏模式名单");
-        float cGameList = beginCard();
+        beginGroup();
         if (m_config.gameModeApps.empty()) {
             m_infoLines.push_back(
                 {L"当前未添加自定义游戏（已内置 LOL / Valorant / CS2 / 原神 / 星铁 / 黑神话 / 永劫无间等自动识别）",
@@ -1326,7 +1468,7 @@ void SettingsWindow::BuildLayout() {
         } else {
             const size_t showMax = std::min<size_t>(m_config.gameModeApps.size(), 64);
             for (size_t gi = 0; gi < showMax; ++gi) {
-                if (gi > 0) m_cardDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
+                if (gi > 0) m_rowDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
                 const std::wstring& exeTok = m_config.gameModeApps[gi];
                 m_infoLines.push_back({L"🎮 " + exeTok, y + 6.0f, false, true});
                 const RectF rmBtn{contentX + contentW - rowPad - 64.0f, y + 3.0f, 64.0f, 24.0f};
@@ -1337,7 +1479,7 @@ void SettingsWindow::BuildLayout() {
                 y += 32.0f;
             }
         }
-        endCard(cGameList);
+        endGroup();
 
         addActionPair(kCtrlAddGameExe, L"+ 选择游戏程序 (.exe / .lnk)…", true,
                       kCtrlAddRunningGame, L"+ 添加当前运行中的应用", false);
@@ -1346,7 +1488,7 @@ void SettingsWindow::BuildLayout() {
         }
 
         addSection(L"程序坞显示模块");
-        float cMod = beginCard();
+        beginGroup();
         addToggle(kCtrlShowUnpinned, L"显示未固定的已打开应用（默认开启）",
                   L"运行未固定到 Dock 的软件时，自动在程序坞右侧运行区显示并保留最近使用");
         addToggle(kCtrlShowLaunchpad, L"左侧显示「启动台 (Launchpad)」图标");
@@ -1358,31 +1500,35 @@ void SettingsWindow::BuildLayout() {
                   L"支持锁屏、睡眠、注销以及带权限与失败提示的安全重启/关机");
         addToggle(kCtrlShowRecycle, L"右侧显示「废纸篓」回收站图标");
         addToggle(kCtrlShowDockIPhone, L"右侧显示「手机屏幕镜像」快捷入口");
-        endCard(cMod);
+        endGroup();
 
         addSection(L"最小化动效与台前调度");
-        float cWin = beginCard();
-        addToggle(kCtrlMinimizeToAppIcon, L"将窗口最小化到应用程序图标（默认开启 · 零重复图标）",
-                  L"窗口最小化直接吸入程序坞中对应的应用图标，不在右侧另建重复缩略图标");
-        addToggle(kCtrlMinimizeAnim, L"启用 macOS「咻」神奇沙漏吸入动效 (Genie Effect)",
-                  L"高分辨率硬件抗锯齿漏斗蒙版，丝滑吸收入对应 Dock 图标");
-        addToggle(kCtrlRestoreAnim, L"启用窗口恢复神奇沙漏反向吐出动效",
-                  L"点击 Dock 最小化应用图标时，从图标处平滑吐出展开并零闪烁交棒");
-        addSlider(kCtrlGenieDuration, L"神奇沙漏动画时长", 0.20f, 1.20f, 0.02f);
-        addToggle(kCtrlStageEnabled, L"启用高帧零闪烁 3D 台前调度 (Stage Manager)");
-        addToggle(kCtrlStageAutoHide, L"窗口靠近左边缘或最大化时弹性收起左侧舞台");
+        beginGroup();
+        addToggle(kCtrlMinimizeToAppIcon, L"将窗口最小化到应用图标",
+                  L"关闭后，最小化的窗口在程序坞右侧单独显示");
+        addToggle(kCtrlMinimizeAnim, L"使用神奇效果最小化窗口",
+                  L"最小化时，窗口会逐渐收拢到程序坞图标");
+        addToggle(kCtrlRestoreAnim, L"恢复窗口时反向播放动画",
+                  L"点按应用图标时，窗口会从图标处展开");
+        addSlider(kCtrlGenieDuration, L"窗口动画时长", 0.20f, 1.20f, 0.02f);
+        addToggle(kCtrlStageEnabled, L"台前调度");
+        addToggle(kCtrlStageAutoHide, L"窗口靠近左边缘或最大化时收起侧栏");
         addSlider(kCtrlStageMaxGroups, L"舞台最多显示应用组数", 3.0f, 7.0f, 1.0f);
         addToggle(kCtrlReplaceAltTab, L"以台前调度任务切换器替代原生 Alt+Tab");
         addSubLabel(L"任务切换快捷键");
         addSegments(kCtrlStageShortcut, {L"Alt+Tab", L"Ctrl+Alt+Tab", L"Alt+Q", L"Ctrl+Alt+S"});
-        endCard(cWin);
+        if (m_hotkeyFeedbackSlot == kCtrlStageShortcut && !m_hotkeyRecordHint.empty()) {
+            m_infoLines.push_back({m_hotkeyRecordHint, y, false, true});
+            y += 22.0f;
+        }
+        endGroup();
 
         addActionPair(kCtrlRestoreNativeAltTab, L"恢复 Windows 原生 Alt+Tab", false,
                       kCtrlOpenMissionControl, L"打开调度中心 (Mission Control)", true);
     } else if (m_activeTab == 2) {
         // ---- Tab 2: Finder 菜单栏外观/缩放/两侧固定、系统通知、独立灵动岛、AI 与邮箱 ----
         addSection(L"Finder 菜单栏");
-        float cBar = beginCard();
+        beginGroup();
         addToggle(kCtrlMenuBarEnabled, L"启用 macOS 透明毛玻璃菜单栏 (Finder)",
                   L"实时同步系统托盘图标、外接 U 盘安全弹出、上传/下载网速与输入法状态");
         addSubLabel(L"Finder 栏固定位置");
@@ -1391,23 +1537,30 @@ void SettingsWindow::BuildLayout() {
         addSubLabel(L"菜单栏背景材质");
         addSegments(kCtrlMenuBarStyle, {L"智能跟随页面顶色", L"完全透明无底色", L"经典毛玻璃"});
         addSlider(kCtrlMenuBarOpacity, L"毛玻璃背景浓度", 0.00f, 0.85f, 0.01f);
-        addToggle(kCtrlMenuBarAutoHide, L"菜单栏自动隐藏（鼠标触碰对应屏幕边缘滑出）");
-        addToggle(kCtrlDockHideOnMaximized, L"窗口最大化时仅隐藏 Dock 栏，保留 Finder 菜单栏常驻");
-        addToggle(kCtrlHideOnMaximized, L"窗口最大化时同时自动隐藏菜单栏与 Dock 栏（默认关闭）");
-        addToggle(kCtrlMenuBarReserve, L"预留 Finder 栏边缘工作区",
-                  L"开启后最大化窗口自动贴合菜单栏内侧，绝不遮挡网页或标签");
-        endCard(cBar);
+        addSlider(kCtrlMenuBarBlur, L"顶部栏背景高斯模糊度", 0.0f, 48.0f, 1.0f);
+        addSlider(kCtrlMenuBarBorderOpacity, L"顶部栏与胶囊描边对比度", 0.00f, 1.00f, 0.02f);
+        addSubLabel(L"顶部栏字体与图标颜色（改善浅色壁纸辨识度）");
+        addSegments(kCtrlMenuBarTextColorMode,
+                    {L"智能对比自适应", L"深色字 (浅壁纸)", L"亮白文字", L"自定义颜色"});
+        if (m_config.menuBarTextColorMode == L"custom") {
+            addTextInput(kCtrlInputMenuBarCustomColor, L"自定义字体颜色 (#RRGGBB)",
+                         L"例如 #1D1D1F（深灰黑）或 #FFFFFF（纯白）");
+        }
+        addToggle(kCtrlMenuBarAutoHide, L"自动隐藏菜单栏");
+        addToggle(kCtrlMenuBarReserve, L"为菜单栏留出空间",
+                  L"窗口最大化时会避开菜单栏");
+        endGroup();
 
         addSection(L"菜单栏右侧系统图标");
-        float cIcons = beginCard();
-        const bool hasWifiHw = SystemAudio::QueryNetworkStatus(false).hasWifiAdapter;
+        beginGroup();
+        const auto hasWifiHw = SystemAudio::CachedWifiHardware();
         addToggle(kCtrlMbShowNetSpeed, L"显示实时上传 / 下载网络速度",
-                  L"贴合 macOS 菜单栏风格，双行紧凑显示实时上行与下行带宽");
+                  L"分两行显示当前的上传和下载速度");
         addToggle(kCtrlMbShowExternalDrive, L"显示 U 盘与外接存储设备图标",
-                  L"自动识别接入的 U 盘与移动硬盘，右键即可安全弹出卸载");
-        addToggle(kCtrlMbShowWifi, hasWifiHw ? L"显示 Wi-Fi 网络图标" : L"显示网络连接图标");
+                  L"仅控制菜单栏安全弹出图标，不会关闭 Windows 自动播放或其他应用的通知");
+        addToggle(kCtrlMbShowWifi, hasWifiHw.value_or(false) ? L"显示 Wi-Fi 网络图标" : L"显示网络连接图标");
         addToggle(kCtrlMbShowBluetooth, L"显示蓝牙状态图标");
-        addToggle(kCtrlMbShowDisplay, L"显示显示器亮度控制图标");
+        addToggle(kCtrlMbShowDisplay, L"显示亮度控制图标");
         addToggle(kCtrlMbShowVolume, L"显示音量与静音控制图标");
         addToggle(kCtrlMbShowBattery, L"显示电池与百分比图标（含电池设备生效）");
         addToggle(kCtrlMbShowIme, L"显示输入法中/英状态图标 ([中] / [A])");
@@ -1415,24 +1568,52 @@ void SettingsWindow::BuildLayout() {
         addToggle(kCtrlMbShowTrayQuick, L"显示更多后台托盘入口按钮");
         addToggle(kCtrlMbShowControlCenter, L"显示控制中心开关图标");
         addToggle(kCtrlMbShowClock, L"显示日期、星期与时间（点击打开通知中心）");
-        endCard(cIcons);
+        endGroup();
 
         addActionPair(kCtrlResetMbSystemIcons, L"↺ 恢复显示全部默认 Finder 图标", false,
                       kCtrlOpenWifiSettings,
-                      hasWifiHw ? L"打开系统 Wi-Fi 网络设置" : L"打开系统有线网络设置", false);
+                      !hasWifiHw.has_value() ? L"打开系统网络设置" :
+                      *hasWifiHw ? L"打开系统 Wi-Fi 网络设置" : L"打开系统有线网络设置", false);
+
+        addSection(L"菜单栏日期与时间格式");
+        beginGroup();
+        {
+            SYSTEMTIME nowSt{};
+            GetLocalTime(&nowSt);
+            const menu_clock::MenuBarClockOptions previewOpt{
+                m_config.menuBarClockDateStyle, m_config.menuBarClockWeekdayStyle,
+                m_config.menuBarClockUse24Hour, m_config.menuBarClockAmPmStyle,
+                m_config.menuBarClockShowSeconds, m_config.menuBarClockCustomFormat};
+            const std::wstring previewTxt =
+                L"实时显示预览：" + menu_clock::FormatMenuBarClock(nowSt, previewOpt, false);
+            addSubLabel(previewTxt.c_str());
+        }
+        addSubLabel(L"日期显示样式");
+        addSegments(kCtrlMbClockDateStyle, {L"12月10日", L"2026年12月10日", L"2026-12-10", L"12/10", L"不显示"});
+        addSubLabel(L"星期显示样式");
+        addSegments(kCtrlMbClockWeekdayStyle, {L"周四", L"星期四", L"Thu", L"不显示"});
+        addSubLabel(L"时段前缀 / 后缀");
+        addSegments(kCtrlMbClockAmPmStyle, {L"12h 上午/下午", L"中文时段(早/午/晚)", L"12h AM/PM", L"不显示"});
+        addToggle(kCtrlMbClock24Hour, L"使用 24 小时制");
+        addToggle(kCtrlMbClockShowSeconds, L"在菜单栏显示秒数",
+                  L"只刷新时钟，网络和电量的更新频率保持不变");
+        addTextInput(kCtrlInputMbClockCustomFmt, L"自定义格式模板",
+                     L"留空使用上方预设；或填如 yyyy-MM-dd HH:mm:ss ddd（支持 yyyy/MM/dd/ddd/dddd/HH/hh/mm/ss/tt）");
+        endGroup();
+        addSingleAction(kCtrlResetMbClockFmt, L"↺ 恢复默认 Finder 栏日期时间格式（12月10日 周四 22:15）", false);
 
         addSection(L"通知横幅与角标");
-        float cNotif = beginCard();
+        beginGroup();
         addToggle(kCtrlNotifBanners, L"启用右上角液态玻璃通知横幅",
                   L"点击通知卡片直接打开并聚焦对应应用窗口、会话或网页链接");
         addToggle(kCtrlSuppressNativeToast, L"拦截隐藏 Windows 原生右下角通知弹窗");
         addToggle(kCtrlRelocateThirdParty, L"迁移抖音 / QQ / 微信右下角卡片至右上角（防挡 Dock）");
         addToggle(kCtrlAttentionBounce, L"来新消息时让程序坞图标弹跳提醒",
                   L"收到微信/QQ/邮件等新消息时轻巧跳动并保留右上角数字角标");
-        endCard(cNotif);
+        endGroup();
 
         addSection(L"免打扰与按应用静默");
-        float cSilence = beginCard();
+        beginGroup();
         addToggle(kCtrlNotifDnd, L"开启通知免打扰模式 (DND)",
                   L"暂停所有通知横幅、灵动岛消息提醒与图标弹跳");
         addToggle(kCtrlNotifQuietEnabled, L"启用定时静默时段（自动进入免打扰）",
@@ -1520,7 +1701,7 @@ void SettingsWindow::BuildLayout() {
                 y += 30.0f;
             }
         }
-        endCard(cSilence);
+        endGroup();
 
         addActionPair(kCtrlNotifAddMuteDraft, L"+ 添加输入项到静默黑名单", true,
                       kCtrlNotifAddRunningMute, L"+ 从当前运行软件选取", false);
@@ -1529,20 +1710,20 @@ void SettingsWindow::BuildLayout() {
         }
 
         addSection(L"独立灵动岛");
-        float cIsl = beginCard();
+        beginGroup();
         addToggle(kCtrlIslandEnabled, L"开启独立进程版「灵动岛」",
-                  L"独立子进程硬件分层，支持贴顶刘海岛、歌词同步与微信未读消息稳定直达");
+                  L"悬停展开，移开收起。右键灵动岛可切换为仅点击展开");
         addSubLabel(L"灵动岛显示形态");
         addSegments(kCtrlIslandStyle, {L"iPhone 悬浮灵动胶囊", L"MacBook 贴顶刘海岛"});
-        addToggle(kCtrlIslandAutoCollapse, L"空闲时自动收缩为紧凑状态胶囊");
+        addToggle(kCtrlIslandAutoCollapse, L"手动展开后，移开鼠标自动收起");
         addToggle(kCtrlIslandAutoLineMode, L"窗口全屏或最大化时自动收缩为顶部闪光条",
                   L"仅在全屏或最大化时平滑收为闪光条防遮挡，桌面常态正常显示");
         addToggle(kCtrlIslandWeChat, L"灵动岛接入微信 / QQ / 绑定邮箱新消息提醒",
-                  L"贴顶刘海常驻未读消息稳定可点、不自动悬停展开干扰操作");
-        endCard(cIsl);
+                  L"悬停阅读，滚轮切换未读应用。微信需允许通知显示消息详情");
+        endGroup();
 
         addSection(L"AI 助手额度管家");
-        float cAi = beginCard();
+        beginGroup();
         std::vector<std::wstring> aiTabLabels;
         for (const auto& p : m_config.aiProviders) {
             aiTabLabels.push_back((p.enabled ? L"● " : L"○ ") + p.name);
@@ -1555,10 +1736,10 @@ void SettingsWindow::BuildLayout() {
         addTextInput(kCtrlInputAiTotal, L"总额度", L"例如 100.0");
         addTextInput(kCtrlInputAiUsed, L"已用额度", L"例如 18.5");
         addSlider(kCtrlAiWarnPct, L"低额预警百分比阈值", 5.0f, 40.0f, 1.0f);
-        endCard(cAi);
+        endGroup();
 
         addSection(L"多邮箱 IMAP 提醒");
-        float cMail = beginCard();
+        beginGroup();
         std::vector<std::wstring> mailSlots;
         for (size_t i = 0; i < m_config.emailAccounts.size(); ++i) {
             const auto& acc = m_config.emailAccounts[i];
@@ -1576,7 +1757,7 @@ void SettingsWindow::BuildLayout() {
         addTextInput(kCtrlInputEmailAddr, L"邮箱账号地址", L"例如 yourname@qq.com / xxx@163.com");
         addTextInput(kCtrlInputEmailHost, L"IMAP 服务器", L"留空按后缀自动匹配 (SSL 993)");
         addTextInput(kCtrlInputEmailAuth, L"IMAP 授权码", L"填入邮箱客户端授权码", true);
-        endCard(cMail);
+        endGroup();
 
         const bool editingExistingMail =
             (static_cast<size_t>(m_selectedEmailIdx) < m_config.emailAccounts.size());
@@ -1587,22 +1768,23 @@ void SettingsWindow::BuildLayout() {
         addActionPair(kCtrlSyncIslandHub, L"↻ 立即同步邮箱与 AI 提醒", true, kCtrlOpenNotifCenter,
                       L"打开通知中心列表", false);
     } else if (m_activeTab == 3) {
-        // ---- Tab 3: 云端真 4K 超清壁纸中心（44 款含海滩/风景/建筑/自然/抽象/动漫/人物 + 实时动态渲染 + 勾选轮播）----
+        // ---- Tab 3: 云端真 4K 壁纸（44 款含海滩/风景/建筑/自然/抽象/动漫/人物 + 实时动态渲染 + 勾选轮播）----
         addSection(L"壁纸模式与轮换");
-        float cWp = beginCard();
+        beginGroup();
         addSubLabel(L"壁纸切换模式");
         addSegments(kCtrlWallpaperMode, {L"保持系统当前壁纸", L"固定选中壁纸", L"定时自动轮换壁纸"});
         addSubLabel(L"轮换时间间隔");
         addSegments(kCtrlWallpaperInterval, {L"5分钟", L"15分钟", L"30分钟", L"1小时", L"3小时", L"每天"});
         addToggle(kCtrlWpRotateCustom, L"仅轮播我勾选的壁纸",
                   L"点击下方任意壁纸卡片右上角「☑ 轮播」（或右键卡片）即可自由勾选参与轮播的壁纸");
-        endCard(cWp);
+        endGroup();
 
         addActionPair(kCtrlImportWallpapers, L"+ 导入本地壁纸 (.zip / 图片)…", true,
                       kCtrlNextWallpaper, L"↻ 立即切换下一张壁纸", false);
 
         if (m_wallpaperMgr) {
-            const auto entries = m_wallpaperMgr->Entries();
+            const auto entries = m_wallpaperMgr->RequestCatalog(m_config.customWallpaperDir)
+                ? m_wallpaperMgr->EntriesMeta() : std::vector<WallpaperEntry>{};
             size_t cachedCnt = 0;
             size_t cloudTotal = 0;
             for (const auto& e : entries) {
@@ -1625,7 +1807,7 @@ void SettingsWindow::BuildLayout() {
                  y, true, false});
             y += 24.0f;
 
-            addSection(L"4K 云端原画与动态壁纸库");
+            addSection(L"50 款 4K 云端超清原画库");
             const int cols = 3;
             const float gapX = 12.0f;
             const float gapY = 12.0f;
@@ -1643,35 +1825,36 @@ void SettingsWindow::BuildLayout() {
             y += std::max(1, rows) * (tileH + gapY) + 4.0f;
         }
 
-        addActionPair(kCtrlOpenWallpaperFolder, L"打开本地 4K 壁纸缓存目录", false,
-                      kCtrlReloadDynWallpaper, L"↻ 重载动态壁纸引擎", true);
+        addSingleAction(kCtrlOpenWallpaperFolder, L"打开本地 4K 壁纸缓存目录", false);
         m_infoLines.push_back(
-            {L"说明：官方动态壁纸以 4K JPG 作为高清基础纹理缓存，并由 Direct2D 30fps GPU 引擎叠加流光/推镜实时渲染。",
+            {L"说明：每次新增的真 4K 原画均自动置顶并标注「新」角标，点击任意壁纸即可在线高速下载并设为桌面壁纸。",
              y, true, false});
         y += 22.0f;
     } else if (m_activeTab == 4) {
         // ---- Tab 4: macOS 桌面文件收纳筐（支持删除）+ 12 款桌面小组件（含航空仪表盘、文档映射 & 分类粘贴板）+ 天气城市搜索 ----
         addSection(L"桌面文件收纳筐");
-        float cBox = beginCard();
+        beginGroup();
         addToggle(kCtrlDesktopBoxes, L"启用 macOS 毛玻璃桌面文件收纳筐",
                   L"与文件夹映射、剪贴板统一毛玻璃视觉；支持四边缩放、双击标题卷起、右键安全解散（文件无损回桌面）");
-        endCard(cBox);
+        endGroup();
 
         addActionPair(kCtrlNewDesktopBox, L"+ 新建桌面文件收纳筐", true,
                       kCtrlAutoOrganizeDesk, L"✦ 一键归类桌面散落文件", false);
-        addSingleAction(kCtrlDissolveAllBoxes, L"删除全部桌面文件收纳筐（所有文件 100% 无损放回桌面）", false);
+        addSingleAction(kCtrlDissolveAllBoxes, L"解散全部桌面文件收纳筐并将文件移回桌面", false);
 
         addSection(L"桌面小组件库");
-        float c0 = beginCard();
+        beginGroup();
         addToggle(kCtrlWidgetsEnabled, L"启用桌面小组件系统",
                   L"将一个组件拖到另一个上即可堆叠合一，鼠标滚轮上下翻页");
         addToggle(kCtrlWidgetTransparent, L"开启小组件透明显示（无底色纯净悬浮）",
                   L"去除卡片毛玻璃底托与阴影，也可在桌面右键任意单个小组件独立开关透明显示");
         addSlider(kCtrlWidgetOpacity, L"小组件背景浓度", 0.00f, 0.85f, 0.01f);
+        addSubLabel(L"桌面小组件尺寸规格（也可在桌面右键任意单个小组件独立切换小 / 中 / 大）");
+        addSegments(kCtrlWidgetSizePreset, {L"小尺寸（紧凑）", L"中尺寸（标准）", L"大尺寸（详尽）"});
         addToggle(kCtrlWidgetClock, L"1. 仿真时钟组件（表盘秒针 + 数字日期）");
         addToggle(kCtrlWidgetWeather, L"2. 实时天气组件（macOS 原生逐小时预报 + 卡片内搜索切换城市）");
         addToggle(kCtrlWidgetCalendar, L"3. 月历组件（日历格子与翻月控制）");
-        addToggle(kCtrlWidgetSysmon, L"4. 系统监控组件（CPU / 内存实时占用）");
+        addToggle(kCtrlWidgetSysmon, L"4. 系统监控组件（CPU / 内存 / GPU 实时占用）");
         addToggle(kCtrlWidgetNote, L"5. 快捷便签组件（点击直接输入中英文与粘贴）");
         addToggle(kCtrlWidgetBattery, L"6. 电池健康组件（电量圆环与续航估算）");
         addToggle(kCtrlWidgetMusic, L"7. 黑胶音乐歌词组件（唱片封面、歌词与切歌）");
@@ -1688,7 +1871,7 @@ void SettingsWindow::BuildLayout() {
             m_config.docWidgetFolderPath.empty() ? L"系统默认「文档 (Documents)」目录" : m_config.docWidgetFolderPath;
         m_infoLines.push_back({L"当前文档映射目录：" + curDocDir, y, true, true});
         y += 22.0f;
-        endCard(c0);
+        endGroup();
 
         addSingleAction(kCtrlChooseDocFolder, L"选择「文档映射小组件」绑定的目标文件夹…", true);
 
@@ -1696,7 +1879,7 @@ void SettingsWindow::BuildLayout() {
                       kCtrlUnstackAllWidgets, L"⊞ 一键拆开全部堆叠平铺", false);
 
         addSection(L"天气定位与城市搜索");
-        float c1 = beginCard();
+        beginGroup();
         addSubLabel(L"常用城市快捷切换");
         addSegments(kCtrlWeatherCity, {L"自动定位", L"北京", L"上海", L"深圳", L"广州"});
         addTextInput(kCtrlInputWeatherCity, L"搜索任意城市",
@@ -1737,7 +1920,7 @@ void SettingsWindow::BuildLayout() {
                 y += 22.0f;
             }
         }
-        endCard(c1);
+        endGroup();
 
         addActionPair(kCtrlApplyWeatherCity, L"✓ 切换到输入的城市", true,
                       kCtrlAutoWeatherCity, L"📍 恢复自动精准定位", false);
@@ -1746,55 +1929,60 @@ void SettingsWindow::BuildLayout() {
     } else if (m_activeTab == 5) {
         // ---- Tab 5: 三生态手机屏幕镜像（iPhone · 安卓 · 鸿蒙 HarmonyOS） ----
         addSection(L"三生态镜像入口");
-        float cTab = beginCard();
+        beginGroup();
         addSubLabel(L"默认打开的镜像标签页");
         addSegments(kCtrlPhoneMirrorTab, {L"iPhone", L"安卓 120Hz", L"鸿蒙 HarmonyOS"});
-        addToggle(kCtrlShowDockIPhone, L"在程序坞右侧显示「手机屏幕镜像」图标");
-        endCard(cTab);
+        endGroup();
 
         addActionPair(kCtrlOpenIPhoneMirror, L"▶ 打开 iPhone 镜像控台", true,
                       kCtrlOpenAndroidMirror, L"▶ 打开安卓 120Hz 镜像控台", true);
         addActionPair(kCtrlOpenHarmonyMirror, L"▶ 打开鸿蒙屏幕镜像控台", true,
-                      kCtrlHarmonyWirelessDisplay, L"纯血鸿蒙 5/NEXT 无线投屏接收", false);
+                      kCtrlHarmonyWirelessDisplay, L"接收鸿蒙 5 / NEXT 无线投屏", false);
 
         addSection(L"安卓 120Hz 无线调试与有线镜像");
-        float cAd = beginCard();
+        beginGroup();
         addTextInput(kCtrlInputAndroidAddr, L"安卓无线地址",
                      L"手机「无线调试」页面显示的 IP:端口（如 192.168.1.88:38421）");
         addSubLabel(L"安卓画质与帧率档位");
         addSegments(kCtrlAndroidMode, {L"120Hz 超清 (16M)", L"60Hz 均衡 (8M)", L"极速低延迟 (4M)"});
+        addSubLabel(L"电脑物理键盘打字模式（安卓 / 鸿蒙 2·3·4 共享生效）");
+        addSegments(kCtrlAndroidKeyboardMode, {L"HID 物理硬件键盘直输 (推荐)", L"SDK 系统兼容按键模式"});
         addToggle(kCtrlAndroidScreenOff, L"安卓投屏时自动熄灭手机屏幕（省电防窥 · 电脑可正常操控）");
         addToggle(kCtrlAndroidTopmost, L"安卓投屏窗口保持置顶，上屏后折叠控制条");
         m_infoLines.push_back(
-            {L"提示：Android 11+ 首次无线调试可在镜像控台内使用「使用配对码配对」完成一次性配对后，直接用无线调试 IP:端口连接。",
+            {L"提示：镜像控台内置「电脑键盘中英文直输栏」（支持电脑搜狗/微软拼音回车直发手机）；小米澎湃OS / vivo / OPPO 若无法打字或点击，请在手机开发者选项开启「USB 调试（安全设置）/ 模拟点击」。",
              y + 4.0f, true, true});
         y += 24.0f;
-        endCard(cAd);
+        endGroup();
 
         addSection(L"鸿蒙 HarmonyOS 镜像");
-        float cHm = beginCard();
+        beginGroup();
         addTextInput(kCtrlInputHarmonyAddr, L"鸿蒙无线地址", L"例如 192.168.1.88:5555");
         addSubLabel(L"鸿蒙画质与帧率档位");
         addSegments(kCtrlHarmonyMode, {L"120Hz 超清 (16M)", L"60Hz 均衡 (8M)", L"极速低延迟 (4M)"});
         addToggle(kCtrlHarmonyScreenOff, L"鸿蒙投屏时自动熄灭手机屏幕（省电防窥 · 电脑可正常操控）");
         addToggle(kCtrlHarmonyTopmost, L"鸿蒙投屏窗口保持置顶，上屏后折叠控制条");
-        endCard(cHm);
+        endGroup();
 
         addSection(L"iPhone (iOS) 屏幕镜像");
-        float cIp = beginCard();
+        beginGroup();
         addTextInput(kCtrlInputIPhoneName, L"镜像设备名称", L"MacDock AirPlay");
         addSubLabel(L"串流画质策略");
         addSegments(kCtrlIPhoneMode, {L"超清原画 (60fps)", L"均衡流畅", L"极速低延迟"});
         addToggle(kCtrlIPhoneAutoCrop, L"仅横屏时自动去黑边适配（竖屏保留完整长页面）");
         addToggle(kCtrlIPhoneAutoFold, L"画面上屏后自动将控制面板折叠为精简悬浮条");
-        endCard(cIp);
+        m_infoLines.push_back(
+            {L"技术边界说明：iOS 屏幕镜像基于 Apple AirPlay 单向音视频流协议，Windows 端不支持经 AirPlay 反向注入键盘输入；如需电脑键盘在 iPhone 打字，请通过蓝牙将电脑/外接键盘与 iPhone 配对。",
+             y + 4.0f, true, true});
+        y += 24.0f;
+        endGroup();
 
         addActionPair(kCtrlInstallAppleUsb, L"配置 iPhone USB 有线驱动支持", false,
                       kCtrlOpenControlCenter, L"打开控制中心", false);
     } else if (m_activeTab == 6) {
         // ---- Tab 6: 启动台与全局快捷键 ----
         addSection(L"液态玻璃启动台");
-        float cKey = beginCard();
+        beginGroup();
         addSubLabel(L"启动台呈现形式");
         addSegments(kCtrlLaunchpadMode, {L"全屏沉浸启动台", L"iOS 26 悬浮玻璃框 (默认)"});
         addSubLabel(L"玻璃材质外观");
@@ -1805,14 +1993,14 @@ void SettingsWindow::BuildLayout() {
         addToggle(kCtrlLaunchpadDualPane, L"启用双栏布局（左侧常用应用 + 右侧全部应用）");
         addToggle(kCtrlLaunchpadHideNames, L"隐藏应用名称（启动台仅显示纯净图标）",
                   L"隐藏图标下方文字标签，图标在网格内居中对齐呈现极简纯净观感");
-        endCard(cKey);
+        endGroup();
 
         addSection(L"全局索引、智能剪贴板与算式计算");
-        float cQs = beginCard();
-        addToggle(kCtrlDoubleCtrlSearch, L"启用全局索引与智能剪贴板（支持直接输入算式计算）",
-                  L"输入框自动进「剪贴板」，桌面自动进「全盘文件」；输入如 1231+123、(48+12)*5/3 直接出结果，游戏模式静默");
+        beginGroup();
+        addToggle(kCtrlDoubleCtrlSearch, L"启用文件快搜和智能剪贴板",
+                  L"首次打开时建立索引。可搜索文件、查看剪贴板、计算和换算单位");
         {
-            pushCardDividerIfNeeded();
+            pushRowDividerIfNeeded();
             const int qsSlot = 7;
             const std::wstring curVal = m_config.quickSearchHotkey;
             const bool isRec = (m_recordingHotkeySlot == qsSlot);
@@ -1824,7 +2012,7 @@ void SettingsWindow::BuildLayout() {
             } else {
                 dispKey = hotkey_logic::FormatShortcutDisplay(curVal);
             }
-            m_infoLines.push_back({L"自定义唤起快捷键（不再限定双击 Ctrl）", y + 9.0f, false, true});
+            m_infoLines.push_back({L"打开快搜的快捷键", y + 9.0f, false, true});
             const float clrW = 54.0f;
             const float dblW = 86.0f;
             const float recW = 166.0f;
@@ -1844,36 +2032,42 @@ void SettingsWindow::BuildLayout() {
                                   0, 0, 0, 0, false});
             y += 38.0f;
             m_infoLines.push_back(
-                {L"说明：点击上方快捷键按钮可录制任意组合键（如 Alt+Space / Ctrl+Shift+F）并立即生效，无需开启下方系统热键总开关。",
+                {m_hotkeyFeedbackSlot == qsSlot && !m_hotkeyRecordHint.empty()
+                     ? m_hotkeyRecordHint
+                     : L"点按键框录制组合键。快搜可独立于下方的全局快捷键使用。",
                  y + 3.0f, true, true});
             y += 22.0f;
         }
-        endCard(cQs);
+        endGroup();
 
         addSection(L"全局快捷键开关与钩子保护");
-        float cHk = beginCard();
-        addToggle(kCtrlGlobalHotkeys, L"启用 MacDock 全局快捷键总开关（默认关闭）",
-                  L"关闭时不向系统注册下方经典热键；开启后下方各项仍可逐项自定义或单独禁用");
-        addToggle(kCtrlWinDigitHotkeys, L"启用 Win+1~9 切换程序坞应用（默认关闭）",
-                  L"关闭时不安装底层键盘钩子，彻底零干扰系统锁屏与输入法选词；按需开启");
-        addToggle(kCtrlMouseSideSnap, L"启用鼠标侧键快捷分屏（默认关闭）",
-                  L"关闭时不安装底层鼠标钩子，完全不占用鼠标前进 / 后退侧键");
-        addToggle(kCtrlSnapHotkeys, L"启用 Ctrl+Alt+方向键 / Enter 快捷分屏（默认关闭）",
-                  L"需同时开启上方总开关生效；关闭时不占用 Ctrl+Alt+←/→/↓/Enter");
-        addToggle(kCtrlHotCorners, L"启用屏幕热角（默认关闭）", L"鼠标滑向左上角打开调度中心，右上角打开启动台");
-        addToggle(kCtrlAutoStart, L"随 Windows 登录自动启动 MacDock（管理员计划任务）");
-        endCard(cHk);
+        beginGroup();
+        addToggle(kCtrlGlobalHotkeys, L"启用全局快捷键",
+                  L"可在下方分别修改或停用各项快捷键");
+        addToggle(kCtrlWinDigitHotkeys, L"使用 Win + 数字键切换应用",
+                  L"数字 1 到 9 对应程序坞中前九个应用");
+        addToggle(kCtrlMouseSideSnap, L"使用鼠标侧键分屏",
+                  L"关闭后可继续使用侧键前进和后退");
+        addToggle(kCtrlSnapHotkeys, L"使用快捷键分屏",
+                  L"需先启用全局快捷键，再使用 Ctrl + Alt 加左右键、下键或回车键");
+        addToggle(kCtrlHotCorners, L"启用屏幕热角", L"鼠标滑向左上角打开调度中心，右上角打开启动台");
+        endGroup();
 
         addSection(L"自定义全局快捷键");
-        float cCustomHk = beginCard();
+        beginGroup();
         y += 4.0f;
         const std::wstring hkBanner =
             m_config.enableGlobalHotkeys
                 ? L"全局快捷键总开关已开启：点击下方按键框即可自定义组合键（支持 Ctrl/Alt/Shift/Win + 键 或 F1~F12）"
-                : L"当前总开关已关闭：以下 7 项经典热键均未占用系统按键（您仍可提前定制，或保持关闭零占用）";
+                : L"当前总开关已关闭：以下 7 项经典热键不响应，您可以提前定制，开启时再检查占用。";
         m_infoLines.push_back({hkBanner, y, !m_config.enableGlobalHotkeys, true});
         y += 22.0f;
-        if (!m_hotkeyRecordHint.empty()) {
+        const auto warning = m_callbacks.onQueryHotkeyWarning ? m_callbacks.onQueryHotkeyWarning() : std::wstring{};
+        if (!warning.empty()) {
+            m_infoLines.push_back({L"• " + warning, y, false, true});
+            y += 22.0f;
+        }
+        if (!m_hotkeyRecordHint.empty() && m_hotkeyFeedbackSlot != 7 && m_hotkeyFeedbackSlot != kCtrlStageShortcut) {
             m_infoLines.push_back({L"• " + m_hotkeyRecordHint, y, false, true});
             y += 22.0f;
         }
@@ -1887,8 +2081,8 @@ void SettingsWindow::BuildLayout() {
             L"7. 临时显隐原生任务栏",
         };
         for (int hi = 0; hi < 7; ++hi) {
-            if (hi > 0) m_cardDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
-            const std::wstring* field = HotkeyFieldForSlot(hi);
+            if (hi > 0) m_rowDividers.push_back({contentX + rowPad, contentX + contentW - rowPad, y});
+            const std::wstring* field = HotkeyFieldForSlot(m_config, hi);
             const std::wstring curVal = field ? *field : L"off";
             const bool isRec = (m_recordingHotkeySlot == hi);
             const std::wstring btnText =
@@ -1907,9 +2101,9 @@ void SettingsWindow::BuildLayout() {
             y += 35.0f;
         }
         y += 2.0f;
-        endCard(cCustomHk);
+        endGroup();
 
-        addSingleAction(kCtrlClearAllHotkeys, L"一键清空并关闭所有快捷键与键鼠钩子（零占用）", false);
+        addSingleAction(kCtrlClearAllHotkeys, L"清空快捷键并关闭键鼠监听", false);
 
         addActionPair(kCtrlAddLaunchpadApp, L"+ 添加应用 / 绿色软件到启动台…", true,
                       kCtrlOpenLaunchpad, L"打开启动台 (支持拖拽调大小)", false);
@@ -1930,10 +2124,11 @@ void SettingsWindow::BuildLayout() {
     } else if (m_activeTab == 7) {
         // ---- Tab 7: 官方宣传网站更新源与开发者日志 ----
         addSection(L"版本与在线更新");
-        float cUp = beginCard();
+        beginGroup();
         y += 6.0f;
         UpdateCheckStatus st;
         if (m_updateChecker) st = m_updateChecker->Status();
+        m_awaitingInstallerStatus = st.waitingForInstaller;
         m_infoLines.push_back(
             {L"当前安装版本：MacDock v" + st.currentVersion + L"   |   官网最新版本：v" + st.latestVersion,
              y, false, true});
@@ -1943,23 +2138,41 @@ void SettingsWindow::BuildLayout() {
         y += 23.0f;
         m_infoLines.push_back({L"更新状态：" + st.statusText, y, !st.hasUpdate, true});
         y += 23.0f;
-        addToggle(kCtrlAutoCheckUpdates, L"启动及后台定期检查官网新版本并弹窗推送");
-        endCard(cUp);
+        addToggle(kCtrlAutoCheckUpdates, L"自动检查更新并通知我");
+        endGroup();
 
-        const std::wstring rightBtnLabel =
-            st.downloading
-                ? (L"正在下载升级包 (" + std::to_wstring(st.downloadProgressPct) + L"%)…")
-                : (st.hasUpdate ? L"一键下载并无缝升级新版" : L"访问 MacDock 官方宣传网站");
-        addActionPair(kCtrlCheckUpdates, L"立即连接官网检查更新", true,
-                      st.hasUpdate ? kCtrlUpgradeNow : kCtrlOpenGitHubRelease,
-                      rightBtnLabel, st.hasUpdate);
-        if (!st.quarkUrl.empty()) {
-            addActionPair(kCtrlOpenQuarkDownload, L"夸克网盘极速分流下载（国内满速）", false,
-                          kCtrlOpenGitHubRelease, L"打开官方宣传站下载页", false);
+        const bool installBlocked = st.waitingForInstaller || st.installationUnconfirmed;
+        const bool busy = st.checking || st.downloading;
+        const bool upgradeAction = st.hasUpdate || installBlocked;
+        const std::wstring rightBtnLabel = st.downloading
+            ? (L"正在下载升级包 (" + std::to_wstring(st.downloadProgressPct) + L"%)…")
+            : st.waitingForInstaller ? L"正在等待安装，请勿重复启动"
+            : st.installationUnconfirmed ? L"请先核对安装进度"
+            : st.checking && upgradeAction ? L"请等待检查完成"
+            : upgradeAction ? L"下载并安装更新" : L"访问 MacDock 官网";
+        addActionPair(kCtrlCheckUpdates, st.checking ? L"正在检查更新…" : L"立即连接官网检查更新", !busy,
+                      upgradeAction ? kCtrlUpgradeNow : kCtrlOpenGitHubRelease,
+                      rightBtnLabel, upgradeAction && !busy && !installBlocked);
+        m_controls[m_controls.size() - 2].disabled = busy;
+        m_controls.back().disabled = upgradeAction && (busy || installBlocked);
+        if (!st.quarkUrl.empty() || !st.baiduUrl.empty()) {
+            if (!st.quarkUrl.empty() && !st.baiduUrl.empty()) {
+                addActionPair(kCtrlOpenQuarkDownload, L"从夸克网盘下载", false,
+                              kCtrlOpenBaiduDownload, L"从百度网盘下载", false);
+            } else if (!st.quarkUrl.empty()) {
+                addActionPair(kCtrlOpenQuarkDownload, L"从夸克网盘下载", false,
+                              kCtrlOpenGitHubRelease, L"打开官网下载页", false);
+            } else {
+                addActionPair(kCtrlOpenBaiduDownload, L"从百度网盘下载", false,
+                              kCtrlOpenGitHubRelease, L"打开官网下载页", false);
+            }
+        } else if (installBlocked) {
+            // Guard automatic resubmission, not a deliberately opened download page.
+            addSingleAction(kCtrlOpenGitHubRelease, L"打开官网下载页", false);
         }
 
         addSection(L"开发者更新日志");
-        float cLog = beginCard();
+        beginGroup();
         y += 8.0f;
         const auto logLines = UpdateChecker::LoadDeveloperChangelogLines();
         for (const auto& ln : logLines) {
@@ -1968,29 +2181,35 @@ void SettingsWindow::BuildLayout() {
             y += 22.0f;
         }
         y += 6.0f;
-        endCard(cLog);
+        endGroup();
     } else if (m_activeTab == 8) {
         // ---- Tab 8: 软件打赏支持页面（微信支付 & 支付宝收款码）----
         LoadDonationQrBitmaps();
         addSection(L"赞赏支持独立开发者（爱运动的Cc）");
-        float cDon = beginCard();
+        beginGroup();
         y += 8.0f;
-        m_infoLines.push_back({L"感谢使用 MacDock！每一份赞赏都是持续打磨极致流畅体验的最大动力 ❤️", y, false, true});
+        m_infoLines.push_back({L"感谢你支持 MacDock 的持续开发。", y, false, true});
         y += 26.0f;
         m_donateQrYDip = y;
         y += 268.0f;
+#ifdef MACDOCK_DEV_ADMIN
         m_infoLines.push_back(
             {L"提示：您也可将新收款码命名为 wechat_qr.jpg / alipay_qr.jpg 放入自定义目录随时替换", y, true, true});
         y += 24.0f;
-        endCard(cDon);
+#endif
+        endGroup();
 
+#ifdef MACDOCK_DEV_ADMIN
         addActionPair(kCtrlOpenDonateFolder, L"打开收款码自定义替换目录", false,
-                      kCtrlOpenGitHubRelease, L"访问 MacDock 官方宣传网站", true);
+                      kCtrlOpenGitHubRelease, L"访问 MacDock 官网", true);
+#else
+        addSingleAction(kCtrlOpenGitHubRelease, L"访问 MacDock 官网", true);
+#endif
     } else {
-        // ---- Tab 9: 问题反馈与建议（支持图片截图上传 · 单一客户端：普通用户仅提交，管理员实时接收推送与预览）----
+        // ---- Tab 9: 问题反馈（公开版仅提供用户匿名反馈与 GitHub Issues，开发者后台经 MACDOCK_DEV_ADMIN 宏隔离）----
         m_bugThumbYDip = -1.0f;
         addSection(L"提交问题与建议");
-        float cBug = beginCard();
+        beginGroup();
         addSubLabel(L"反馈问题分类");
         addSegments(kCtrlBugCategory, {L"功能异常", L"界面显示", L"性能流畅度", L"新功能建议"});
         addTextInput(kCtrlInputBugTitle, L"问题简述标题", L"一句话概括遇到的问题或建议（必填）");
@@ -2000,7 +2219,7 @@ void SettingsWindow::BuildLayout() {
         y += 4.0f;
         if (!m_bugAttachments.empty()) {
             m_infoLines.push_back(
-                {L"📎 已附带截图 (" + std::to_wstring(m_bugAttachments.size()) + L"/3) · 提交后将随工单直达开发者后台：",
+                {L"📎 已附带截图 (" + std::to_wstring(m_bugAttachments.size()) + L"/3) · 提交后将随工单直达开发者看板：",
                  y, false, true});
             y += 20.0f;
             m_bugThumbYDip = y;
@@ -2014,24 +2233,29 @@ void SettingsWindow::BuildLayout() {
                                            ? m_bugLocalHint
                                            : (!bugSnap.statusMessage.empty()
                                                   ? bugSnap.statusMessage
-                                                  : L"提示：提交后将绑定本机专属反馈编号，开发者回复「BUG已修复」后将第一时间通知您。");
+                                                  : L"说明：本反馈通道完全可选且仅在您点击提交时匿名发送，也可直接前往 GitHub Issues 公开反馈。");
         m_infoLines.push_back({L"• " + statusTxt, y, false, true});
         y += 22.0f;
         if (!bugSnap.reporterTag.empty()) {
             m_infoLines.push_back(
-                {L"• 本机专属反馈人编号：" + bugSnap.reporterTag + L"（仅您本人可查看对应处理与修复回复）",
+                {L"• 本机匿名反馈编号：" + bugSnap.reporterTag + L"（仅用于查看本人历史反馈的修复回复）",
                  y, true, true});
             y += 22.0f;
         }
-        endCard(cBug);
+        endGroup();
 
         addActionPair(kCtrlAddBugImage,
                       L"+ 添加问题截图 (" + std::to_wstring(m_bugAttachments.size()) + L"/3)", false,
                       kCtrlClearBugImages, L"清空已选截图", false);
 
+#ifdef MACDOCK_DEV_ADMIN
         addActionPair(kCtrlSubmitBug, bugSnap.busy ? L"正在同步云端…" : L"提交问题反馈给开发者", true,
                       kCtrlToggleAdminLogin,
                       bugSnap.isAdmin ? L"管理员推送与清单已激活" : L"管理员通道（仅开发者）", false);
+#else
+        addActionPair(kCtrlSubmitBug, bugSnap.busy ? L"正在同步云端…" : L"匿名提交问题反馈", true,
+                      kCtrlOpenGitHubIssues, L"前往 GitHub Issues 公开反馈", false);
+#endif
 
         // 本机反馈人专属「我的反馈记录与处理结果」（反馈人与修复回复 1 对 1 严格对应）
         if (!bugSnap.myItems.empty() || !bugSnap.isAdmin) {
@@ -2042,19 +2266,19 @@ void SettingsWindow::BuildLayout() {
             addSection(myHdr.c_str());
             addSingleAction(kCtrlRefreshMyBugs, L"↻ 刷新我的反馈处理结果与开发者回复", false);
             if (bugSnap.myItems.empty()) {
-                float cMyEmpty = beginCard();
+                beginGroup();
                 y += 8.0f;
                 m_infoLines.push_back(
                     {L"您尚未通过当前设备提交过反馈；提交后可在此实时查看开发者是否已回复「BUG已修复」。", y, true,
                      true});
                 y += 24.0f;
-                endCard(cMyEmpty);
+                endGroup();
             } else {
                 const size_t maxMy = std::min<size_t>(bugSnap.myItems.size(), 20);
                 for (size_t mi = 0; mi < maxMy; ++mi) {
                     const auto& mb = bugSnap.myItems[mi];
                     const bool resolved = (mb.status == L"resolved");
-                    float cMy = beginCard();
+                    beginGroup();
                     y += 6.0f;
                     const std::wstring l1 =
                         L"#" + std::to_wstring(mb.seq) + L" [" + mb.category + L"] " +
@@ -2073,22 +2297,23 @@ void SettingsWindow::BuildLayout() {
                                                y, true, true});
                         y += 21.0f;
                     }
-                    endCard(cMy);
+                    endGroup();
                 }
             }
         }
 
+#ifdef MACDOCK_DEV_ADMIN
         if (!bugSnap.isAdmin) {
             if (m_showAdminLoginBox) {
                 addSection(L"开发者管理员通道验证（验证通过后本机自动接收新反馈弹窗推送并解锁完整清单）");
-                float cAdm = beginCard();
+                beginGroup();
                 addTextInput(kCtrlInputAdminKey, L"管理员密钥", L"请输入开发者专属云端密钥", true);
                 y += 4.0f;
                 m_infoLines.push_back(
                     {L"• 安全说明：客户端不内置任何密钥；验证通过后使用 Windows DPAPI 绑定当前系统账户加密保存。",
                      y, true, true});
                 y += 22.0f;
-                endCard(cAdm);
+                endGroup();
                 addSingleAction(kCtrlVerifyAdminKey, L"✓ 云端验证并激活本机管理员推送与完整清单", true);
             }
         } else {
@@ -2100,18 +2325,18 @@ void SettingsWindow::BuildLayout() {
                           kCtrlOpenBugWebAdmin, L"🌐 打开云端网页管理控制台", false);
 
             if (bugSnap.items.empty()) {
-                float cEmpty = beginCard();
+                beginGroup();
                 y += 8.0f;
                 m_infoLines.push_back({L"当前暂无用户提交的 Bug 反馈记录。新反馈到达时将自动向您弹出桌面横幅与灵动岛推送！",
                                        y, true, true});
                 y += 24.0f;
-                endCard(cEmpty);
+                endGroup();
             } else {
                 const size_t maxShow = std::min<size_t>(bugSnap.items.size(), 40);
                 for (size_t bi = 0; bi < maxShow; ++bi) {
                     const auto& b = bugSnap.items[bi];
                     const bool resolved = (b.status == L"resolved");
-                    float cItem = beginCard();
+                    beginGroup();
                     y += 6.0f;
                     const std::wstring line1 =
                         L"#" + std::to_wstring(b.seq) + L" [" + b.category + L"] " +
@@ -2146,7 +2371,7 @@ void SettingsWindow::BuildLayout() {
                         m_infoLines.push_back({repMeta, y, false, true});
                         y += 21.0f;
                     }
-                    endCard(cItem);
+                    endGroup();
 
                     if (!b.images.empty()) {
                         addSingleAction(kCtrlBugViewImgBase + static_cast<int>(bi),
@@ -2164,6 +2389,7 @@ void SettingsWindow::BuildLayout() {
             }
             addSingleAction(kCtrlLogoutAdmin, L"退出本机管理员身份（关闭实时推送与清单展示）", false);
         }
+#endif
     }
 
     m_maxScrollDip = std::max(0.0f, (y + 24.0f) - m_panelH);
@@ -2180,35 +2406,37 @@ bool SettingsWindow::UpdatePanelHeightForMonitor(HMONITOR mon) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
-    const float dpi = std::max(1.0f, m_dpiScale);
-    const float workHDip = static_cast<float>(mi.rcWork.bottom - mi.rcWork.top) / dpi;
-    const float targetH = std::round(std::clamp(workHDip - 34.0f, 480.0f, 724.0f));
-    if (std::fabs(targetH - m_panelH) > 0.5f) {
-        m_panelH = targetH;
-        return true;
-    }
-    return false;
+    const float dpi = panel_fit::Dpi(mon,m_dpiScale);
+    const float next = panel_fit::Scale(mi.rcWork,dpi,{m_panelW,480.f,m_shadowPad});
+    const float workHDip = static_cast<float>(mi.rcWork.bottom - mi.rcWork.top - 2) / next;
+    const float targetH = std::floor(std::clamp(workHDip - 2*m_shadowPad - 4.f, 480.f, 724.f));
+    const bool changed = std::fabs(targetH - m_panelH) > 0.5f || std::fabs(next-m_dpiScale) > 0.0001f;
+    m_dpiScale=next;
+    m_panelH=targetH;
+    return changed;
 }
 
 void SettingsWindow::RecreateTextFormats() {
     m_titleFmt =
         m_glass.CreateTextFormat(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_headerTitleFmt =
-        m_glass.CreateTextFormat(16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_sectionFmt =
-        m_glass.CreateTextFormat(12.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(13.6f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_labelFmt =
-        m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_editFmt =
-        m_glass.CreateTextFormat(11.8f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+        m_glass.CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
     m_subFmt =
-        m_glass.CreateTextFormat(10.4f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(11.4f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_valueFmt =
-        m_glass.CreateTextFormat(11.6f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
+        m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
     m_centerFmt =
-        m_glass.CreateTextFormat(11.3f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
+        m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_tabFmt =
-        m_glass.CreateTextFormat(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_glass.CreateTextFormat(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    m_selectedTabFmt =
+        m_glass.CreateTextFormat(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
     m_smallCenterFmt =
         m_glass.CreateTextFormat(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true);
 }
@@ -2223,72 +2451,103 @@ void SettingsWindow::CenterOnCurrentMonitor() {
     if (!GetMonitorInfoW(mon, &mi)) return;
     if (UpdatePanelHeightForMonitor(mon)) {
         BuildLayout();
-        m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, 18.0f, m_dpiScale, m_theme, 32.0f,
-                              m_theme.dark ? 0.50f : 0.64f);
+        m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, kSettingsCorner, m_dpiScale, m_theme, 32.0f,
+                              LiquidGlass::ContentTint(m_theme.dark));
+        RecreateTextFormats();
         RedrawContent();
     }
     const int winW = m_glass.WindowWidthPx();
     const int winH = m_glass.WindowHeightPx();
-    const int shadowPadPx = static_cast<int>(std::lround(m_shadowPad * m_dpiScale));
-    const int workW = mi.rcWork.right - mi.rcWork.left;
-    const int workH = mi.rcWork.bottom - mi.rcWork.top;
-    const int centeredLeft = mi.rcWork.left + (workW - winW) / 2;
-    const int centeredTop = mi.rcWork.top + (workH - winH) / 2;
-    const int minLeft = static_cast<int>(mi.rcWork.left) - shadowPadPx;
-    const int maxLeft = std::max<int>(minLeft, static_cast<int>(mi.rcWork.right) - winW + shadowPadPx);
-    const int left = std::clamp(centeredLeft, minLeft, maxLeft);
-    const int top = std::max<int>(static_cast<int>(mi.rcWork.top) - shadowPadPx, centeredTop);
-    SetWindowPos(m_hwnd, HWND_NOTOPMOST, left, top, winW, winH, SWP_SHOWWINDOW);
+    const int left = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - winW) / 2;
+    const int top = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - winH) / 2;
+    SetWindowPos(m_hwnd, HWND_NOTOPMOST, left, top, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void SettingsWindow::RebuildPresentation(HMONITOR targetMon) {
+    if (targetMon) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(GetDpiForMonitor(targetMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx > 0) {
+            m_dpiScale = static_cast<float>(dx) / 96.0f;
+        }
+    }
+    UpdatePanelHeightForMonitor(targetMon);
+
+    BuildLayout();
+    m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, kSettingsCorner, m_dpiScale, m_theme, 32.0f,
+                          LiquidGlass::ContentTint(m_theme.dark));
+    RecreateTextFormats();
+
+    RedrawContent();
+
+}
+
+void SettingsWindow::RebuildAfterDeviceLoss(const Theme& theme) {
+    m_theme = theme;
+    if (!m_visible || !m_hwnd || IsIconic(m_hwnd) || !IsWindowVisible(m_hwnd)) return;
+    RebuildPresentation(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST));
 }
 
 void SettingsWindow::Show(const DockConfig& config, const Theme& theme, float dpiScale, int initialTab) {
     if (!m_hwnd) return;
+    const bool alreadyOpen = m_visible;
     if (IsIconic(m_hwnd)) {
         ShowWindow(m_hwnd, SW_RESTORE);
     }
-    if (initialTab >= 0 && initialTab < kTabCount && initialTab != m_activeTab) {
+    if (!m_hwnd || IsIconic(m_hwnd)) return;
+
+    const bool validTab = initialTab >= 0 && initialTab < kTabCount;
+    const bool navigate = validTab && (initialTab != m_activeTab || !m_settingsSearchDraft.empty());
+    if (!alreadyOpen || navigate) {
+        // A deliberate navigation commits the focused edit before changing
+        // the page. Merely waking the same editing session never flushes it.
+        BlurTextInput();
+        m_settingsSearchDraft.clear();
+        m_searchHits.clear();
+        m_hoverCtrl = -1;
+        m_activeSliderCtrl = -1;
+    }
+    if (navigate) {
         m_activeTab = initialTab;
         m_scrollDip = 0.0f;
+        m_recordingHotkeySlot = -1;
+        m_hotkeyRecordHint.clear();
     }
-    m_config = config;
+    if (!alreadyOpen) {
+        m_config = config;
+        m_lookHistory.before.reset();
+        m_back.clear();
+        m_forward.clear();
+        m_searchSelection=0;
+        m_dpiScale = std::max(1.0f, dpiScale);
+        m_weatherCityDraft = m_config.weatherCity;
+        m_weatherSearchHint.clear();
+        m_selectedEmailIdx = 0;
+        LoadEmailDraftFromSelection();
+        LoadAiQuotaDrafts();
+    }
     m_theme = theme;
-    m_dpiScale = std::max(1.0f, dpiScale);
     m_autoStart = AutoStart::IsEnabled(true);
-    m_hoverCtrl = -1;
-    m_activeSliderCtrl = -1;
-    m_settingsSearchDraft.clear();
-    m_weatherCityDraft = m_config.weatherCity;
-    m_weatherSearchHint.clear();
-    BlurTextInput();
-    m_selectedEmailIdx = 0;
-    LoadEmailDraftFromSelection();
-    LoadAiQuotaDrafts();
-    if (m_wallpaperMgr && m_wallpaperMgr->Count() == 0) {
-        m_wallpaperMgr->RefreshCatalog(m_config.customWallpaperDir);
-    }
-    if (m_activeTab == 9 && m_bugService) {
-        m_bugService->RefreshMyBugsAsync();
-        if (m_bugService->IsAdminUnlocked()) m_bugService->RefreshAdminListAsync();
+    if (!alreadyOpen || validTab) {
+        if (m_activeTab == 3 && m_wallpaperMgr) {
+            m_wallpaperMgr->RequestCatalog(m_config.customWallpaperDir, true);
+        }
+        if (m_activeTab == 9 && m_bugService) {
+            m_bugService->RefreshMyBugsAsync();
+            if (m_bugService->IsAdminUnlocked()) m_bugService->RefreshAdminListAsync();
+        }
     }
 
     HMONITOR targetMon = nullptr;
-    if (!m_visible) {
+    if (!alreadyOpen) {
         POINT pt{};
         GetCursorPos(&pt);
         targetMon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     } else {
         targetMon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     }
-    UpdatePanelHeightForMonitor(targetMon);
+    RebuildPresentation(targetMon);
 
-    BuildLayout();
-    m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, 18.0f, m_dpiScale, m_theme, 32.0f,
-                          m_theme.dark ? 0.50f : 0.64f);
-    RecreateTextFormats();
-
-    RedrawContent();
-
-    if (!m_visible) {
+    if (!alreadyOpen) {
         CenterOnCurrentMonitor();
     } else {
         RECT wr{};
@@ -2298,17 +2557,22 @@ void SettingsWindow::Show(const DockConfig& config, const Theme& theme, float dp
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         if (targetMon && GetMonitorInfoW(targetMon, &mi)) {
-            const int shadowPadPx = static_cast<int>(std::lround(m_shadowPad * m_dpiScale));
-            targetTop = std::max<int>(mi.rcWork.top - shadowPadPx, targetTop);
+            const auto pos=panel_fit::Place(mi.rcWork,m_glass.WindowWidthPx(),m_glass.WindowHeightPx(),targetLeft,targetTop);
+            targetLeft=pos.x;
+            targetTop=pos.y;
         }
         SetWindowPos(m_hwnd, HWND_NOTOPMOST, targetLeft, targetTop, m_glass.WindowWidthPx(),
-                     m_glass.WindowHeightPx(), SWP_SHOWWINDOW);
+                     m_glass.WindowHeightPx(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
-    SetForegroundWindow(m_hwnd);
-    SetFocus(m_hwnd);
+    if (!m_hwnd || !IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) return;
     m_visible = true;
+    if (GetForegroundWindow() != m_hwnd) SetForegroundWindow(m_hwnd);
+    if (m_hwnd && GetForegroundWindow() == m_hwnd && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd)) {
+        SetFocus(m_hwnd);
+    }
 }
+
 
 void SettingsWindow::Minimize() {
     if (!m_hwnd || !m_visible) return;
@@ -2320,9 +2584,16 @@ void SettingsWindow::Minimize() {
 }
 
 void SettingsWindow::Hide() {
+    m_press={};
+    m_rightPress={};
+    if (!m_settingsSearchDraft.empty()) EndSettingsSearch();
+    if (m_hwnd) KillTimer(m_hwnd, kTimerLensTravel);
+    m_lensTravel = {};
     if (!m_visible) return;
     m_visible = false;
+    const bool sliderPending = m_activeSliderCtrl >= 0;
     m_activeSliderCtrl = -1;
+    if (sliderPending && m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
     m_recordingHotkeySlot = -1;
     m_hotkeyRecordHint.clear();
     BlurTextInput();
@@ -2338,7 +2609,7 @@ void SettingsWindow::Hide() {
 void SettingsWindow::ApplyTheme(const Theme& theme) {
     m_theme = theme;
     if (!m_visible || !m_hwnd || IsIconic(m_hwnd)) return;
-    m_glass.ApplyTheme(theme, theme.dark ? 0.50f : 0.64f);
+    m_glass.ApplyTheme(theme, LiquidGlass::ContentTint(theme.dark));
     RecreateTextFormats();
     BuildLayout();
     RedrawContent();
@@ -2350,7 +2621,8 @@ void SettingsWindow::SyncConfig(const DockConfig& config) {
         (m_focusedInputId == kCtrlInputAiEndpoint || m_focusedInputId == kCtrlInputAiApiKey ||
          m_focusedInputId == kCtrlInputAiTotal || m_focusedInputId == kCtrlInputAiUsed ||
          m_focusedInputId == kCtrlInputIPhoneName || m_focusedInputId == kCtrlInputAndroidAddr ||
-         m_focusedInputId == kCtrlInputHarmonyAddr);
+         m_focusedInputId == kCtrlInputHarmonyAddr || m_focusedInputId == kCtrlInputMenuBarCustomColor ||
+         m_focusedInputId == kCtrlInputMbClockCustomFmt);
     std::wstring savedInputVal;
     const int savedAiIdx = m_selectedAiIdx;
     if (preserveActiveInput) {
@@ -2398,6 +2670,12 @@ void SettingsWindow::SyncConfig(const DockConfig& config) {
             case kCtrlInputHarmonyAddr:
                 m_config.harmonyWirelessAddr = savedInputVal;
                 break;
+            case kCtrlInputMenuBarCustomColor:
+                m_config.menuBarCustomTextColor = savedInputVal;
+                break;
+            case kCtrlInputMbClockCustomFmt:
+                m_config.menuBarClockCustomFormat = savedInputVal;
+                break;
             default:
                 break;
         }
@@ -2431,6 +2709,15 @@ void SettingsWindow::RefreshDynamicPanels() {
     }
 }
 
+void SettingsWindow::PollInstallerStatus() {
+    if (!m_visible || !m_hwnd || m_activeTab != 7 || !m_awaitingInstallerStatus ||
+        !m_updateChecker || IsIconic(m_hwnd)) return;
+    const auto now = GetTickCount64();
+    if (m_lastInstallerStatusPoll && now - m_lastInstallerStatusPoll < 500) return;
+    m_lastInstallerStatusPoll = now;
+    if (!m_updateChecker->Status().waitingForInstaller) RefreshDynamicPanels();
+}
+
 float SettingsWindow::GetSliderValue(int id) const {
     switch (id) {
         case kCtrlIconSize: return m_config.iconSize;
@@ -2447,6 +2734,8 @@ float SettingsWindow::GetSliderValue(int id) const {
         case kCtrlLaunchpadOpacity: return m_config.launchpadGlassOpacity;
         case kCtrlLaunchpadBlur: return m_config.launchpadBlurRadius;
         case kCtrlWidgetOpacity: return m_config.widgetOpacity;
+        case kCtrlMenuBarBlur: return m_config.menuBarBlurRadius;
+        case kCtrlMenuBarBorderOpacity: return m_config.menuBarBorderOpacity;
         default: return 0.0f;
     }
 }
@@ -2483,6 +2772,12 @@ void SettingsWindow::SetSliderValue(int id, float value, bool persist) {
                 m_config.widgetTransparent = false;
             }
             break;
+        case kCtrlMenuBarBlur:
+            m_config.menuBarBlurRadius = mathx::Clamp(value, 0.0f, 48.0f);
+            break;
+        case kCtrlMenuBarBorderOpacity:
+            m_config.menuBarBorderOpacity = mathx::Clamp(value, 0.0f, 1.0f);
+            break;
         default: return;
     }
     if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, persist);
@@ -2496,6 +2791,7 @@ std::wstring SettingsWindow::FormatSliderValue(int id, float value) const {
         case kCtrlCornerRadius:
         case kCtrlBlurRadius:
         case kCtrlLaunchpadBlur:
+        case kCtrlMenuBarBlur:
             swprintf_s(buf, L"%.0f px", value);
             break;
         case kCtrlMagnification:
@@ -2506,6 +2802,7 @@ std::wstring SettingsWindow::FormatSliderValue(int id, float value) const {
             break;
         case kCtrlGlassOpacity:
         case kCtrlMenuBarOpacity:
+        case kCtrlMenuBarBorderOpacity:
         case kCtrlLaunchpadOpacity:
         case kCtrlWidgetOpacity:
             swprintf_s(buf, L"%.0f%%", value * 100.0f);
@@ -2548,6 +2845,8 @@ std::wstring SettingsWindow::GetTextInputValue(int id) const {
         case kCtrlInputMuteApp: return m_muteAppDraft;
         case kCtrlInputSettingsSearch: return m_settingsSearchDraft;
         case kCtrlInputWeatherCity: return m_weatherCityDraft;
+        case kCtrlInputMenuBarCustomColor: return m_config.menuBarCustomTextColor;
+        case kCtrlInputMbClockCustomFmt: return m_config.menuBarClockCustomFormat;
         default: return L"";
     }
 }
@@ -2595,8 +2894,10 @@ void SettingsWindow::SetTextInputValue(int id, const std::wstring& val, bool per
             m_muteAppDraft = val;
             return;
         case kCtrlInputSettingsSearch:
+            if (m_settingsSearchDraft.empty() && !val.empty()) m_beforeSearchScroll=m_scrollDip;
             m_settingsSearchDraft = val;
-            m_scrollDip = 0.0f;
+            m_searchSelection=0;
+            m_scrollDip = val.empty()?m_beforeSearchScroll:0.f;
             BuildLayout();
             return;
         case kCtrlInputWeatherCity:
@@ -2607,6 +2908,11 @@ void SettingsWindow::SetTextInputValue(int id, const std::wstring& val, bool per
         case kCtrlInputIPhoneName: m_config.iphoneMirrorName = val; break;
         case kCtrlInputAndroidAddr: m_config.androidWirelessAddr = val; break;
         case kCtrlInputHarmonyAddr: m_config.harmonyWirelessAddr = val; break;
+        case kCtrlInputMenuBarCustomColor: m_config.menuBarCustomTextColor = Str::Trim(val); break;
+        case kCtrlInputMbClockCustomFmt:
+            m_config.menuBarClockCustomFormat = menu_clock::SanitizeCustomClockFormat(val);
+            BuildLayout();
+            break;
         default: return;
     }
     if (persist) {
@@ -2757,6 +3063,7 @@ bool SettingsWindow::GetToggleValue(int id) const {
         case kCtrlUseMacIcons: return m_config.useMacSystemIcons;
         case kCtrlIconReflections: return m_config.enableIconReflections;
         case kCtrlDockReserveWorkArea: return m_config.dockReserveWorkArea;
+        case kCtrlDockPerMonitorApps: return m_config.dockPerMonitorApps;
         case kCtrlStageEnabled: return m_config.stageManagerEnabled;
         case kCtrlStageAutoHide: return m_config.stageManagerAutoHide;
         case kCtrlReplaceAltTab: return m_config.replaceAltTabWithStage;
@@ -2775,6 +3082,8 @@ bool SettingsWindow::GetToggleValue(int id) const {
         case kCtrlMenuBarEnabled: return m_config.menuBarEnabled;
         case kCtrlMenuBarAutoHide: return m_config.menuBarAutoHide;
         case kCtrlMenuBarReserve: return m_config.menuBarReserveTop;
+        case kCtrlMbClock24Hour: return m_config.menuBarClockUse24Hour;
+        case kCtrlMbClockShowSeconds: return m_config.menuBarClockShowSeconds;
         case kCtrlNotifBanners: return m_config.showNotificationBanners;
         case kCtrlNotifDnd: return m_config.notificationDndEnabled;
         case kCtrlNotifQuietEnabled: return m_config.notificationQuietHoursEnabled;
@@ -2838,6 +3147,12 @@ void SettingsWindow::ToggleItem(int id) {
         const bool next = !m_autoStart;
         const bool ok = AutoStart::SetEnabled(next);
         m_autoStart = AutoStart::IsEnabled(true);
+        // Item 24：同步写入并持久化 config.json 的 launchAtLogin 字段，确保配置文件与系统自启项严格一致！
+        m_config.launchAtLogin = m_autoStart;
+        m_config.launchAtLoginConfigured = true;
+        if (m_callbacks.onConfigChanged) {
+            m_callbacks.onConfigChanged(m_config, true);
+        }
         if (!ok || m_autoStart != next) {
             MessageBoxW(
                 m_hwnd,
@@ -2866,9 +3181,15 @@ void SettingsWindow::ToggleItem(int id) {
         case kCtrlUseMacIcons: m_config.useMacSystemIcons = !m_config.useMacSystemIcons; break;
         case kCtrlIconReflections: m_config.enableIconReflections = !m_config.enableIconReflections; break;
         case kCtrlDockReserveWorkArea: m_config.dockReserveWorkArea = !m_config.dockReserveWorkArea; break;
+        case kCtrlDockPerMonitorApps: m_config.dockPerMonitorApps = !m_config.dockPerMonitorApps; break;
         case kCtrlStageEnabled: m_config.stageManagerEnabled = !m_config.stageManagerEnabled; break;
         case kCtrlStageAutoHide: m_config.stageManagerAutoHide = !m_config.stageManagerAutoHide; break;
-        case kCtrlReplaceAltTab: m_config.replaceAltTabWithStage = !m_config.replaceAltTabWithStage; break;
+        case kCtrlReplaceAltTab: {
+            auto edit = m_config;
+            edit.replaceAltTabWithStage = !edit.replaceAltTabWithStage;
+            CommitHotkeyEdit(std::move(edit), {}, kCtrlStageShortcut);
+            return;
+        }
         case kCtrlIslandEnabled: m_config.dynamicIslandEnabled = !m_config.dynamicIslandEnabled; break;
         case kCtrlIslandAutoCollapse: m_config.islandAutoCollapse = !m_config.islandAutoCollapse; break;
         case kCtrlIslandAutoLineMode: m_config.islandAutoLineMode = !m_config.islandAutoLineMode; break;
@@ -2895,6 +3216,14 @@ void SettingsWindow::ToggleItem(int id) {
         case kCtrlMenuBarEnabled: m_config.menuBarEnabled = !m_config.menuBarEnabled; break;
         case kCtrlMenuBarAutoHide: m_config.menuBarAutoHide = !m_config.menuBarAutoHide; break;
         case kCtrlMenuBarReserve: m_config.menuBarReserveTop = !m_config.menuBarReserveTop; break;
+        case kCtrlMbClock24Hour:
+            m_config.menuBarClockUse24Hour = !m_config.menuBarClockUse24Hour;
+            BuildLayout();
+            break;
+        case kCtrlMbClockShowSeconds:
+            m_config.menuBarClockShowSeconds = !m_config.menuBarClockShowSeconds;
+            BuildLayout();
+            break;
         case kCtrlNotifBanners: m_config.showNotificationBanners = !m_config.showNotificationBanners; break;
         case kCtrlNotifDnd: m_config.notificationDndEnabled = !m_config.notificationDndEnabled; break;
         case kCtrlNotifQuietEnabled:
@@ -2958,13 +3287,19 @@ void SettingsWindow::ToggleItem(int id) {
             if (m_config.dockHideOnMaximized) m_config.hideOnMaximized = false;
             break;
         case kCtrlGlobalHotkeys:
-            m_config.enableGlobalHotkeys = !m_config.enableGlobalHotkeys;
-            BuildLayout();
-            break;
-        case kCtrlDoubleCtrlSearch: m_config.enableDoubleCtrlSearch = !m_config.enableDoubleCtrlSearch; break;
-        case kCtrlWinDigitHotkeys: m_config.enableWinDigitHotkeys = !m_config.enableWinDigitHotkeys; break;
-        case kCtrlMouseSideSnap: m_config.enableMouseSideSnap = !m_config.enableMouseSideSnap; break;
-        case kCtrlSnapHotkeys: m_config.enableSnapHotkeys = !m_config.enableSnapHotkeys; break;
+        case kCtrlDoubleCtrlSearch:
+        case kCtrlWinDigitHotkeys:
+        case kCtrlMouseSideSnap:
+        case kCtrlSnapHotkeys: {
+            auto edit = m_config;
+            if (id == kCtrlGlobalHotkeys) edit.enableGlobalHotkeys = !edit.enableGlobalHotkeys;
+            if (id == kCtrlDoubleCtrlSearch) edit.enableDoubleCtrlSearch = !edit.enableDoubleCtrlSearch;
+            if (id == kCtrlWinDigitHotkeys) edit.enableWinDigitHotkeys = !edit.enableWinDigitHotkeys;
+            if (id == kCtrlMouseSideSnap) edit.enableMouseSideSnap = !edit.enableMouseSideSnap;
+            if (id == kCtrlSnapHotkeys) edit.enableSnapHotkeys = !edit.enableSnapHotkeys;
+            CommitHotkeyEdit(std::move(edit), {}, id == kCtrlDoubleCtrlSearch ? 7 : -1);
+            return;
+        }
         case kCtrlHotCorners: m_config.enableHotCorners = !m_config.enableHotCorners; break;
         default:
             if (const wchar_t* mbKey = MenuBarItemKeyForCtrl(id)) {
@@ -2978,6 +3313,7 @@ void SettingsWindow::ToggleItem(int id) {
 }
 
 int SettingsWindow::GetSegmentSelected(int id) const {
+    if (id==kCtrlLooks) return dock_looks::Selected(m_config);
     if (id == kCtrlBugCategory) return std::clamp(m_bugCategoryIdx, 0, 3);
     if (id == kCtrlMenuBarPosition) {
         if (m_config.menuBarPosition == L"left") return 1;
@@ -3020,6 +3356,12 @@ int SettingsWindow::GetSegmentSelected(int id) const {
     if (id == kCtrlTaskbarMode) {
         if (m_config.taskbarMode == L"appbar") return 1;
         if (m_config.taskbarMode == L"hide") return 2;
+        return 0;
+    }
+    if (id == kCtrlDockHidePreset) {
+        if (m_config.alwaysAutoHide) return 1;
+        if (m_config.smartHide) return 2;
+        if (m_config.dockHideOnMaximized || m_config.hideOnMaximized) return 3;
         return 0;
     }
     if (id == kCtrlStageShortcut) {
@@ -3096,6 +3438,26 @@ int SettingsWindow::GetSegmentSelected(int id) const {
         if (m_config.menuBarStyle == L"glass") return 2;
         return 0;
     }
+    if (id == kCtrlMenuBarTextColorMode) {
+        if (m_config.menuBarTextColorMode == L"dark") return 1;
+        if (m_config.menuBarTextColorMode == L"light") return 2;
+        if (m_config.menuBarTextColorMode == L"custom") return 3;
+        return 0;
+    }
+    if (id == kCtrlWidgetSizePreset) {
+        int smallCnt = 0, medCnt = 0, largeCnt = 0;
+        for (const auto& w : m_config.widgets) {
+            if (!w.enabled) continue;
+            const std::wstring sz = widget_layout::NormalizeWidgetSize(w.size);
+            if (sz == L"small") ++smallCnt;
+            else if (sz == L"large") ++largeCnt;
+            else ++medCnt;
+        }
+        if (smallCnt > 0 && medCnt == 0 && largeCnt == 0) return 0;
+        if (largeCnt > 0 && smallCnt == 0 && medCnt == 0) return 2;
+        if (medCnt > 0 && smallCnt == 0 && largeCnt == 0) return 1;
+        return -1;
+    }
     if (id == kCtrlPhoneMirrorTab) {
         if (m_config.phoneMirrorTab == L"android") return 1;
         if (m_config.phoneMirrorTab == L"harmony") return 2;
@@ -3104,6 +3466,28 @@ int SettingsWindow::GetSegmentSelected(int id) const {
     if (id == kCtrlAndroidMode) {
         if (m_config.androidMirrorMode == L"balanced") return 1;
         if (m_config.androidMirrorMode == L"performance") return 2;
+        return 0;
+    }
+    if (id == kCtrlAndroidKeyboardMode) {
+        return (m_config.androidKeyboardMode == L"sdk") ? 1 : 0;
+    }
+    if (id == kCtrlMbClockDateStyle) {
+        if (m_config.menuBarClockDateStyle == L"ymd_cn") return 1;
+        if (m_config.menuBarClockDateStyle == L"iso") return 2;
+        if (m_config.menuBarClockDateStyle == L"slash") return 3;
+        if (m_config.menuBarClockDateStyle == L"none") return 4;
+        return 0;
+    }
+    if (id == kCtrlMbClockWeekdayStyle) {
+        if (m_config.menuBarClockWeekdayStyle == L"xingqi") return 1;
+        if (m_config.menuBarClockWeekdayStyle == L"en_short") return 2;
+        if (m_config.menuBarClockWeekdayStyle == L"none") return 3;
+        return 0;
+    }
+    if (id == kCtrlMbClockAmPmStyle) {
+        if (m_config.menuBarClockAmPmStyle == L"cn_period") return 1;
+        if (m_config.menuBarClockAmPmStyle == L"en") return 2;
+        if (m_config.menuBarClockAmPmStyle == L"none") return 3;
         return 0;
     }
     if (id == kCtrlHarmonyMode) {
@@ -3122,6 +3506,14 @@ int SettingsWindow::GetSegmentSelected(int id) const {
 }
 
 void SettingsWindow::SelectSegment(int id, int segIndex) {
+    if (id==kCtrlLooks) {
+        if (m_lookHistory.Select(m_config,segIndex)) {
+            if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config,true);
+            BuildLayout();
+            RedrawContent();
+        }
+        return;
+    }
     if (id == kCtrlBugCategory) {
         m_bugCategoryIdx = std::clamp(segIndex, 0, 3);
         RedrawContent();
@@ -3130,6 +3522,23 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
     if (id == kCtrlMenuBarPosition) {
         static const wchar_t* kPos[] = {L"top", L"left", L"right"};
         m_config.menuBarPosition = kPos[std::clamp(segIndex, 0, 2)];
+        if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
+        RedrawContent();
+        return;
+    }
+    if (id == kCtrlDockHidePreset) {
+        const int idx = std::clamp(segIndex, 0, 3);
+        // Both scopes light up the same segment. Re-selecting a highlighted
+        // Maximize must not silently drop Finder from the user's choice.
+        const bool keepBoth = idx == 3 && !m_config.alwaysAutoHide && !m_config.smartHide &&
+                              m_config.hideOnMaximized && !m_config.dockHideOnMaximized;
+        m_config.alwaysAutoHide = (idx == 1);
+        m_config.smartHide = (idx == 2);
+        m_config.dockHideOnMaximized = (idx == 3) && !keepBoth;
+        m_config.hideOnMaximized = keepBoth;
+        if (idx == 0) {
+            m_config.dockReserveWorkArea = true;
+        }
         if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
         RedrawContent();
         return;
@@ -3153,7 +3562,7 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
         static const wchar_t* kTints[] = {L"ice_crystal", L"frost_white", L"ocean_cyan",
                                           L"rose_quartz", L"obsidian_dark", L"auto"};
         m_config.dockTintStyle = kTints[std::clamp(segIndex, 0, 5)];
-        // 若此前选了「无底托悬浮」，切换色调倾向时自动恢复为「冰晶玻璃」让色调立刻可见
+        // 若此前选了「无底托悬浮」，切换色调时自动恢复为「冰晶玻璃」让色调立刻可见
         if (m_config.dockTheme == L"minimal_float") {
             m_config.dockTheme = L"sequoia_glass";
         }
@@ -3171,7 +3580,7 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
         static const wchar_t* kThemes[] = {L"sequoia_glass", L"lume_liquid", L"obsidian_noir",
                                            L"pearl_frost", L"aurora_neon", L"minimal_float"};
         m_config.dockTheme = kThemes[std::clamp(segIndex, 0, 5)];
-        // 底托样式与色调倾向双向协同：纯液态玻璃确保开启实时毛玻璃，黑曜石/凝霜白自动匹配默认色调
+        // 程序坞样式与色调双向协同：纯液态玻璃确保开启实时毛玻璃，黑曜石/凝霜白自动匹配默认色调
         if (m_config.dockTheme == L"lume_liquid") {
             m_config.dockGlassEnabled = true;
         } else if (m_config.dockTheme == L"obsidian_noir" &&
@@ -3207,7 +3616,10 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
         m_config.taskbarMode = (segIndex == 1) ? L"appbar" : (segIndex == 2 ? L"hide" : L"keep");
     } else if (id == kCtrlStageShortcut) {
         static const wchar_t* kKeys[] = {L"alt+tab", L"ctrl+alt+tab", L"alt+q", L"ctrl+alt+s"};
-        m_config.stageSwitcherHotkey = kKeys[std::clamp(segIndex, 0, 3)];
+        auto edit = m_config;
+        edit.stageSwitcherHotkey = kKeys[std::clamp(segIndex, 0, 3)];
+        CommitHotkeyEdit(std::move(edit), {}, kCtrlStageShortcut);
+        return;
     } else if (id == kCtrlWeatherCity) {
         static const wchar_t* kCities[] = {L"", L"北京", L"上海", L"深圳", L"广州"};
         m_config.weatherCity = kCities[std::clamp(segIndex, 0, 4)];
@@ -3233,11 +3645,38 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
     } else if (id == kCtrlMenuBarStyle) {
         static const wchar_t* kMs[] = {L"adaptive", L"transparent", L"glass"};
         m_config.menuBarStyle = kMs[std::clamp(segIndex, 0, 2)];
+    } else if (id == kCtrlMenuBarTextColorMode) {
+        static const wchar_t* kTm[] = {L"auto", L"dark", L"light", L"custom"};
+        m_config.menuBarTextColorMode = kTm[std::clamp(segIndex, 0, 3)];
+        if (m_config.menuBarTextColorMode == L"custom" && m_config.menuBarCustomTextColor.empty()) {
+            m_config.menuBarCustomTextColor = L"#1D1D1F";
+        }
+        BuildLayout();
+    } else if (id == kCtrlWidgetSizePreset) {
+        static const wchar_t* kWs[] = {L"small", L"medium", L"large"};
+        const std::wstring targetSz = kWs[std::clamp(segIndex, 0, 2)];
+        for (auto& w : m_config.widgets) {
+            w.size = targetSz;
+        }
     } else if (id == kCtrlPhoneMirrorTab) {
         m_config.phoneMirrorTab = (segIndex == 1) ? L"android" : (segIndex == 2 ? L"harmony" : L"iphone");
     } else if (id == kCtrlAndroidMode) {
         static const wchar_t* kAm[] = {L"quality", L"balanced", L"performance"};
         m_config.androidMirrorMode = kAm[std::clamp(segIndex, 0, 2)];
+    } else if (id == kCtrlAndroidKeyboardMode) {
+        m_config.androidKeyboardMode = (segIndex == 1) ? L"sdk" : L"uhid";
+    } else if (id == kCtrlMbClockDateStyle) {
+        static const wchar_t* kDates[] = {L"month_day_cn", L"ymd_cn", L"iso", L"slash", L"none"};
+        m_config.menuBarClockDateStyle = kDates[std::clamp(segIndex, 0, 4)];
+        BuildLayout();
+    } else if (id == kCtrlMbClockWeekdayStyle) {
+        static const wchar_t* kWeeks[] = {L"zhou", L"xingqi", L"en_short", L"none"};
+        m_config.menuBarClockWeekdayStyle = kWeeks[std::clamp(segIndex, 0, 3)];
+        BuildLayout();
+    } else if (id == kCtrlMbClockAmPmStyle) {
+        static const wchar_t* kAmPms[] = {L"cn", L"cn_period", L"en", L"none"};
+        m_config.menuBarClockAmPmStyle = kAmPms[std::clamp(segIndex, 0, 3)];
+        BuildLayout();
     } else if (id == kCtrlHarmonyMode) {
         static const wchar_t* kHm[] = {L"quality", L"balanced", L"performance"};
         m_config.harmonyMirrorMode = kHm[std::clamp(segIndex, 0, 2)];
@@ -3260,32 +3699,43 @@ void SettingsWindow::SelectSegment(int id, int segIndex) {
     RedrawContent();
 }
 
-std::wstring* SettingsWindow::HotkeyFieldForSlot(int slot) {
+std::wstring* SettingsWindow::HotkeyFieldForSlot(DockConfig& config, int slot) {
     switch (slot) {
-        case 0: return &m_config.launchpadHotkey;
-        case 1: return &m_config.spotlightHotkey;
-        case 2: return &m_config.missionControlHotkey;
-        case 3: return &m_config.stageManagerHotkey;
-        case 4: return &m_config.controlCenterHotkey;
-        case 5: return &m_config.notificationCenterHotkey;
-        case 6: return &m_config.toggleTaskbarHotkey;
-        case 7: return &m_config.quickSearchHotkey;
+        case 0: return &config.launchpadHotkey;
+        case 1: return &config.spotlightHotkey;
+        case 2: return &config.missionControlHotkey;
+        case 3: return &config.stageManagerHotkey;
+        case 4: return &config.controlCenterHotkey;
+        case 5: return &config.notificationCenterHotkey;
+        case 6: return &config.toggleTaskbarHotkey;
+        case 7: return &config.quickSearchHotkey;
         default: return nullptr;
     }
 }
 
-const std::wstring* SettingsWindow::HotkeyFieldForSlot(int slot) const {
-    switch (slot) {
-        case 0: return &m_config.launchpadHotkey;
-        case 1: return &m_config.spotlightHotkey;
-        case 2: return &m_config.missionControlHotkey;
-        case 3: return &m_config.stageManagerHotkey;
-        case 4: return &m_config.controlCenterHotkey;
-        case 5: return &m_config.notificationCenterHotkey;
-        case 6: return &m_config.toggleTaskbarHotkey;
-        case 7: return &m_config.quickSearchHotkey;
-        default: return nullptr;
+void SettingsWindow::CommitHotkeyEdit(DockConfig proposed, std::wstring success, int slot) {
+    m_recordingHotkeySlot = -1;
+    m_hotkeyFeedbackSlot = slot;
+    const auto failure = m_callbacks.onCommitHotkeys ? m_callbacks.onCommitHotkeys(proposed)
+                                                     : L"无法验证快捷键，已保留原设置";
+    if (failure.empty()) {
+        m_config = std::move(proposed);
+        m_hotkeyRecordHint = std::move(success);
+    } else {
+        m_hotkeyRecordHint = failure;
     }
+    BuildLayout();
+    RedrawContent();
+}
+
+bool SettingsWindow::NotifyHotkeyCollision() {
+    // 已注册组合通常只生成 WM_HOTKEY，不保证录制窗能收到对应的 WM_KEYDOWN。
+    if (m_recordingHotkeySlot < 0 || !m_visible || GetFocus() != m_hwnd) return false;
+    m_hotkeyFeedbackSlot = m_recordingHotkeySlot;
+    m_hotkeyRecordHint = L"该组合键已在 MacDock 中使用。原绑定未变，请先禁用原项或换一个组合键。";
+    BuildLayout();
+    RedrawContent();
+    return true;
 }
 
 bool SettingsWindow::HandleHotkeyRecordKey(WPARAM wParam) {
@@ -3310,14 +3760,9 @@ bool SettingsWindow::HandleHotkeyRecordKey(WPARAM wParam) {
     const bool win = ((GetKeyState(VK_LWIN) & 0x8000) != 0) || ((GetKeyState(VK_RWIN) & 0x8000) != 0);
 
     if (!ctrl && !alt && !win && (vk == VK_BACK || vk == VK_DELETE)) {
-        if (std::wstring* field = HotkeyFieldForSlot(m_recordingHotkeySlot)) {
-            *field = L"off";
-        }
-        m_recordingHotkeySlot = -1;
-        m_hotkeyRecordHint = L"已取消该项快捷键占用（不占用系统按键）";
-        if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-        BuildLayout();
-        RedrawContent();
+        auto edit = m_config;
+        if (auto* field = HotkeyFieldForSlot(edit, m_recordingHotkeySlot)) *field = L"off";
+        CommitHotkeyEdit(std::move(edit), L"已禁用该快捷键", m_recordingHotkeySlot);
         return true;
     }
 
@@ -3336,30 +3781,24 @@ bool SettingsWindow::HandleHotkeyRecordKey(WPARAM wParam) {
     }
 
     const int recordedSlot = m_recordingHotkeySlot;
-    if (std::wstring* field = HotkeyFieldForSlot(recordedSlot)) {
-        *field = canonical;
-    }
-    if (recordedSlot == 7) {
-        m_config.enableDoubleCtrlSearch = true;
-    }
-    // 清除其他槽位上完全相同的重复绑定，避免冲突
     for (int i = 0; i < kCustomHotkeySlotCount; ++i) {
         if (i == recordedSlot) continue;
-        if (std::wstring* other = HotkeyFieldForSlot(i); other && *other == canonical) {
-            *other = (i == 7) ? L"double_ctrl" : L"off";
+        const auto* other = HotkeyFieldForSlot(m_config, i);
+        if (other && hotkey_logic::NormalizeShortcutString(*other) == canonical) {
+            m_hotkeyRecordHint = L"该组合键与其他设置冲突，原绑定未变。请先禁用原项或换一个组合键。";
+            BuildLayout();
+            RedrawContent();
+            return true;
         }
     }
-    m_recordingHotkeySlot = -1;
-    if (recordedSlot == 7) {
-        m_hotkeyRecordHint =
-            L"已将全局索引唤起键设为：" + hotkey_logic::FormatShortcutDisplay(canonical) + L"（已立即生效）";
-    } else {
-        m_hotkeyRecordHint = L"已绑定：" + hotkey_logic::FormatShortcutDisplay(canonical) +
-                             (m_config.enableGlobalHotkeys ? L"" : L"（需开启上方「全局快捷键总开关」后生效）");
-    }
-    if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-    BuildLayout();
-    RedrawContent();
+    auto edit = m_config;
+    if (auto* field = HotkeyFieldForSlot(edit, recordedSlot)) *field = canonical;
+    if (recordedSlot == 7) edit.enableDoubleCtrlSearch = true;
+    const auto display = hotkey_logic::FormatShortcutDisplay(canonical);
+    auto feedback = (recordedSlot == 7 || edit.enableGlobalHotkeys)
+                        ? L"已绑定：" + display
+                        : L"已预设：" + display + L"。请开启上方总开关以注册并检查占用。";
+    CommitHotkeyEdit(std::move(edit), std::move(feedback), recordedSlot);
     return true;
 }
 
@@ -3383,6 +3822,7 @@ int SettingsWindow::HitTestControl(float dipX, float dipY) const {
     // 逆序遍历确保内嵌按钮（如搜索框清除 ×）优先命中
     for (int i = static_cast<int>(m_controls.size()) - 1; i >= 0; --i) {
         const auto& c = m_controls[static_cast<size_t>(i)];
+        if (c.disabled) continue;
         const float testY = c.fixedSidebar ? ly : (ly + m_scrollDip);
         if (!c.fixedSidebar && (ly < kSettingsHeaderH || ly > m_panelH - 6.0f)) continue;
         const RectF& hitRect =
@@ -3396,7 +3836,7 @@ void SettingsWindow::RedrawContent() {
     const float s = m_dpiScale;
     const float wPx = m_glass.CardWidthPx();
     const float hPx = m_glass.CardHeightPx();
-    const float rPx = std::round(18.0f * s);
+    const float rPx = std::round(kSettingsCorner * s);
     const float line = std::max(1.0f, std::round(1.0f * s));
     const float sidePx = m_sidebarW * s;
     const float headerPx = kSettingsHeaderH * s;
@@ -3405,16 +3845,14 @@ void SettingsWindow::RedrawContent() {
     m_glass.DrawForeground([&](ID2D1DeviceContext* ctx) {
         ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        winrt::com_ptr<ID2D1SolidColorBrush> outerB, innerB, sideBg, headerBg, sepB, divB, cardBg, cardStrokeB,
-            textB, secB, accentB, whiteB, trackB, redB, yellowB, greenB, symB, btnBg, btnHover, inputBg, darkPillB,
-            segSelLightB;
+        winrt::com_ptr<ID2D1SolidColorBrush> outerB, sideBg, headerBg, sepB, divB, cardBg,
+            textB, secB, accentB, whiteB, trackB, redB, yellowB, greenB, symB, btnBg, btnHover, inputBg, darkPillB;
         ctx->CreateSolidColorBrush(m_theme.outerBorder.ToD2D(), outerB.put());
-        ctx->CreateSolidColorBrush(m_theme.innerTop.ToD2D(), innerB.put());
         ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(0.06f, 0.07f, 0.10f, 0.36f) : D2D1::ColorF(0.94f, 0.95f, 0.98f, 0.36f),
+            m_theme.dark ? D2D1::ColorF(0x171a22,.64f) : D2D1::ColorF(0xe6eaf3,.44f),
             sideBg.put());
         ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(0.10f, 0.11f, 0.14f, 0.22f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f),
+            m_theme.dark ? D2D1::ColorF(0x323339,.60f) : D2D1::ColorF(0xffffff,.72f),
             headerBg.put());
         ctx->CreateSolidColorBrush(
             m_theme.dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.09f), sepB.put());
@@ -3424,14 +3862,11 @@ void SettingsWindow::RedrawContent() {
         ctx->CreateSolidColorBrush(
             m_theme.dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.068f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.66f),
             cardBg.put());
-        ctx->CreateSolidColorBrush(
-            m_theme.dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.075f),
-            cardStrokeB.put());
         ctx->CreateSolidColorBrush(m_theme.tooltipText.ToD2D(), textB.put());
         D2D1_COLOR_F sc = m_theme.tooltipText.ToD2D();
-        sc.a *= 0.62f;
+        sc.a *= m_theme.transparency ? 0.72f : 0.86f;
         ctx->CreateSolidColorBrush(sc, secB.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.96f), accentB.put());
+        ctx->CreateSolidColorBrush(D2D1::ColorF(m_theme.dark?0x62b4ff:0x0065d1), accentB.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), whiteB.put());
         ctx->CreateSolidColorBrush(
             m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.14f), trackB.put());
@@ -3446,7 +3881,10 @@ void SettingsWindow::RedrawContent() {
         ctx->CreateSolidColorBrush(
             m_theme.dark ? D2D1::ColorF(0.05f, 0.07f, 0.11f, 0.56f) : D2D1::ColorF(1, 1, 1, 0.78f), inputBg.put());
         ctx->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.05f, 0.08f, 0.74f), darkPillB.put());
-        ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), segSelLightB.put());
+        const auto now = GetTickCount64();
+        const bool animating = m_lensTravel.Running(now) && !mac_hig::a11y::ReducedMotion();
+        const bool holding = (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const auto blue = D2D1::ColorF(m_theme.dark ? 0x0a84ff : 0x006beb);
 
         // 使用与外层毛玻璃完全同心的抗锯齿圆角几何层裁剪前景内容，杜绝左侧栏直角在左上角/左下角漏出圆角边框外
         winrt::com_ptr<ID2D1Factory> d2dFactory;
@@ -3467,8 +3905,13 @@ void SettingsWindow::RedrawContent() {
             }
         }
 
-        // 1. 左侧 macOS 毛玻璃侧边栏 + 右侧固定 Sticky Header 顶栏
+        // Keep the sidebar flush with the window. Reading rows share a calm
+        // solid surface and the toolbar retains the same material across pages.
         ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, sidePx, hPx), sideBg.get());
+        {
+            const auto paper=m_theme.dark ? D2D1::ColorF(0x212226,.93f) : D2D1::ColorF(0xfafafd,.94f);
+            LiquidGlass::lens::Fill(ctx,D2D1::RectF(sidePx,0,wPx,hPx),0.f,paper);
+        }
         ctx->FillRectangle(D2D1::RectF(sidePx, 0.0f, wPx, headerPx), headerBg.get());
         ctx->DrawLine(D2D1::Point2F(sidePx, 0.0f), D2D1::Point2F(sidePx, hPx), sepB.get(), line);
         ctx->DrawLine(D2D1::Point2F(sidePx, headerPx), D2D1::Point2F(wPx, headerPx), sepB.get(), line);
@@ -3498,37 +3941,17 @@ void SettingsWindow::RedrawContent() {
                           line);
         }
 
-        // 右侧固定 Sticky Header 内容（26x26 彩色圆角图标 + 分类大标题 + 精简描述）
         {
-            const float hx = (m_sidebarW + 22.0f) * s;
-            if (inSearchMode) {
-                const D2D1_RECT_F badgeRc = D2D1::RectF(hx, 14.0f * s, hx + 26.0f * s, 40.0f * s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(badgeRc, 7.0f * s, 7.0f * s), accentB.get());
-                DrawSearchMagnifier(ctx, (badgeRc.left + badgeRc.right) * 0.5f, (badgeRc.top + badgeRc.bottom) * 0.5f,
-                                    5.5f * s, whiteB.get(), s);
-                if (m_headerTitleFmt) {
-                    const std::wstring hTitle = L"搜索设置";
-                    ctx->DrawTextW(hTitle.c_str(), static_cast<UINT32>(hTitle.size()), m_headerTitleFmt.get(),
-                                   D2D1::RectF(hx + 36.0f * s, 8.0f * s, wPx - 24.0f * s, 32.0f * s), textB.get());
-                }
-                if (m_subFmt) {
-                    const std::wstring hSub = L"关键词「" + Str::Trim(m_settingsSearchDraft) + L"」· 按 Esc 返回";
-                    ctx->DrawTextW(hSub.c_str(), static_cast<UINT32>(hSub.size()), m_subFmt.get(),
-                                   D2D1::RectF(hx + 36.0f * s, 31.0f * s, wPx - 24.0f * s, 48.0f * s), secB.get());
-                }
-            } else {
-                const auto& meta = GetTabMeta(m_activeTab);
-                const D2D1_RECT_F badgeRc = D2D1::RectF(hx, 14.0f * s, hx + 26.0f * s, 40.0f * s);
-                DrawMacSettingsBadgeIcon(ctx, m_activeTab, badgeRc, s);
-                if (m_headerTitleFmt) {
-                    ctx->DrawTextW(meta.title, static_cast<UINT32>(wcslen(meta.title)), m_headerTitleFmt.get(),
-                                   D2D1::RectF(hx + 36.0f * s, 8.0f * s, wPx - 24.0f * s, 32.0f * s), textB.get());
-                }
-                if (m_subFmt) {
-                    ctx->DrawTextW(meta.subtitle, static_cast<UINT32>(wcslen(meta.subtitle)), m_subFmt.get(),
-                                   D2D1::RectF(hx + 36.0f * s, 31.0f * s, wPx - 24.0f * s, 48.0f * s), secB.get());
-                }
-            }
+            const auto& meta=GetTabMeta(m_activeTab);
+            const std::wstring title=inSearchMode ? L"搜索结果" : meta.title;
+            const std::wstring sub=inSearchMode ? L"↑ ↓ 选择，回车打开，Esc 返回" : meta.subtitle;
+            const float labelX=sidePx+90*s;
+            if (m_headerTitleFmt)
+                ctx->DrawTextW(title.data(),static_cast<UINT32>(title.size()),m_headerTitleFmt.get(),
+                    D2D1::RectF(labelX,7*s,wPx-22*s,32*s),textB.get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (m_subFmt)
+                ctx->DrawTextW(sub.data(),static_cast<UINT32>(sub.size()),m_subFmt.get(),
+                    D2D1::RectF(labelX,30*s,wPx-22*s,50*s),secB.get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
         if (m_subFmt) {
@@ -3569,16 +3992,30 @@ void SettingsWindow::RedrawContent() {
                                       symB.get(), 1.25f * s);
                     }
                 }
+            } else if (c.id==kCtrlNavBack || c.id==kCtrlNavForward) {
+                const float x=(c.rect.x+c.rect.w*.5f)*s, y=(c.rect.y+c.rect.h*.5f)*s;
+                const float dx=(c.id==kCtrlNavBack ? 2.4f : -2.4f)*s;
+                if (!c.disabled && hov)
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x-14*s,y-14*s,x+14*s,y+14*s),
+                                              9*s,9*s),holding?btnHover.get():btnBg.get());
+                auto* stroke=c.disabled ? trackB.get() : textB.get();
+                ctx->DrawLine({x+dx,y-5*s},{x-dx,y},stroke,1.8f*s);
+                ctx->DrawLine({x-dx,y},{x+dx,y+5*s},stroke,1.8f*s);
             } else if (c.kind == ControlKind::TextInput && c.id == kCtrlInputSettingsSearch) {
                 const bool focused = (m_focusedInputId == c.id);
                 const D2D1_RECT_F boxRc = D2D1::RectF(c.rect.x * s, c.rect.y * s, (c.rect.x + c.rect.w) * s,
                                                       (c.rect.y + c.rect.h) * s);
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(boxRc, 8.0f * s, 8.0f * s), inputBg.get());
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(boxRc, 8.0f * s, 8.0f * s),
-                                          focused ? accentB.get() : cardStrokeB.get(), (focused ? 1.5f : 1.0f) * s);
+                if (focused) ctx->DrawRoundedRectangle(D2D1::RoundedRect(boxRc, 8.0f * s, 8.0f * s),
+                                                        accentB.get(), 1.5f * s);
                 DrawSearchMagnifier(ctx, boxRc.left + 13.5f * s, (boxRc.top + boxRc.bottom) * 0.5f, 4.3f * s,
                                     focused ? accentB.get() : secB.get(), s);
                 const std::wstring rawVal = GetTextInputValue(c.id);
+                if (!focused && rawVal.empty() && m_smallCenterFmt) {
+                    const auto key=D2D1::RectF(boxRc.right-47*s,boxRc.top+5*s,boxRc.right-6*s,boxRc.bottom-5*s);
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(key,5*s,5*s),btnBg.get());
+                    ctx->DrawTextW(L"Ctrl F",6,m_smallCenterFmt.get(),key,secB.get());
+                }
                 IDWriteTextFormat* drawFmt = m_editFmt ? m_editFmt.get() : m_labelFmt.get();
                 if (drawFmt && m_gfx && m_gfx->DWriteFactory()) {
                     const float rightPad = rawVal.empty() ? 8.0f * s : 26.0f * s;
@@ -3611,20 +4048,21 @@ void SettingsWindow::RedrawContent() {
                 const bool active = (!inSearchMode && tabIdx == m_activeTab);
                 const D2D1_RECT_F tr = D2D1::RectF(c.rect.x * s, c.rect.y * s, (c.rect.x + c.rect.w) * s,
                                                    (c.rect.y + c.rect.h) * s);
-                if (active) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f * s, 8.0f * s), accentB.get());
-                } else if (hov) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f * s, 8.0f * s), btnBg.get());
+                if (active || hov) {
+                    LiquidGlass::lens::Fill(ctx,tr,8.5f*s,active ?
+                        D2D1::ColorF(m_theme.dark ? 0x126bd3 : 0x0869dc) :
+                        D2D1::ColorF(m_theme.dark?0xffffff:0x273354,holding?.14f:.065f));
                 }
                 const float iconSz = 21.0f * s;
                 const float iconX = tr.left + 8.0f * s;
                 const float iconY = (tr.top + tr.bottom - iconSz) * 0.5f;
                 DrawMacSettingsBadgeIcon(ctx, tabIdx,
                                          D2D1::RectF(iconX, iconY, iconX + iconSz, iconY + iconSz), s);
-                if (m_tabFmt) {
-                    ctx->DrawTextW(c.label.c_str(), static_cast<UINT32>(c.label.size()), m_tabFmt.get(),
+                auto* tabFmt = active && m_selectedTabFmt ? m_selectedTabFmt.get() : m_tabFmt.get();
+                if (tabFmt) {
+                    ctx->DrawTextW(c.label.c_str(), static_cast<UINT32>(c.label.size()), tabFmt,
                                    D2D1::RectF(iconX + iconSz + 9.0f * s, tr.top, tr.right - 6.0f * s, tr.bottom),
-                                   active ? whiteB.get() : textB.get());
+                                   active ? whiteB.get() : textB.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
         }
@@ -3634,29 +4072,18 @@ void SettingsWindow::RedrawContent() {
                                  D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         const float yOff = -m_scrollDip;
 
-        // 3.1 macOS Grouped Inset List 分组卡片（纯净圆角表面 + 极细柔和边框，无刺眼整卡反光）
-        for (const auto& rc : m_cardRects) {
-            const float topVis = rc.y + yOff;
-            const float botVis = rc.y + rc.h + yOff;
-            if (botVis < kSettingsHeaderH - 8.0f || topVis > m_panelH + 8.0f) continue;
-            const D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
-                D2D1::RectF(rc.x * s, topVis * s, (rc.x + rc.w) * s, botVis * s), 12.0f * s, 12.0f * s);
-            ctx->FillRoundedRectangle(crr, cardBg.get());
-            ctx->DrawRoundedRectangle(crr, cardStrokeB.get(), std::max(0.85f, 0.9f * s));
-        }
-
-        // 3.2 卡片内行间缩进发丝分割线（macOS System Settings 核心排版细节）
-        for (const auto& dv : m_cardDividers) {
+        // Separate rows by one physical pixel, independent of the display scale.
+        for (const auto& dv : m_rowDividers) {
             const float yVis = dv.yDip + yOff;
             if (yVis < kSettingsHeaderH - 4.0f || yVis > m_panelH + 4.0f) continue;
             const float py = std::round(yVis * s) + 0.5f;
-            ctx->DrawLine(D2D1::Point2F(dv.x1 * s, py), D2D1::Point2F(dv.x2 * s, py), divB.get(), line);
+            ctx->DrawLine(D2D1::Point2F(dv.x1 * s, py), D2D1::Point2F(dv.x2 * s, py), divB.get(), 1.0f);
         }
 
         // 3.3 分组标题
         for (const auto& [title, yDip] : m_sectionHeaders) {
             const float yVis = yDip + yOff;
-            if (yVis + 22.0f < kSettingsHeaderH || yVis > m_panelH) continue;
+            if (yVis + 22.0f < kSettingsHeaderH || yVis + 26.0f > m_panelH) continue;
             if (m_sectionFmt) {
                 ctx->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), m_sectionFmt.get(),
                                D2D1::RectF((m_sidebarW + 26.0f) * s, yVis * s, (m_panelW - 22.0f) * s,
@@ -3710,7 +4137,6 @@ void SettingsWindow::RedrawContent() {
                     D2D1::RectF(xDip * s, (m_donateQrYDip + yOff) * s, (xDip + cardW) * s,
                                 (m_donateQrYDip + cardH + yOff) * s);
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(rc, 14.0f * s, 14.0f * s), whiteB.get());
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(rc, 14.0f * s, 14.0f * s), headerBrush, 1.8f * s);
                 if (bmp) {
                     const D2D1_RECT_F imgDst = D2D1::RectF(rc.left + 8.0f * s, rc.top + 8.0f * s,
                                                            rc.right - 8.0f * s, rc.bottom - 28.0f * s);
@@ -3793,34 +4219,8 @@ void SettingsWindow::RedrawContent() {
                 const float tx0 = c.interactiveRect.x * s;
                 const float tx1 = (c.interactiveRect.x + c.interactiveRect.w) * s;
                 const float ty2 = (c.rect.y + c.rect.h * 0.5f + yOff) * s;
-                const float th = 4.2f * s;
-                const float knobX = tx0 + (tx1 - tx0) * ratio;
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(tx0, ty2 - th * 0.5f, tx1, ty2 + th * 0.5f), th * 0.5f,
-                                      th * 0.5f),
-                    trackB.get());
-                ctx->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(tx0, ty2 - th * 0.5f, knobX, ty2 + th * 0.5f), th * 0.5f,
-                                      th * 0.5f),
-                    accentB.get());
-                const bool sliderFocus = (hov || static_cast<int>(i) == m_activeSliderCtrl);
-                const float kr = sliderFocus ? 8.0f * s : 6.8f * s;
-                if (sliderFocus) {
-                    winrt::com_ptr<ID2D1SolidColorBrush> haloB;
-                    ctx->CreateSolidColorBrush(D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.22f), haloB.put());
-                    if (haloB) {
-                        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, ty2), kr + 3.8f * s, kr + 3.8f * s),
-                                         haloB.get());
-                    }
-                }
-                winrt::com_ptr<ID2D1SolidColorBrush> kShB;
-                ctx->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), kShB.put());
-                if (kShB) {
-                    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, ty2 + 1.0f * s), kr + 0.4f * s, kr + 0.4f * s),
-                                     kShB.get());
-                }
-                ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, ty2), kr, kr), whiteB.get());
-                ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, ty2), kr, kr), cardStrokeB.get(), 0.75f * s);
+                LiquidGlass::DrawGlassSlider(ctx, tx0, tx1, ty2, ratio, blue, m_theme.dark, s,
+                                             hov, static_cast<int>(i) == m_activeSliderCtrl);
                 if (m_valueFmt) {
                     const std::wstring vtxt = FormatSliderValue(c.id, val);
                     ctx->DrawTextW(vtxt.c_str(), static_cast<UINT32>(vtxt.size()), m_valueFmt.get(),
@@ -3862,10 +4262,22 @@ void SettingsWindow::RedrawContent() {
                 const float sy = (c.interactiveRect.y + yOff) * s;
                 const float sw = c.interactiveRect.w * s;
                 const float sh = c.interactiveRect.h * s;
-                LiquidGlass::DrawGlassSwitch(ctx, D2D1::RectF(sx, sy, sx + sw, sy + sh), on, hov,
-                                             D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.98f),
-                                             m_theme.dark, s);
+                const bool moving = animating && !m_lensIsTab && m_lensTravel.id == c.id &&
+                                    (m_lensTravel.to > 0.5f) == on;
+                LiquidGlass::DrawGlassSwitch(ctx, D2D1::RectF(sx, sy, sx + sw, sy + sh), on, hov, blue,
+                                             m_theme.dark, s, moving ? m_lensTravel.At(now) : -2.0f);
             } else if (c.kind == ControlKind::Segment) {
+                if (c.id==kCtrlLooks) {
+                    const auto rc=D2D1::RectF(c.rect.x*s,ctrlTopVis*s,(c.rect.x+c.rect.w)*s,ctrlBotVis*s);
+                    if (c.segmentIndex<3) {
+                        dock_looks::Draw(ctx,rc,s,c.segmentIndex,GetSegmentSelected(c.id)==c.segmentIndex,
+                                         hov,m_centerFmt.get(),textB.get(),m_theme.dark);
+                    } else if (m_centerFmt) {
+                        if (hov) LiquidGlass::lens::Fill(ctx,rc,9*s,D2D1::ColorF(0x007aff,.09f));
+                        ctx->DrawTextW(c.label.c_str(),static_cast<UINT32>(c.label.size()),m_centerFmt.get(),rc,accentB.get());
+                    }
+                    continue;
+                }
                 const bool isRowFirst =
                     (i == 0) ||
                     (m_controls[i - 1].kind != ControlKind::Segment) ||
@@ -3881,26 +4293,38 @@ void SettingsWindow::RedrawContent() {
                             break;
                         }
                     }
-                    const D2D1_RECT_F trk = D2D1::RectF((c.rect.x - 1.0f) * s, (c.rect.y - 2.0f + yOff) * s,
-                                                        (maxRight + 1.0f) * s, (c.rect.y + c.rect.h + 2.0f + yOff) * s);
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(trk, 8.5f * s, 8.5f * s), btnBg.get());
-                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(trk, 8.5f * s, 8.5f * s), cardStrokeB.get(),
-                                              0.75f * s);
+                    const auto strip=D2D1::RectF(c.rect.x*s,(c.rect.y+yOff)*s,maxRight*s,(c.rect.y+c.rect.h+yOff)*s);
+                    LiquidGlass::lens::Fill(ctx,strip,8.5f*s,m_theme.dark ? D2D1::ColorF(0xffffff,.085f)
+                                                                        : D2D1::ColorF(0x2e3852,.065f));
+                    const int selected = GetSegmentSelected(c.id);
+                    // Paint the moving selection below all labels, including the ones it crosses.
+                    for (size_t j = i; j < m_controls.size(); ++j) {
+                        const auto& item = m_controls[j];
+                        if (item.kind != ControlKind::Segment || item.id != c.id ||
+                            std::fabs(item.rect.y - c.rect.y) > 0.5f) break;
+                        if (item.segmentIndex != selected) continue;
+                        const bool moving = animating && m_lensIsTab && m_lensTravel.id == c.id &&
+                                            std::fabs(m_lensTravel.to - item.rect.x) < 0.5f;
+                        const float pos = moving ? std::clamp(m_lensTravel.At(now), c.rect.x,
+                                              std::max(c.rect.x, maxRight - item.rect.w)) : item.rect.x;
+                        const auto selectedRc = D2D1::RectF((pos + 1.5f) * s, (item.rect.y + yOff) * s,
+                            (pos + item.rect.w - 1.5f) * s, (item.rect.y + item.rect.h + yOff) * s);
+                        const auto face=D2D1::RectF(selectedRc.left,selectedRc.top+1.6f*s,
+                                                   selectedRc.right,selectedRc.bottom-1.6f*s);
+                        LiquidGlass::lens::Fill(ctx,LiquidGlass::lens::Expand(face,.6f*s,.7f*s),7.8f*s,
+                                                D2D1::ColorF(0x181d2f,.13f));
+                        LiquidGlass::lens::Fill(ctx,face,7.25f*s,m_theme.dark ? D2D1::ColorF(0x62646c)
+                                                                             : D2D1::ColorF(0xffffff));
+                        break;
+                    }
                 }
                 const bool sel = (GetSegmentSelected(c.id) == c.segmentIndex);
                 const D2D1_RECT_F sr =
                     D2D1::RectF((c.rect.x + 1.5f) * s, (c.rect.y + yOff) * s, (c.rect.x + c.rect.w - 1.5f) * s,
                                 (c.rect.y + c.rect.h + yOff) * s);
-                if (sel) {
-                    if (m_theme.dark) {
-                        ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 7.0f * s, 7.0f * s), accentB.get());
-                    } else {
-                        ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 7.0f * s, 7.0f * s), segSelLightB.get());
-                        ctx->DrawRoundedRectangle(D2D1::RoundedRect(sr, 7.0f * s, 7.0f * s), cardStrokeB.get(),
-                                                  0.85f * s);
-                    }
-                } else if (hov) {
-                    ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 7.0f * s, 7.0f * s), btnHover.get());
+                if (!sel && hov) {
+                    LiquidGlass::lens::Fill(ctx, sr, 11.0f * s, m_theme.dark ? D2D1::ColorF(1, 1, 1, 0.11f)
+                                                                             : D2D1::ColorF(0.1f, 0.2f, 0.3f, 0.07f));
                 }
                 if (m_centerFmt) {
                     ID2D1SolidColorBrush* lblBr = (sel && m_theme.dark) ? whiteB.get() : textB.get();
@@ -3923,9 +4347,8 @@ void SettingsWindow::RedrawContent() {
                     (c.interactiveRect.x + c.interactiveRect.w) * s,
                     (c.interactiveRect.y + c.interactiveRect.h + yOff) * s);
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(boxRc, 7.5f * s, 7.5f * s), inputBg.get());
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(boxRc, 7.5f * s, 7.5f * s),
-                                          focused ? accentB.get() : cardStrokeB.get(),
-                                          (focused ? 1.6f : 1.0f) * s);
+                if (focused) ctx->DrawRoundedRectangle(D2D1::RoundedRect(boxRc, 7.5f * s, 7.5f * s),
+                                                        accentB.get(), 1.5f * s);
                 const std::wstring rawVal = GetTextInputValue(c.id);
                 IDWriteTextFormat* drawFmt = m_editFmt ? m_editFmt.get() : m_labelFmt.get();
                 if (drawFmt && m_gfx && m_gfx->DWriteFactory()) {
@@ -3956,7 +4379,6 @@ void SettingsWindow::RedrawContent() {
 
                 const D2D1_RECT_F tr =
                     D2D1::RectF(c.rect.x * s, tileTopVis * s, (c.rect.x + c.rect.w) * s, tileBotVis * s);
-                const bool sel = (m_config.wallpaperMode != L"off" && m_config.wallpaperIndex == c.segmentIndex);
                 const D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(tr, 12.0f * s, 12.0f * s);
                 ctx->FillRoundedRectangle(trr, cardBg.get());
 
@@ -3965,15 +4387,20 @@ void SettingsWindow::RedrawContent() {
                 }
                 const bool validWp =
                     (c.segmentIndex >= 0 && static_cast<size_t>(c.segmentIndex) < wpEntriesCache.size());
+                const bool fixed = m_config.wallpaperMode == L"fixed" && !m_config.fixedWallpaperPath.empty();
+                const bool sel = validWp && m_config.wallpaperMode != L"off" &&
+                    (fixed ? _wcsicmp(m_config.fixedWallpaperPath.c_str(), wpEntriesCache[c.segmentIndex].path.c_str()) == 0
+                           : m_config.wallpaperIndex == c.segmentIndex);
                 const bool isCloud = validWp && wpEntriesCache[c.segmentIndex].isCloud;
                 const bool isDl = validWp && wpEntriesCache[c.segmentIndex].isDownloaded;
                 const bool isIng = validWp && wpEntriesCache[c.segmentIndex].isDownloading;
-                const bool isDyn = validWp && wpEntriesCache[c.segmentIndex].isDynamic;
+                const bool isNewWp = validWp && wpEntriesCache[c.segmentIndex].isNew;
                 const int dlPct = validWp ? wpEntriesCache[c.segmentIndex].downloadProgress : 0;
                 const std::wstring wpId = validWp ? wpEntriesCache[c.segmentIndex].id : c.subtitle;
 
                 ID2D1Bitmap1* cachedGpuBmp = nullptr;
-                const std::wstring cacheKey = wpId.empty() ? std::to_wstring(c.segmentIndex) : wpId;
+                const std::wstring cacheKey = validWp && !wpEntriesCache[c.segmentIndex].path.empty()
+                    ? wpEntriesCache[c.segmentIndex].path : (wpId.empty() ? std::to_wstring(c.segmentIndex) : wpId);
                 auto itCache = m_wpThumbGpuCache.find(cacheKey);
                 if (itCache != m_wpThumbGpuCache.end() && itCache->second) {
                     cachedGpuBmp = itCache->second.get();
@@ -4027,18 +4454,27 @@ void SettingsWindow::RedrawContent() {
                 }
 
                 {
+                    float badgeX = tr.left + 6.0f * s;
+                    if (isNewWp) {
+                        const D2D1_RECT_F newRc =
+                            D2D1::RectF(badgeX, tr.top + 6.0f * s, badgeX + 22.0f * s, tr.top + 23.0f * s);
+                        ctx->FillRoundedRectangle(D2D1::RoundedRect(newRc, 6.0f * s, 6.0f * s), redB.get());
+                        if (m_smallCenterFmt) {
+                            const wchar_t* newTxt = L"新";
+                            ctx->DrawTextW(newTxt, 1, m_smallCenterFmt.get(), newRc, whiteB.get());
+                        }
+                        badgeX += 26.0f * s;
+                    }
                     std::wstring stLabel;
                     if (isIng) stLabel = L"↓ " + std::to_wstring(dlPct) + L"%";
-                    else if (isDyn) stLabel = isDl ? L"✦ 动态已缓存" : L"✦ 4K动态";
                     else if (isCloud) stLabel = isDl ? L"✓ 4K已缓存" : L"☁ 4K下载";
                     else stLabel = L"本地壁纸";
-                    const float stW = (isDyn ? 72.0f : (isIng ? 52.0f : 64.0f)) * s;
+                    const float stW = (isIng ? 52.0f : 64.0f) * s;
                     const D2D1_RECT_F stRc =
-                        D2D1::RectF(tr.left + 6.0f * s, tr.top + 6.0f * s, tr.left + 6.0f * s + stW,
-                                    tr.top + 23.0f * s);
+                        D2D1::RectF(badgeX, tr.top + 6.0f * s, badgeX + stW, tr.top + 23.0f * s);
                     ctx->FillRoundedRectangle(
                         D2D1::RoundedRect(stRc, 6.0f * s, 6.0f * s),
-                        isIng ? accentB.get() : ((isDl || isDyn) ? greenB.get() : darkPillB.get()));
+                        isIng ? accentB.get() : (isDl ? greenB.get() : darkPillB.get()));
                     if (m_smallCenterFmt) {
                         ctx->DrawTextW(stLabel.c_str(), static_cast<UINT32>(stLabel.size()),
                                        m_smallCenterFmt.get(), stRc, whiteB.get());
@@ -4067,8 +4503,11 @@ void SettingsWindow::RedrawContent() {
                     D2D1::RectF(c.rect.x * s, (c.rect.y + yOff) * s, (c.rect.x + c.rect.w) * s,
                                 (c.rect.y + c.rect.h + yOff) * s);
                 if (c.id >= kCtrlSearchHitBase && c.id < kCtrlSearchHitBase + 64) {
-                    // macOS 搜索结果列表行：左侧所属分类彩色图标 + 标题/描述 + 右侧披露箭头
-                    if (hov) {
+                    if (m_focusedInputId==kCtrlInputSettingsSearch && c.id==kCtrlSearchHitBase+m_searchSelection) {
+                        LiquidGlass::lens::Fill(ctx,br,9*s,D2D1::ColorF(0x0879ec,m_theme.dark?.27f:.10f));
+                        LiquidGlass::lens::Fill(ctx,D2D1::RectF(br.left+1*s,br.top+11*s,br.left+4*s,br.bottom-11*s),
+                                                1.5f*s,blue);
+                    } else if (hov) {
                         ctx->FillRoundedRectangle(D2D1::RoundedRect(br, 8.0f * s, 8.0f * s), btnHover.get());
                     }
                     const float iSz = 24.0f * s;
@@ -4093,18 +4532,11 @@ void SettingsWindow::RedrawContent() {
                                        secB.get());
                     }
                 } else {
-                    const D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(br, 8.0f * s, 8.0f * s);
-                    if (c.primary) {
-                        LiquidGlass::DrawGlassPill(ctx, br, 8.0f * s, hov, true,
-                                                   D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.96f),
-                                                   m_theme.dark, s);
-                    } else {
-                        ctx->FillRoundedRectangle(brr, hov ? btnHover.get() : (m_theme.dark ? btnBg.get() : cardBg.get()));
-                        ctx->DrawRoundedRectangle(brr, cardStrokeB.get(), 0.9f * s);
-                    }
+                    LiquidGlass::DrawGlassPill(ctx,br,std::min(10.f*s,(br.bottom-br.top)*.42f),hov,c.primary,
+                                               blue,m_theme.dark,s,hov && holding);
                     if (m_centerFmt) {
                         ctx->DrawTextW(c.label.c_str(), static_cast<UINT32>(c.label.size()), m_centerFmt.get(), br,
-                                       c.primary ? whiteB.get() : textB.get());
+                                       c.disabled ? secB.get() : (c.primary ? whiteB.get() : textB.get()));
                     }
                 }
             }
@@ -4191,43 +4623,40 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_SIZE:
             if (wParam == SIZE_RESTORED && m_visible) {
-                UpdatePanelHeightForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+                const bool refit=UpdatePanelHeightForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
                 BuildLayout();
-                m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, 18.0f, m_dpiScale, m_theme, 32.0f,
-                                      m_theme.dark ? 0.50f : 0.64f);
+                m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, kSettingsCorner, m_dpiScale, m_theme, 32.0f,
+                                      LiquidGlass::ContentTint(m_theme.dark));
+                if (refit) RecreateTextFormats();
                 RedrawContent();
             }
             break;
 
+        case WM_SETTINGCHANGE:
+            if (wParam!=SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
         case WM_DPICHANGED: {
-            const UINT dpiX = LOWORD(wParam);
-            m_dpiScale = std::max(1.0f, static_cast<float>(dpiX) / 96.0f);
-            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            UpdatePanelHeightForMonitor(mon);
-            BuildLayout();
-            m_glass.ConfigureCard(m_panelW, m_panelH, m_shadowPad, 18.0f, m_dpiScale, m_theme, 32.0f,
-                                  m_theme.dark ? 0.50f : 0.64f);
-            RecreateTextFormats();
-            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-            RECT curRc{};
-            GetWindowRect(hwnd, &curRc);
-            int targetLeft = suggested ? suggested->left : curRc.left;
-            int targetTop = suggested ? suggested->top : curRc.top;
-            MONITORINFO mi{};
-            mi.cbSize = sizeof(mi);
-            if (mon && GetMonitorInfoW(mon, &mi)) {
-                const int shadowPadPx = static_cast<int>(std::lround(m_shadowPad * m_dpiScale));
-                targetTop = std::max<int>(mi.rcWork.top - shadowPadPx, targetTop);
-            }
-            SetWindowPos(hwnd, HWND_NOTOPMOST, targetLeft, targetTop, m_glass.WindowWidthPx(),
-                         m_glass.WindowHeightPx(), SWP_NOACTIVATE | SWP_NOZORDER);
-            if (m_visible && !IsIconic(hwnd)) {
-                RedrawContent();
-            }
+            if (!m_visible || IsIconic(hwnd)) break;
+            const RECT* suggested=msg==WM_DPICHANGED ? reinterpret_cast<const RECT*>(lParam) : nullptr;
+            RECT wr{};
+            GetWindowRect(hwnd,&wr);
+            if (suggested) wr=*suggested;
+            const HMONITOR mon=MonitorFromRect(&wr,MONITOR_DEFAULTTONEAREST);
+            const auto mi=panel_fit::Monitor(mon);
+            RebuildPresentation(mon);
+            const auto pos=panel_fit::Place(mi.rcWork,m_glass.WindowWidthPx(),m_glass.WindowHeightPx(),wr.left,wr.top);
+            SetWindowPos(hwnd,nullptr,pos.x,pos.y,m_glass.WindowWidthPx(),m_glass.WindowHeightPx(),
+                         SWP_NOACTIVATE | SWP_NOZORDER);
             return 0;
         }
 
+        case WM_CANCELMODE:
+            if (GetCapture()==hwnd) ReleaseCapture();
+            [[fallthrough]];
         case WM_CAPTURECHANGED: {
+            m_press={};
+            m_rightPress={};
             const bool hadCaptureState =
                 m_draggingWindow || m_draggingScrollbar || (m_activeSliderCtrl >= 0) || m_selectingText;
             const bool wasSlider = (m_activeSliderCtrl >= 0);
@@ -4252,6 +4681,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_KILLFOCUS:
+            m_press={};
+            m_rightPress={};
             m_pendingHighSurrogate = 0;
             FlushPendingTextCommit();
             if (m_recordingHotkeySlot >= 0) {
@@ -4269,6 +4700,15 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_TIMER:
+            if (wParam == kTimerLensTravel) {
+                const bool visible = m_visible && !IsIconic(hwnd);
+                if (!visible || !m_lensTravel.Running(GetTickCount64()) || mac_hig::a11y::ReducedMotion()) {
+                    KillTimer(hwnd, kTimerLensTravel);
+                    m_lensTravel = {};
+                }
+                if (visible) RedrawContent();
+                return 0;
+            }
             if (wParam == kTimerTextCommitDebounce) {
                 FlushPendingTextCommit();
                 return 0;
@@ -4280,8 +4720,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             break;
 
+        case WM_IME_SETCONTEXT:
+            return DefWindowProcW(hwnd,msg,wParam,query_ime::InlineContext(lParam));
+
         case WM_IME_STARTCOMPOSITION: {
             SyncFocusedImePos();
+            if (m_focusedInputId != 0) return 0;
             break;
         }
 
@@ -4320,6 +4764,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_SYSKEYDOWN: {
+            if (m_recordingHotkeySlot<0 && (lParam&(1LL<<29)) && (wParam==VK_LEFT || wParam==VK_RIGHT) &&
+                (!m_focusedInputId || m_editState.imeComp.empty())) {
+                BrowseSettings(wParam==VK_RIGHT);
+                return 0;
+            }
             if (m_recordingHotkeySlot >= 0) {
                 HandleHotkeyRecordKey(wParam);
                 return 0;
@@ -4341,11 +4790,38 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (m_focusedInputId && !m_editState.imeComp.empty()) break;
+            if (ctrl && wParam=='F') {
+                FocusTextInput(kCtrlInputSettingsSearch,true);
+                text_edit::SelectAll(m_settingsSearchDraft,m_editState);
+                RedrawContent();
+                SyncFocusedImePos();
+                return 0;
+            }
+            if (ctrl && wParam>='0' && wParam<='9') {
+                NavigateSettings(wParam=='0'?9:static_cast<int>(wParam-'1'));
+                return 0;
+            }
+            if (ctrl && wParam==VK_TAB) {
+                NavigateSettings((m_activeTab+(shift?kTabCount-1:1))%kTabCount);
+                return 0;
+            }
+            if (m_focusedInputId==kCtrlInputSettingsSearch && !m_searchHits.empty() &&
+                (wParam==VK_UP || wParam==VK_DOWN)) {
+                HighlightSearchResult(m_searchSelection+(wParam==VK_UP?-1:1));
+                return 0;
+            }
+            if (!m_focusedInputId && (wParam==VK_HOME || wParam==VK_END || wParam==VK_PRIOR || wParam==VK_NEXT ||
+                                      wParam==VK_UP || wParam==VK_DOWN)) {
+                const float step=(wParam==VK_PRIOR || wParam==VK_NEXT) ? m_panelH-kSettingsHeaderH-36.f : 42.f;
+                m_scrollDip=(wParam==VK_HOME)?0.f:(wParam==VK_END)?m_maxScrollDip:
+                    std::clamp(m_scrollDip+((wParam==VK_PRIOR || wParam==VK_UP)?-step:step),0.f,m_maxScrollDip);
+                RedrawContent();
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
                 if (!m_settingsSearchDraft.empty()) {
-                    m_settingsSearchDraft.clear();
-                    m_searchHits.clear();
-                    BlurTextInput();
+                    EndSettingsSearch();
                     BuildLayout();
                     RedrawContent();
                 } else if (m_focusedInputId != 0) {
@@ -4423,8 +4899,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         ApplyWeatherCitySearch(targetCity);
                     } else if (m_focusedInputId == kCtrlInputSettingsSearch) {
                         if (!m_searchHits.empty()) {
-                            const auto firstHit = m_searchHits.front();
-                            JumpToSearchResult(firstHit);
+                            JumpToSearchResult(m_searchHits[static_cast<size_t>(m_searchSelection)]);
                         } else {
                             BlurTextInput();
                             RedrawContent();
@@ -4460,21 +4935,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     if (m_editState.HasSelection()) {
                         const std::wstring sel = text_edit::GetSelectedText(cur, m_editState);
-                        if (!sel.empty() && OpenClipboard(hwnd)) {
-                            EmptyClipboard();
-                            const size_t bytes = (sel.size() + 1) * sizeof(wchar_t);
-                            if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                                if (void* ptr = GlobalLock(hMem)) {
-                                    std::memcpy(ptr, sel.c_str(), bytes);
-                                    GlobalUnlock(hMem);
-                                    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-                                        GlobalFree(hMem);
-                                    }
-                                } else {
-                                    GlobalFree(hMem);
-                                }
-                            }
-                            CloseClipboard();
+                        if (sel.empty() || !clipboard_io::WriteText(hwnd, sel)) {
+                            MessageBeep(MB_ICONWARNING);
+                            return 0;
                         }
                         if (wParam == 'X' && text_edit::DeleteSelection(cur, m_editState)) {
                             SetTextInputValue(m_focusedInputId, cur, false);
@@ -4557,23 +5020,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
                 }
                 if (wParam == 'V' && ctrl) {
-                    if (OpenClipboard(hwnd)) {
-                        std::wstring piece;
-                        if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
-                            if (const auto* wtxt = static_cast<const wchar_t*>(GlobalLock(hData))) {
-                                for (size_t i = 0; wtxt[i] && piece.size() < maxLen; ++i) {
-                                    if (wtxt[i] == L'\r') continue;
-                                    if (wtxt[i] == L'\n') {
-                                        if (isMultiline) piece.push_back(L'\n');
-                                        else piece.push_back(L' ');
-                                    } else if (wtxt[i] >= 32) {
-                                        piece.push_back(wtxt[i]);
-                                    }
-                                }
-                                GlobalUnlock(hData);
-                            }
-                        }
-                        CloseClipboard();
+                    {
+                        const auto piece = clipboard_io::ReadText(hwnd, maxLen, isMultiline ? clipboard_io::TextMode::Multiline : clipboard_io::TextMode::Spaces);
                         if (!piece.empty() && text_edit::InsertText(cur, m_editState, piece, maxLen)) {
                             SetTextInputValue(m_focusedInputId, cur, false);
                             ResetCaretBlink();
@@ -4627,7 +5075,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_MOUSEWHEEL: {
+            if (m_activeSliderCtrl>=0 || m_draggingScrollbar || m_draggingWindow || m_selectingText) return 0;
             if (m_maxScrollDip > 0.5f) {
+                m_press={};
+                m_rightPress={};
+                if (GetCapture()==hwnd) ReleaseCapture();
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 m_scrollDip = mathx::Clamp(m_scrollDip - static_cast<float>(delta) * 0.45f, 0.0f, m_maxScrollDip);
                 RedrawContent();
@@ -4713,12 +5165,29 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
 
+        case WM_RBUTTONDOWN: {
+            m_rightPress={};
+            m_press={};
+            const int index=HitTestControl(static_cast<float>(GET_X_LPARAM(lParam))/m_dpiScale,
+                                           static_cast<float>(GET_Y_LPARAM(lParam))/m_dpiScale);
+            if (index>=0 && m_controls[index].kind==ControlKind::WallpaperTile) {
+                const auto& item=m_controls[index];
+                m_rightPress={item.id,item.segmentIndex,item.payload,item.subtitle};
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
         case WM_RBUTTONUP: {
+            const Press down=std::move(m_rightPress);
+            m_rightPress={};
+            if (down.id<0) return 0;
+            if (GetCapture()==hwnd) ReleaseCapture();
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             const int hit = HitTestControl(dipX, dipY);
             if (hit >= 0 && m_controls[hit].kind == ControlKind::WallpaperTile &&
-                !m_controls[hit].subtitle.empty()) {
+                down.id==m_controls[hit].id && down.label==m_controls[hit].subtitle &&
+                down.payload==m_controls[hit].payload && !m_controls[hit].subtitle.empty()) {
                 const std::wstring wpId = m_controls[hit].subtitle;
                 auto& selVec = m_config.wallpaperRotateSelectedIds;
                 auto it = std::find(selVec.begin(), selVec.end(), wpId);
@@ -4735,6 +5204,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_LBUTTONDOWN: {
+            m_press={};
+            m_rightPress={};
+            if (wParam&MK_RBUTTON) return 0;
             SetFocus(hwnd);
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
@@ -4750,6 +5222,16 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
             const int hit = HitTestControl(dipX, dipY);
+            if (hit>=0 && m_controls[hit].kind!=ControlKind::Slider && m_controls[hit].kind!=ControlKind::TextInput) {
+                const auto& item=m_controls[hit];
+                m_press={item.id,item.segmentIndex,item.payload,item.label};
+                SetCapture(hwnd);
+            }
+            if (hit >= 0 && (m_controls[hit].kind == ControlKind::ActionBtn ||
+                             m_controls[hit].kind == ControlKind::TabBtn)) {
+                m_hoverCtrl = hit;
+                RedrawContent();
+            }
             if (hit >= 0 && m_controls[hit].kind == ControlKind::Slider) {
                 BlurTextInput();
                 m_activeSliderCtrl = hit;
@@ -4758,7 +5240,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
             if (hit >= 0 && m_controls[hit].kind == ControlKind::TextInput) {
-                const auto& ci = m_controls[hit];
+                const auto ci = m_controls[hit];
                 const bool wasSame = (m_focusedInputId == ci.id);
                 FocusTextInput(ci.id, false);
                 IDWriteTextFormat* drawFmt = m_editFmt ? m_editFmt.get() : m_labelFmt.get();
@@ -4806,6 +5288,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_LBUTTONUP: {
+            if (m_hoverCtrl >= 0 && static_cast<size_t>(m_hoverCtrl) < m_controls.size() &&
+                m_controls[m_hoverCtrl].kind == ControlKind::ActionBtn) RedrawContent();
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             const float dipY = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale;
             if (m_selectingText) {
@@ -4832,34 +5316,44 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
 
+            const Press down=std::move(m_press);
+            m_press={};
+            if (GetCapture()==hwnd) ReleaseCapture();
             const int hit = HitTestControl(dipX, dipY);
-            if (hit < 0) return 0;
-            const auto& c = m_controls[hit];
+            if (hit < 0 || down.id<0) return 0;
+            // A blur, async update or modal callback may have rebuilt m_controls.
+            const auto c = m_controls[hit];
+            if (down.id!=c.id || down.segment!=c.segmentIndex || down.payload!=c.payload || down.label!=c.label) return 0;
             if (c.kind == ControlKind::TrafficBtn) {
                 if (c.id == kCtrlClose) Hide();
                 else if (c.id == kCtrlMinimize) Minimize();
                 else if (c.id == kCtrlZoomCenter) CenterOnCurrentMonitor();
             } else if (c.kind == ControlKind::TabBtn) {
-                m_settingsSearchDraft.clear();
-                m_searchHits.clear();
-                m_activeTab = c.id - kCtrlTabBase;
-                m_scrollDip = 0.0f;
-                m_hoverCtrl = -1;
-                m_recordingHotkeySlot = -1;
-                m_hotkeyRecordHint.clear();
-                BlurTextInput();
-                if (m_activeTab == 9 && m_bugService) {
-                    m_bugService->RefreshMyBugsAsync();
-                    if (m_bugService->IsAdminUnlocked()) {
-                        m_bugService->RefreshAdminListAsync();
+                NavigateSettings(c.id-kCtrlTabBase);
+            } else if (c.kind == ControlKind::Toggle) {
+                const int key = c.id;
+                const bool before = GetToggleValue(key);
+                if (!mac_hig::a11y::ReducedMotion() && SetTimer(hwnd, kTimerLensTravel, 16, nullptr)) {
+                    m_lensIsTab = false;
+                    m_lensTravel.Begin(key, before ? 1.0f : 0.0f, before ? 0.0f : 1.0f, GetTickCount64());
+                }
+                ToggleItem(key);
+            } else if (c.kind == ControlKind::Segment) {
+                const int key = c.id, selected = c.segmentIndex;
+                const int before = GetSegmentSelected(key);
+                // Never send the travelling lens through an unrelated row in a wrapped group.
+                if (key!=kCtrlLooks && selected != before && !mac_hig::a11y::ReducedMotion()) {
+                    for (const auto& old : m_controls) {
+                        if (old.kind != ControlKind::Segment || old.id != key || old.segmentIndex != before ||
+                            std::fabs(old.rect.y - c.rect.y) > 0.5f) continue;
+                        if (SetTimer(hwnd, kTimerLensTravel, 16, nullptr)) {
+                            m_lensIsTab = true;
+                            m_lensTravel.Begin(key, old.rect.x, c.rect.x, GetTickCount64());
+                        }
+                        break;
                     }
                 }
-                BuildLayout();
-                RedrawContent();
-            } else if (c.kind == ControlKind::Toggle) {
-                ToggleItem(c.id);
-            } else if (c.kind == ControlKind::Segment) {
-                SelectSegment(c.id, c.segmentIndex);
+                SelectSegment(key, selected);
             } else if (c.kind == ControlKind::WallpaperTile) {
                 const float lx = dipX - m_shadowPad;
                 const float testY = dipY - m_shadowPad + m_scrollDip;
@@ -4883,6 +5377,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (m_callbacks.onSelectWallpaper) m_callbacks.onSelectWallpaper(c.segmentIndex);
                 }
             } else if (c.kind == ControlKind::ActionBtn) {
+#ifdef MACDOCK_DEV_ADMIN
                 auto findBugById = [&](const BugServiceSnapshot& snap, const std::wstring& bid)
                     -> const BugReportEntry* {
                     for (const auto& it : snap.items) {
@@ -4890,11 +5385,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     return nullptr;
                 };
+#endif
 
+                if (c.id==kCtrlNavBack || c.id==kCtrlNavForward) {
+                    BrowseSettings(c.id==kCtrlNavForward);
+                    return 0;
+                }
                 if (c.id == kCtrlClearSettingsSearch) {
-                    m_settingsSearchDraft.clear();
-                    m_searchHits.clear();
-                    BlurTextInput();
+                    EndSettingsSearch();
                     BuildLayout();
                     RedrawContent();
                     return 0;
@@ -4925,13 +5423,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
                 }
                 if (c.id == kCtrlResetQuickSearchDoubleCtrl) {
-                    if (m_recordingHotkeySlot == 7) m_recordingHotkeySlot = -1;
-                    m_config.quickSearchHotkey = L"double_ctrl";
-                    m_config.enableDoubleCtrlSearch = true;
-                    m_hotkeyRecordHint = L"已恢复全局索引默认唤起方式：双击 Ctrl（零底层钩子）";
-                    if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-                    BuildLayout();
-                    RedrawContent();
+                    auto edit = m_config;
+                    edit.quickSearchHotkey = L"double_ctrl";
+                    edit.enableDoubleCtrlSearch = true;
+                    CommitHotkeyEdit(std::move(edit), L"已设为双击 Ctrl", 7);
                     return 0;
                 }
 
@@ -4943,7 +5438,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         m_hotkeyRecordHint.clear();
                     } else {
                         m_recordingHotkeySlot = slot;
-                        m_hotkeyRecordHint = L"请直接按下您想设置的组合键（Esc 取消 · Backspace 清空禁用）";
+                        m_hotkeyFeedbackSlot = slot;
+                        m_hotkeyRecordHint = L"请按组合键。无响应时可能已被其他程序占用，试试其他键。Esc 取消，退格禁用。";
                         SetFocus(hwnd);
                     }
                     BuildLayout();
@@ -4952,36 +5448,23 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 if (c.id >= kCtrlHkClearBase && c.id < kCtrlHkClearBase + kCustomHotkeySlotCount) {
                     const int slot = c.id - kCtrlHkClearBase;
-                    if (std::wstring* field = HotkeyFieldForSlot(slot)) {
-                        *field = L"off";
-                    }
-                    if (m_recordingHotkeySlot == slot) m_recordingHotkeySlot = -1;
-                    m_hotkeyRecordHint = L"已禁用该快捷键（不再占用系统按键）";
-                    if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-                    BuildLayout();
-                    RedrawContent();
+                    auto edit = m_config;
+                    if (auto* field = HotkeyFieldForSlot(edit, slot)) *field = L"off";
+                    CommitHotkeyEdit(std::move(edit), L"已禁用该快捷键", slot);
                     return 0;
                 }
                 if (c.id == kCtrlClearAllHotkeys) {
-                    m_recordingHotkeySlot = -1;
-                    m_config.enableGlobalHotkeys = false;
-                    m_config.enableDoubleCtrlSearch = false;
-                    m_config.enableWinDigitHotkeys = false;
-                    m_config.enableMouseSideSnap = false;
-                    m_config.enableSnapHotkeys = false;
-                    m_config.replaceAltTabWithStage = false;
-                    m_config.launchpadHotkey = L"off";
-                    m_config.spotlightHotkey = L"off";
-                    m_config.missionControlHotkey = L"off";
-                    m_config.stageManagerHotkey = L"off";
-                    m_config.controlCenterHotkey = L"off";
-                    m_config.notificationCenterHotkey = L"off";
-                    m_config.toggleTaskbarHotkey = L"off";
-                    m_config.quickSearchHotkey = L"off";
-                    m_hotkeyRecordHint = L"已清空并关闭全部快捷键与底层键鼠钩子，当前零系统按键占用！";
-                    if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-                    BuildLayout();
-                    RedrawContent();
+                    auto edit = m_config;
+                    edit.enableGlobalHotkeys = false;
+                    edit.enableDoubleCtrlSearch = false;
+                    edit.enableWinDigitHotkeys = false;
+                    edit.enableMouseSideSnap = false;
+                    edit.enableSnapHotkeys = false;
+                    edit.replaceAltTabWithStage = false;
+                    for (int i = 0; i < kCustomHotkeySlotCount; ++i) {
+                        if (auto* field = HotkeyFieldForSlot(edit, i)) *field = L"off";
+                    }
+                    CommitHotkeyEdit(std::move(edit), L"已清空所有快捷键并关闭键鼠钩子");
                     return 0;
                 }
 
@@ -5040,6 +5523,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     return 0;
                 }
 
+#ifdef MACDOCK_DEV_ADMIN
                 if (c.id >= kCtrlBugReplyFixedBase && c.id < kCtrlBugReplyFixedBase + 200 && m_bugService) {
                     const auto snap = m_bugService->Snapshot();
                     const BugReportEntry* item = findBugById(snap, c.payload);
@@ -5140,6 +5624,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     }
                     return 0;
                 }
+#endif
 
                 switch (c.id) {
                     case kCtrlOpenControlCenter:
@@ -5149,8 +5634,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (m_callbacks.onOpenNotificationCenter) m_callbacks.onOpenNotificationCenter();
                         break;
                     case kCtrlOpenWifiSettings: {
-                        const bool hasWifiHw = SystemAudio::QueryNetworkStatus(false).hasWifiAdapter;
-                        Launcher::Launch(hasWifiHw ? L"ms-settings:network-wifi" : L"ms-settings:network-ethernet");
+                        const auto hasWifiHw = SystemAudio::CachedWifiHardware();
+                        Launcher::Launch(!hasWifiHw.has_value() ? L"ms-settings:network-status" :
+                                         *hasWifiHw ? L"ms-settings:network-wifi" : L"ms-settings:network-ethernet");
                         break;
                     }
                     case kCtrlOpenLaunchpad:
@@ -5162,18 +5648,43 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case kCtrlOpenConfig:
                         if (m_callbacks.onOpenConfigFile) m_callbacks.onOpenConfigFile();
                         break;
-                    case kCtrlRestoreDefaults:
-                        if (m_callbacks.onRestoreDefaults) m_callbacks.onRestoreDefaults();
+                    case kCtrlOpenOnboarding:
+                        if (m_callbacks.onOpenOnboarding) m_callbacks.onOpenOnboarding();
                         break;
+                    case kCtrlRestoreDefaults: {
+                        // Item 22：明确界定配置重置范围并在确认后立即全界面热刷新 + 持久化配置文件
+                        const wchar_t* confirmResetMsg =
+                            L"确定要一键恢复 MacDock 全部默认设置吗？\n\n"
+                            L"【重置范围】：\n"
+                            L"• 外观与材质：程序坞液态玻璃主题、尺寸比例、顶部 Finder 菜单栏字体颜色/模糊度与苹果字体开关；\n"
+                            L"• 布局与组件：程序坞默认固定栏与右侧模块、桌面小组件默认尺寸与位置、壁纸自动轮换开关；\n"
+                            L"• 行为与热键：自动隐藏、台前调度、自定义游戏名单、通知免打扰及全部全局快捷键（恢复默认零占用）。\n\n"
+                            L"• 个人数据也会重置，包括便签、邮箱账户和 AI 服务配置。请先备份需要保留的内容。\n\n"
+                            L"【安全保留】：\n"
+                            L"• 桌面文件收纳筐内已存放的用户文件将 100% 保留在原目录，绝不删除或丢失。";
+                        if (MessageBoxW(hwnd, confirmResetMsg, L"一键恢复默认设置",
+                                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK) {
+                            BlurTextInput();
+                            m_recordingHotkeySlot = -1;
+                            m_hotkeyRecordHint.clear();
+                            if (m_callbacks.onRestoreDefaults) m_callbacks.onRestoreDefaults();
+                            m_autoStart = AutoStart::IsEnabled(true);
+                            m_scrollDip = 0.0f;
+                            BuildLayout();
+                            RedrawContent();
+                        }
+                        break;
+                    }
                     case kCtrlRestoreTaskbar:
                         if (m_callbacks.onRestoreSystemTaskbar) m_callbacks.onRestoreSystemTaskbar();
                         break;
-                    case kCtrlRestoreNativeAltTab:
-                        m_config.replaceAltTabWithStage = false;
-                        m_config.stageSwitcherHotkey = L"alt+tab";
-                        if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
-                        RedrawContent();
-                        break;
+                    case kCtrlRestoreNativeAltTab: {
+                        auto edit = m_config;
+                        edit.replaceAltTabWithStage = false;
+                        edit.stageSwitcherHotkey = L"alt+tab";
+                        CommitHotkeyEdit(std::move(edit), {}, kCtrlStageShortcut);
+                        return 0;
+                    }
                     case kCtrlResetWidgets:
                         m_config.widgets = DockConfig::DefaultWidgets();
                         m_config.desktopWidgetsEnabled = true;
@@ -5381,7 +5892,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         break;
                     }
                     case kCtrlUnstackAllWidgets: {
-                        for (auto& w : m_config.widgets) {
+                        auto arranged = m_config.widgets;
+                        for (auto& w : arranged) {
                             w.stackId.clear();
                             w.stackOrder = 0;
                         }
@@ -5394,7 +5906,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                             wkR = static_cast<float>(mi.rcWork.right - mi.rcMonitor.left) / m_dpiScale;
                             wkB = static_cast<float>(mi.rcWork.bottom - mi.rcMonitor.top) / m_dpiScale;
                         }
-                        widget_layout::AutoArrangeWidgets(m_config.widgets, wkL, wkT, wkR, wkB, true, 16.0f, 20.0f);
+                        if (!widget_layout::AutoArrangeWidgets(arranged, wkL, wkT, wkR, wkB, true, 16.0f, 20.0f)) {
+                            MessageBoxW(hwnd, L"当前工作区放不下展开后的组件，已保留原堆叠。请缩小或减少组件后重试。",
+                                        L"无法解除全部堆叠", MB_OK | MB_ICONINFORMATION);
+                            break;
+                        }
+                        m_config.widgets = std::move(arranged);
                         if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
                         RedrawContent();
                         break;
@@ -5404,7 +5921,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         RedrawContent();
                         break;
                     case kCtrlUpgradeNow:
-                        if (m_updateChecker && m_updateChecker->Status().downloading) break;
+                        if (m_updateChecker) {
+                            const auto st = m_updateChecker->Status();
+                            if (st.checking || st.downloading || st.waitingForInstaller || st.installationUnconfirmed) break;
+                        }
                         if (m_callbacks.onUpgradeNow) m_callbacks.onUpgradeNow();
                         RedrawContent();
                         break;
@@ -5412,7 +5932,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         std::wstring url = L"https://macdock-win.pages.dev/#download";
                         if (m_updateChecker) {
                             const auto st = m_updateChecker->Status();
-                            if (!st.quarkUrl.empty()) url = st.quarkUrl;
+                            if (!st.quarkUrl.empty() && UpdateChecker::IsAllowedRemoteShellUrl(st.quarkUrl)) {
+                                url = st.quarkUrl;
+                            }
+                        }
+                        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        break;
+                    }
+                    case kCtrlOpenBaiduDownload: {
+                        std::wstring url = L"https://macdock-win.pages.dev/#download";
+                        if (m_updateChecker) {
+                            const auto st = m_updateChecker->Status();
+                            if (!st.baiduUrl.empty() && UpdateChecker::IsAllowedRemoteShellUrl(st.baiduUrl)) {
+                                url = st.baiduUrl;
+                            }
                         }
                         ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                         break;
@@ -5421,12 +5954,88 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         ShellExecuteW(nullptr, L"open", L"https://macdock-win.pages.dev/#download",
                                       nullptr, nullptr, SW_SHOWNORMAL);
                         break;
+                    case kCtrlOpenGitHubIssues:
+                        ShellExecuteW(nullptr, L"open", L"https://github.com/wanghcongcong-lulu/MacDock/issues",
+                                      nullptr, nullptr, SW_SHOWNORMAL);
+                        break;
+                    case kCtrlExportPreset: {
+                        wchar_t fileBuf[MAX_PATH * 4] = L"MacDock-Preset.macdock.json";
+                        OPENFILENAMEW ofn{};
+                        ofn.lStructSize = sizeof(ofn);
+                        ofn.hwndOwner = hwnd;
+                        ofn.lpstrFilter =
+                            L"MacDock 脱敏预设文件 (*.macdock.json;*.json)\0*.macdock.json;*.json\0所有文件 (*.*)\0*.*\0";
+                        ofn.lpstrFile = fileBuf;
+                        ofn.nMaxFile = ARRAYSIZE(fileBuf);
+                        ofn.lpstrDefExt = L"json";
+                        ofn.lpstrTitle = L"导出脱敏主题与布局预设（不含密钥与本机路径）";
+                        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetSaveFileNameW(&ofn)) {
+                            std::wstring err;
+                            if (m_config.ExportSanitizedToFile(fileBuf, err)) {
+                                MessageBoxW(hwnd,
+                                            (L"已成功导出脱敏主题与布局预设：\n" + std::wstring(fileBuf) +
+                                             L"\n\n安全说明：已自动剥离全部邮箱授权码、AI Key、本机固定应用路径与个人便签，可放心分享给社区或跨机迁移。")
+                                                .c_str(),
+                                            L"导出配置预设成功", MB_OK | MB_ICONINFORMATION);
+                            } else {
+                                MessageBoxW(hwnd, (L"导出预设失败：" + err).c_str(), L"导出配置预设",
+                                            MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                        break;
+                    }
+                    case kCtrlImportPreset: {
+                        wchar_t fileBuf[MAX_PATH * 4]{};
+                        OPENFILENAMEW ofn{};
+                        ofn.lStructSize = sizeof(ofn);
+                        ofn.hwndOwner = hwnd;
+                        ofn.lpstrFilter =
+                            L"MacDock 脱敏预设文件 (*.macdock.json;*.json)\0*.macdock.json;*.json\0所有文件 (*.*)\0*.*\0";
+                        ofn.lpstrFile = fileBuf;
+                        ofn.nMaxFile = ARRAYSIZE(fileBuf);
+                        ofn.lpstrTitle = L"选择要导入的 MacDock 主题与布局预设";
+                        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameW(&ofn)) {
+                            DockConfig imported = m_config;
+                            std::wstring err;
+                            PresetImportStats stats;
+                            if (DockConfig::ImportSanitizedFromFile(fileBuf, imported, err, &stats)) {
+                                if (!m_callbacks.onImportPreset) {
+                                    MessageBoxW(hwnd, L"未能连接程序坞，预设未应用。", L"导入配置预设", MB_OK | MB_ICONWARNING);
+                                    break;
+                                }
+                                m_config = std::move(imported);
+                                bool saved = m_callbacks.onImportPreset(m_config);
+                                BuildLayout();
+                                RedrawContent();
+                                while (!saved && MessageBoxW(hwnd,
+                                    L"预设已应用，但未能保存。请检查目录权限和磁盘空间后重试。取消后本次更改可能在重启时丢失。",
+                                    L"预设未保存", MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY) {
+                                    saved = m_callbacks.onImportPreset(m_config);
+                                }
+                                if (saved) {
+                                    std::wstring detail = stats.changed == 0 ? L"预设与当前设置相同，已保存。"
+                                        : L"预设已保存，更新了 " + std::to_wstring(stats.changed) + L" 项设置。";
+                                    if (stats.ignored)
+                                        detail += L"\n已忽略 " + std::to_wstring(stats.ignored) + L" 个无效或不支持的字段。";
+                                    MessageBoxW(hwnd, detail.c_str(), L"导入配置预设", MB_OK | MB_ICONINFORMATION);
+                                }
+                            } else {
+                                MessageBoxW(hwnd, (L"导入预设失败：" + err).c_str(), L"导入配置预设",
+                                            MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                        break;
+                    }
+#ifdef MACDOCK_DEV_ADMIN
                     case kCtrlOpenDonateFolder: {
                         const std::wstring dir = Str::RoamingDataDir() + L"\\donate";
                         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
                         Launcher::Launch(dir);
                         break;
                     }
+#endif
                     case kCtrlRestoreLpHidden: {
                         m_config.launchpadHiddenApps.clear();
                         if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
@@ -5452,7 +6061,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         break;
                     case kCtrlDissolveAllBoxes:
                         if (MessageBoxW(hwnd,
-                                        L"确定要删除全部桌面文件收纳筐吗？\n\n收纳筐内的所有文件将 100% 无损放回桌面原处，绝不会删除或丢失任何文件。",
+                                        L"确定要删除全部桌面文件收纳筐吗？\n\n文件将移回桌面，重名项目会自动改名。移动失败的收纳筐将保留，请检查后重试。",
                                         L"确认删除桌面文件收纳筐",
                                         MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
                             if (m_callbacks.onDissolveAllDesktopBoxes) m_callbacks.onDissolveAllDesktopBoxes();
@@ -5547,6 +6156,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                             std::move(attachCopy));
                         break;
                     }
+#ifdef MACDOCK_DEV_ADMIN
                     case kCtrlToggleAdminLogin: {
                         if (m_bugService && m_bugService->IsAdminUnlocked()) {
                             m_bugService->RefreshAdminListAsync();
@@ -5606,6 +6216,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         ShellExecuteW(nullptr, L"open", L"https://macdock-bugs.macdock-cc.workers.dev/admin",
                                       nullptr, nullptr, SW_SHOWNORMAL);
                         break;
+#endif
                     case kCtrlImportAppleFont:
                         if (m_callbacks.onImportAppleFonts) m_callbacks.onImportAppleFonts();
                         BuildLayout();
@@ -5618,6 +6229,18 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         break;
                     case kCtrlResetMbSystemIcons:
                         m_config.menuBarHiddenItems.clear();
+                        if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
+                        BuildLayout();
+                        RedrawContent();
+                        break;
+                    case kCtrlResetMbClockFmt:
+                        BlurTextInput();
+                        m_config.menuBarClockDateStyle = L"month_day_cn";
+                        m_config.menuBarClockWeekdayStyle = L"zhou";
+                        m_config.menuBarClockUse24Hour = true;
+                        m_config.menuBarClockAmPmStyle = L"cn";
+                        m_config.menuBarClockShowSeconds = false;
+                        m_config.menuBarClockCustomFormat.clear();
                         if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
                         BuildLayout();
                         RedrawContent();

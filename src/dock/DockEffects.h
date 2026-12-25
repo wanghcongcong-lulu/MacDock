@@ -14,6 +14,8 @@ public:
     void RebuildResources(float dpiScale, const Theme& theme);
     void ApplyTheme(const Theme& theme);
     void SetIndicatorStyle(const std::wstring& style);
+    void ReleaseSurfaces();
+    void EnsureSurfacesHealthy(bool forceRepaint = false);
 
     wuc::Visual Root() const { return m_root; }
     const wuc::CompositionSurfaceBrush& IndicatorBrush() const { return m_indicatorBrush; }
@@ -78,6 +80,12 @@ private:
     wuc::CompositionSurfaceBrush m_reflectionMaskBrush{nullptr};
     wuc::CompositionDrawingSurface m_badgeSurface{nullptr};
     wuc::CompositionSurfaceBrush m_badgeBrush{nullptr};
+    int m_indAllocW = 0;
+    int m_indAllocH = 0;
+    int m_badgeAllocSz = 0;
+    bool m_indicatorDirty = false;
+    bool m_badgeDirty = false;
+    int m_surfaceRetryCount = 0;
 
     std::vector<Particle> m_particles;
     std::mt19937 m_rng{0x9E3779B9};

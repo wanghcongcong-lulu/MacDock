@@ -9,10 +9,13 @@
 
 #include "app/Theme.h"
 #include "render/GlassSurfaceWindow.h"
+#include "shell/DeviceRefreshQueue.h"
+#include "shell/AppBarExplorer.h"
 #include "shell/SystemAudio.h"
 #include "shell/TrayBridge.h"
 #include "shell/UserProfile.h"
 #include "ui/ControlCenterWindow.h"
+#include "ui/MenuBarClockLogic.h"
 
 class CompositionHost;
 class ContextMenuWindow;
@@ -29,7 +32,7 @@ public:
         std::function<void(int tabIndex)> onOpenPreferencesTab;
         std::function<void()> onOpenIPhoneMirror;
         std::function<void()> onHideMenuBar;
-        std::function<void(ControlPanelMode mode, int anchorScreenX)> onOpenControlPanel;
+        std::function<void(ControlPanelMode mode, int anchorScreenX, int anchorScreenY)> onOpenControlPanel;
         std::function<void()> onToggleNotificationCenter;
         std::function<void()> onToggleSpotlight;
         std::function<void()> onToggleLaunchpad;
@@ -59,6 +62,10 @@ public:
         std::function<HWND()> getRestorableWindow;
         std::function<bool(const BackgroundTrayApp&)> onTryRestoreBackgroundApp;
         std::function<void(HWND)> onRestoreWindow;
+        std::function<void(HWND)> onMinimizeWindow;
+        std::function<int()> getActiveControlPanelMode;
+        std::function<bool()> isNotificationCenterOpen;
+        std::function<bool()> isTrayDrawerOpen;
         std::function<void()> onQuit;
     };
 
@@ -83,18 +90,28 @@ public:
     void SetBarStyle(const std::wstring& barStyle);
     void SetScale(float sizeScale);
     void SetPosition(const std::wstring& barPosition);
+    void SetVisualPersonalization(float blurRadiusDip, const std::wstring& textColorMode,
+                                  const std::wstring& customTextColorHex, float borderOpacity);
+    void SetClockFormat(const menu_clock::MenuBarClockOptions& opt);
     void RefreshAdaptiveColor(bool forceRedraw = false);
     void SetFullscreenHidden(bool hidden);
     void SetMaximizedAutoHide(bool active);
+    void EnsureWorkAreaReserved();
+    void HandleTaskbarCreated();
+    void RetryPendingAppBar();
+    void SetTemporaryInputPassThrough(bool passThrough, HWND belowOverlayHwnd = nullptr);
+    bool TemporaryInputPassThrough() const { return m_tempPassThrough; }
     void ReleaseSurfaces() {
         m_avatarGpuBmp = nullptr;
         m_bgIconGpuCache.clear();
+        m_bgIconDarkCache.clear();
         m_glass.ReleaseSurfaces();
     }
     void ApplyTheme(const Theme& theme);
     HMONITOR Monitor() const { return m_monitor; }
     void SetActiveAppName(const std::wstring& appName);
     void RefreshStatus(bool forceNetRefresh = false);
+    void SyncVolumeState(float level, bool muted);
     void TriggerTrayAppAttention(const std::wstring& appName, const std::wstring& appId,
                                  const std::wstring& exeLower = {}, DWORD pid = 0);
     void ClearTrayAppAttention(const std::wstring& appName, const std::wstring& appId,
@@ -113,8 +130,11 @@ public:
         return (m_position == L"left") ? ABE_LEFT : ((m_position == L"right") ? ABE_RIGHT : ABE_TOP);
     }
     bool EffectiveAutoHide() const { return m_autoHide || m_maximizedAutoHide; }
+    bool ShouldOccupyWorkAreaWhenNotFullscreen() const {
+        return m_enabled && m_reserveTop && !EffectiveAutoHide();
+    }
     bool IsOccupyingWorkArea() const {
-        return m_enabled && m_reserveTop && !EffectiveAutoHide() && !m_fullscreenHidden;
+        return ShouldOccupyWorkAreaWhenNotFullscreen() && !m_fullscreenHidden;
     }
     bool IsOccupyingTopWorkArea() const {
         return IsOccupyingWorkArea() && (m_position == L"top");
@@ -160,6 +180,20 @@ private:
         std::wstring text;
     };
 
+    struct BarBinding {
+        HMONITOR monitor{};
+        std::wstring position;
+        int left{}, top{}, width{}, height{};
+        float dpi{};
+        int slot = -1;
+        BarItemId id = BarItemId::None;
+        float x{}, y{}, w{}, h{};
+        bool toggle{};
+        std::wstring app;
+        bool operator==(const BarBinding&) const = default;
+    };
+    BarBinding BindBar(int hit) const;
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -174,6 +208,11 @@ private:
     void Redraw();
     int HitTest(float dipX, float dipY) const;
     void HandleItemClick(const BarHitItem& item, bool rightClick);
+    void CancelTrayMenuRequest();
+    void ShowTrayFallback(const BackgroundTrayApp& bgCopy, int anchorX, int anchorY);
+    void RefreshTrayAsync(bool forceRefresh);
+    void ScheduleTrayRefresh();
+    int m_trayRefreshStage = 0;
     void ShowLogoMenu(int screenX, int screenY);
     void ShowAppMenu(int screenX, int screenY);
     void ShowWindowMenu(int screenX, int screenY);
@@ -181,9 +220,13 @@ private:
     void ShowInputMethodMenu(int screenX, int screenY);
     void ShowExternalDriveMenu(int screenX, int screenY, bool includeManage = false);
     void RefreshExternalDrivesAsync();
+    void RefreshNetworkAsync(bool force);
     void EjectExternalDriveAsync(wchar_t driveLetter, const std::wstring& label);
     void PollNetworkSpeedFast();
     void PollInputMethodFast();
+    void RefreshClockOnlyFast();
+    void SyncClockSecondTimer();
+    void ApplyAdaptiveVisualState(bool wantBlur, RgbaColor wantTint, bool wantDark, bool hideScrim, bool forceRedraw);
 
     HWND m_hwnd = nullptr;
     GraphicsDevice* m_gfx = nullptr;
@@ -211,21 +254,37 @@ private:
     ULONGLONG m_autoHideLeaveMs = 0;
     float m_centerExclusionHalfDip = 0.0f;
     bool m_fullscreenHidden = false;
+    bool m_pendingAppBarRemoval = false;
+    unsigned m_appBarRetryCount = 0;
+    uint64_t m_appBarRevision = 0;
+    AppBarExplorer m_registeredExplorer{};
+    HWND m_registeredOwner = nullptr;
+    bool m_pendingAppBarReregister = false;
+    bool m_tempPassThrough = false;
+    bool m_dropStaleUntilPress = false;
     bool m_appBarRegistered = false;
     bool m_inAppBarUpdate = false;
     bool m_manualWorkAreaApplied = false;
     UINT m_manualWorkAreaEdge = ABE_TOP;
+    LONG m_manualBefore = 0, m_manualAfter = 0;
+    RECT m_manualMonitor{};
+    uint64_t m_appBarEpoch = 0;
     uint64_t m_lastAppBarCallbackMs = 0;
     RECT m_lastAppBarRect{};
     std::wstring m_barStyle = L"adaptive";
     std::wstring m_position = L"top";
     float m_sizeScale = 1.0f;
     float m_barOpacity = 0.16f;
+    float m_customBlurRadiusDip = 28.0f;
+    std::wstring m_textColorMode = L"auto";
+    std::wstring m_customTextColorHex = L"#FFFFFF";
+    float m_borderOpacity = 0.0f;
     bool m_effectiveDark = true;
     bool m_hideScrimAndSep = true;
     RgbaColor m_lastAppliedTint{0, 0, 0, 0};
     bool m_lastAppliedBlur = false;
     float m_lastAppliedOpacity = -1.0f;
+    float m_lastAppliedBlurSigma = -1.0f;
     bool m_lastAppliedTransparency = true;
     uint64_t m_lastAdaptiveSampleMs = 0;
     HWND m_lastAdaptiveFgHwnd = nullptr;
@@ -245,23 +304,27 @@ private:
 
     winrt::com_ptr<ID2D1Bitmap1> m_avatarGpuBmp;
     std::unordered_map<std::wstring, winrt::com_ptr<ID2D1Bitmap1>> m_bgIconGpuCache;
+    std::unordered_map<std::wstring, bool> m_bgIconDarkCache;
 
     std::wstring m_activeAppName = L"桌面";
+    menu_clock::MenuBarClockOptions m_clockOptions{};
     std::wstring m_clockText;
     std::wstring m_imeGlyph = L"中";
     std::wstring m_imeDescription = L"中文（简体）输入法 · 中文模式";
+    ULONGLONG m_imeRefreshAt = 0;
+    void RequestImeRefresh();
+    void CancelImeRefresh();
     bool m_imeNativeMode = true;
     bool m_imeCapsLock = false;
     HKL m_imeHkl = nullptr;
     HWND m_lastImeUserHwnd = nullptr;
+    DeviceRefreshQueue<NetworkStatusInfo> m_asyncNetwork;
+    ULONGLONG m_lastNetworkRequestMs = 0;
     NetworkStatusInfo m_netStatus{};
     std::wstring m_netSpeedUpText = L"0 K/s";
     std::wstring m_netSpeedDownText = L"0 K/s";
     std::vector<ExternalDriveInfo> m_externalDrives;
-    std::shared_ptr<std::mutex> m_asyncDriveMutex = std::make_shared<std::mutex>();
-    std::shared_ptr<std::vector<ExternalDriveInfo>> m_asyncDrivePending =
-        std::make_shared<std::vector<ExternalDriveInfo>>();
-    std::shared_ptr<std::atomic<bool>> m_asyncDriveBusy = std::make_shared<std::atomic<bool>>(false);
+    DeviceRefreshQueue<std::vector<ExternalDriveInfo>> m_asyncDrives;
     float m_volumeLevel = 0.6f;
     bool m_volumeMuted = false;
     BatteryInfo m_battery{};
@@ -271,14 +334,39 @@ private:
     size_t m_hiddenBgCount = 0;
     std::vector<std::wstring> m_pinnedTrayApps;
     std::unordered_set<std::wstring> m_hiddenSystemItems;
+    BarBinding m_barPress;
+    TrayBridge::TrayPress m_trayPress;
+    TrayBridge::TrayClicks m_trayClicks;
+    TrayBridge::NativeMenuRequest m_trayMenuRequest;
+    std::shared_ptr<std::atomic<bool>> m_trayLifetime = std::make_shared<std::atomic<bool>>(false);
+    uint64_t m_trayPressEpoch = 0;
+    bool m_releasingTrayCapture = false;
     std::vector<BackgroundTrayApp> m_bgApps;
     std::shared_ptr<std::mutex> m_asyncBgMutex = std::make_shared<std::mutex>();
     std::shared_ptr<std::vector<BackgroundTrayApp>> m_asyncBgPending =
         std::make_shared<std::vector<BackgroundTrayApp>>();
     std::shared_ptr<std::atomic<bool>> m_asyncBgBusy = std::make_shared<std::atomic<bool>>(false);
 
+    struct AdaptiveSampleResult {
+        uint64_t gen = 0;
+        bool valid = false;
+        bool wantBlur = false;
+        RgbaColor wantTint{0, 0, 0, 0};
+        bool wantDark = true;
+        bool hideScrim = true;
+        bool forceRedraw = false;
+    };
+    std::shared_ptr<std::mutex> m_asyncColorMutex = std::make_shared<std::mutex>();
+    std::shared_ptr<AdaptiveSampleResult> m_asyncColorPending = std::make_shared<AdaptiveSampleResult>();
+    std::shared_ptr<std::atomic<bool>> m_asyncColorBusy = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<uint64_t>> m_asyncColorGen = std::make_shared<std::atomic<uint64_t>>(0);
+    bool m_adaptiveColorRetryPending = false;
+
     std::vector<BarHitItem> m_items;
     int m_hoverIndex = -1;
+    int m_pressedHitIndex = -1;
+    BarItemId m_openDropdownItem = BarItemId::None;
+    bool m_suppressNextClickUp = false;
     int m_pressedBgItemIdx = -1;
     std::wstring m_pressedBgPinKey;
     POINT m_pressStartPt{};

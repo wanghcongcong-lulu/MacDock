@@ -11,6 +11,7 @@ public:
     // 创建（或在设备丢失后重建）设备。
     void Create();
 
+    bool CanSampleBackdrop() const { return m_hardwareBackdrop && !GetSystemMetrics(SM_REMOTESESSION); }
     ID3D11Device* D3DDevice() const { return m_d3d.get(); }
     ID2D1Device* D2DDevice() const { return m_d2dDevice.get(); }
     ID2D1Factory1* D2DFactory() const { return m_factory.get(); }
@@ -32,4 +33,5 @@ private:
     winrt::com_ptr<ID2D1DeviceContext> m_resourceContext;
     HANDLE m_removedEvent = nullptr;
     DWORD m_removedCookie = 0;
+    bool m_hardwareBackdrop = false;
 };

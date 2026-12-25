@@ -67,10 +67,16 @@ private:
 
     std::vector<TileEntry> m_allEntries;
     int m_page = 0;
+    size_t m_tilesPerPage = 18;
     std::vector<TileEntry> m_tiles;
     int m_closeVerifyTries = 0;
     int m_hoverIndex = -1;
+    int m_pressedIndex = -1;
+    HWND m_pressedHwnd = nullptr;
+    bool m_pressedClose = false;
+    bool m_pressActive = false;
     bool m_hoverClose = false;
     bool m_hoverStagePill = false;
+    bool m_pressedStagePill = false;
     MissionTileRect m_stagePillRect{};
 };
